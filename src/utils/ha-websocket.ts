@@ -1,3 +1,4 @@
+import { Capacitor, registerPlugin, PluginListenerHandle } from '@capacitor/core'
 import { normalizeHAUrl, sanitizeHAToken } from './home-assistant'
 
 export type HAEventType = 'state_changed' | 'auth_required' | 'auth_ok' | 'auth_invalid' | 'result' | 'pong'
@@ -28,8 +29,29 @@ interface QueuedMessage {
     serialized: string
 }
 
+interface NativeWebSocketPluginInterface {
+    connect(opts: { id: string; url: string }): Promise<{ id: string }>
+    send(opts: { id: string; data: string }): Promise<void>
+    close(opts: { id: string }): Promise<void>
+    addListener(eventName: 'wsOpen', listenerFunc: (evt: { id: string }) => void): Promise<PluginListenerHandle>
+    addListener(eventName: 'wsMessage', listenerFunc: (evt: { id: string; data: string }) => void): Promise<PluginListenerHandle>
+    addListener(eventName: 'wsClose', listenerFunc: (evt: { id: string }) => void): Promise<PluginListenerHandle>
+    addListener(eventName: 'wsError', listenerFunc: (evt: { id: string; message?: string }) => void): Promise<PluginListenerHandle>
+}
+
+const NativeWebSocketPlugin = registerPlugin<NativeWebSocketPluginInterface>('NativeWebSocketPlugin')
+
+interface TransportAdapter {
+    readyState: number
+    send: (data: string) => void
+    close: () => void
+}
+
+let nativeSocketSeq = 1
+
 export class HAWebSocket {
-    private ws: WebSocket | null = null
+    private ws: TransportAdapter | null = null
+    private nativeListeners: PluginListenerHandle[] = []
     private url: string
     private token: string
     private idCounter = 1
@@ -52,6 +74,8 @@ export class HAWebSocket {
 
     // Generic Event Subscriptions (ID -> { eventType, callback })
     private eventSubscriptions = new Map<number, { eventType: string; callback: (event: any) => void }>()
+    // Direct Subscription-Command Listeners (e.g. camera/webrtc/offer -> session/answer/candidate events)
+    private messageSubscriptions = new Map<number, (event: any) => void>()
 
     // Network/visibility recovery handlers
     private boundOnlineHandler: () => void
@@ -89,6 +113,23 @@ export class HAWebSocket {
         }
     }
 
+    private shouldUseNativeBridge(): boolean {
+        return (
+            Capacitor.isNativePlatform() &&
+            typeof window !== 'undefined' &&
+            window.location.protocol === 'https:' &&
+            this.url.startsWith('ws://')
+        )
+    }
+
+    private cleanupNativeListeners() {
+        const handles = this.nativeListeners
+        this.nativeListeners = []
+        handles.forEach(h => {
+            try { h.remove() } catch { }
+        })
+    }
+
     connect(): Promise<void> {
         if (this.isConnected()) return Promise.resolve()
         if (this.connectionPromise) return this.connectionPromise
@@ -109,47 +150,19 @@ export class HAWebSocket {
                 }
             }
 
-            console.log('🔌 Connecting to HA WebSocket:', this.url)
-            this.isClosedExplicitly = false
-
-            try {
-                this.ws = new WebSocket(this.url)
-            } catch (e) {
-                console.error('Failed to create WebSocket', e)
-                safeReject(e)
-                this.scheduleReconnect()
-                return
-            }
-
-            this.ws.onopen = () => {
-                console.log('🔌 WS Open')
-                this.reconnectAttempts = 0
-            }
-
-            this.ws.onmessage = (event) => {
-                try {
-                    const message = JSON.parse(event.data)
-                    this.handleMessage(message, safeResolve, safeReject)
-                } catch (e) {
-                    console.error('Error parsing WS message', e)
-                }
-            }
-
-            this.ws.onerror = (error) => {
-                console.error('🔌 WS Error:', error)
-                if (!this.authenticated) safeReject(error)
-            }
-
-            this.ws.onclose = () => {
+            const handleClose = () => {
                 console.log('🔌 WS Closed')
                 const wasAuthenticated = this.authenticated
                 this.authenticated = false
                 this.connectionPromise = null
                 this.stopHeartbeat()
+                this.cleanupNativeListeners()
+                if (this.ws) this.ws.readyState = WebSocket.CLOSED
 
                 // Reject all pending requests AND evict queued commands so stale commands never ghost-execute on reconnect!
                 this.pendingRequests.forEach((p) => p.reject(new Error('WebSocket closed')))
                 this.pendingRequests.clear()
+                this.messageSubscriptions.clear()
                 this.messageQueue = []
 
                 if (!wasAuthenticated) {
@@ -159,6 +172,112 @@ export class HAWebSocket {
                 if (!this.isClosedExplicitly) {
                     this.scheduleReconnect()
                 }
+            }
+
+            const handleRawMessage = (raw: string) => {
+                try {
+                    const message = JSON.parse(raw)
+                    this.handleMessage(message, safeResolve, safeReject)
+                } catch (e) {
+                    console.error('Error parsing WS message', e)
+                }
+            }
+
+            console.log('🔌 Connecting to HA WebSocket:', this.url)
+            this.isClosedExplicitly = false
+
+            if (this.shouldUseNativeBridge()) {
+                // Native Android Kotlin WebSocket bridge: connects cleanly to local Wi-Fi ws:// even from https://localhost!
+                const socketId = `ha-ws-${nativeSocketSeq++}`
+                const adapter: TransportAdapter = {
+                    readyState: WebSocket.CONNECTING,
+                    send: (data: string) => {
+                        NativeWebSocketPlugin.send({ id: socketId, data }).catch(err => {
+                            console.warn('🔌 Native WS send failed:', err)
+                        })
+                    },
+                    close: () => {
+                        adapter.readyState = WebSocket.CLOSED
+                        NativeWebSocketPlugin.close({ id: socketId }).catch(() => {})
+                    }
+                }
+                this.ws = adapter
+
+                Promise.all([
+                    NativeWebSocketPlugin.addListener('wsOpen', (evt) => {
+                        if (evt.id !== socketId) return
+                        adapter.readyState = WebSocket.OPEN
+                        this.reconnectAttempts = 0
+                        console.log('🔌 Native WS Open (local Wi-Fi)')
+                    }),
+                    NativeWebSocketPlugin.addListener('wsMessage', (evt) => {
+                        if (evt.id !== socketId) return
+                        handleRawMessage(evt.data)
+                    }),
+                    NativeWebSocketPlugin.addListener('wsError', (evt) => {
+                        if (evt.id !== socketId) return
+                        console.error('🔌 Native WS Error:', evt.message)
+                        if (!this.authenticated) safeReject(new Error(evt.message || 'Native WebSocket error'))
+                    }),
+                    NativeWebSocketPlugin.addListener('wsClose', (evt) => {
+                        if (evt.id !== socketId) return
+                        handleClose()
+                    })
+                ]).then((handles) => {
+                    if (this.isClosedExplicitly) {
+                        handles.forEach(h => h.remove().catch(() => {}))
+                        return
+                    }
+                    this.nativeListeners = handles
+                    return NativeWebSocketPlugin.connect({ id: socketId, url: this.url })
+                }).then(() => {
+                    if (adapter.readyState === WebSocket.CONNECTING) {
+                        adapter.readyState = WebSocket.OPEN
+                    }
+                }).catch((err) => {
+                    console.error('🔌 Native WS connect error:', err)
+                    adapter.readyState = WebSocket.CLOSED
+                    this.cleanupNativeListeners()
+                    safeReject(err)
+                    if (!this.isClosedExplicitly) this.scheduleReconnect()
+                })
+                return
+            }
+
+            let rawWs: WebSocket
+            try {
+                rawWs = new WebSocket(this.url)
+            } catch (e) {
+                console.error('Failed to create WebSocket', e)
+                safeReject(e)
+                this.scheduleReconnect()
+                return
+            }
+
+            const browserAdapter: TransportAdapter = {
+                get readyState() { return rawWs.readyState },
+                set readyState(_v: number) { },
+                send: (data: string) => rawWs.send(data),
+                close: () => rawWs.close()
+            }
+            this.ws = browserAdapter
+
+            rawWs.onopen = () => {
+                console.log('🔌 WS Open')
+                this.reconnectAttempts = 0
+            }
+
+            rawWs.onmessage = (event) => {
+                handleRawMessage(event.data)
+            }
+
+            rawWs.onerror = (error) => {
+                console.error('🔌 WS Error:', error)
+                if (!this.authenticated) safeReject(error)
+            }
+
+            rawWs.onclose = () => {
+                handleClose()
             }
         })
 
@@ -225,7 +344,6 @@ export class HAWebSocket {
 
         if (message.type === 'auth_invalid') {
             console.error('Auth Invalid:', message.message)
-            // Set explicit close flag BEFORE calling ws.close() to prevent reconnect race
             this.isClosedExplicitly = true
             this.ws?.close()
             reject(new Error(message.message || 'Authentication invalid'))
@@ -245,6 +363,7 @@ export class HAWebSocket {
             this.pendingRequests.delete(message.id)
 
             if (message.success === false) {
+                this.messageSubscriptions.delete(message.id)
                 reqReject(new Error(message.error?.message || 'Command failed'))
             } else {
                 reqResolve(message)
@@ -252,13 +371,21 @@ export class HAWebSocket {
             return
         }
 
-        // Events
-        if (message.type === 'event' && message.event) {
+        // Events (both generic eventSubscriptions AND command-scoped messageSubscriptions like camera/webrtc/offer!)
+        if (message.type === 'event' && message.event !== undefined) {
+            if (message.id && this.messageSubscriptions.has(message.id)) {
+                try {
+                    this.messageSubscriptions.get(message.id)!(message.event)
+                } catch (e) {
+                    console.error('Error in messageSubscription callback:', e)
+                }
+            }
+
             if (message.id && this.eventSubscriptions.has(message.id)) {
                 this.eventSubscriptions.get(message.id)!.callback(message.event)
             }
 
-            if (message.event.event_type === 'state_changed') {
+            if (message.event?.event_type === 'state_changed') {
                 const { entity_id, new_state } = message.event.data
                 this.onStateChange(entity_id, new_state)
             }
@@ -309,7 +436,6 @@ export class HAWebSocket {
             const timeout = setTimeout(() => {
                 if (this.pendingRequests.has(id)) {
                     this.pendingRequests.delete(id)
-                    // Evict from messageQueue so timed-out command NEVER ghost-executes later!
                     this.messageQueue = this.messageQueue.filter(m => m.id !== id)
                     console.warn(`⏱️ WebSocket timeout after ${timeoutMs}ms for message ID ${id}`)
                     reject(new Error(`WebSocket timeout after ${timeoutMs}ms`))
@@ -337,6 +463,61 @@ export class HAWebSocket {
                 }
             }
         })
+    }
+
+    /**
+     * Subscription-style HA WebSocket command (e.g. camera/webrtc/offer).
+     * Registers the event handler BEFORE sending so zero early events are missed!
+     */
+    public async subscribeMessage(
+        payload: any,
+        callback: (event: any) => void,
+        timeoutMs = 12000
+    ): Promise<() => void> {
+        const id = this.idCounter++
+        this.messageSubscriptions.set(id, callback)
+
+        try {
+            await new Promise((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    if (this.pendingRequests.has(id)) {
+                        this.pendingRequests.delete(id)
+                        this.messageQueue = this.messageQueue.filter(m => m.id !== id)
+                        reject(new Error(`WebSocket subscribeMessage timeout after ${timeoutMs}ms`))
+                    }
+                }, timeoutMs)
+
+                this.pendingRequests.set(id, {
+                    resolve: (res) => { clearTimeout(timeout); resolve(res) },
+                    reject: (err) => { clearTimeout(timeout); reject(err) }
+                })
+
+                const serialized = JSON.stringify({ id, ...payload })
+                if (this.isConnected()) {
+                    this.ws!.send(serialized)
+                } else {
+                    this.messageQueue.push({ id, serialized })
+                    if (!this.isClosedExplicitly && (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING)) {
+                        this.connect().catch(() => {})
+                    }
+                }
+            })
+
+            return () => {
+                if (this.messageSubscriptions.has(id)) {
+                    this.messageSubscriptions.delete(id)
+                    if (this.isConnected()) {
+                        this.sendMessage({
+                            type: 'unsubscribe_events',
+                            subscription: id
+                        }, 3000).catch(() => {})
+                    }
+                }
+            }
+        } catch (err) {
+            this.messageSubscriptions.delete(id)
+            throw err
+        }
     }
 
     public isConnected(): boolean {
@@ -385,6 +566,8 @@ export class HAWebSocket {
         this.pendingRequests.forEach((p) => p.reject(new Error('WebSocket closed explicitly')))
         this.pendingRequests.clear()
         this.eventSubscriptions.clear()
+        this.messageSubscriptions.clear()
+        this.cleanupNativeListeners()
         if (typeof window !== 'undefined') {
             window.removeEventListener('online', this.boundOnlineHandler)
             document.removeEventListener('visibilitychange', this.boundVisibilityHandler)

@@ -7,6 +7,7 @@ import './Dashboard.css' // Import new styles
 import { SuggestionPopup } from './SuggestionPopup'
 import { Suggestion } from '../types'
 import { supabase } from '../lib/supabase'
+import { LiveCameraPlayer, discoverBabyMonitorSetup } from './LiveCameraPlayer'
 
 
 // Ref type for parent components to call import function
@@ -225,6 +226,8 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
     const [newRoomName, setNewRoomName] = useState('')
     const [searchQuery, setSearchQuery] = useState('')
     const [isSyncingLayout, setIsSyncingLayout] = useState(false)
+    const [showBabyMonitorModal, setShowBabyMonitorModal] = useState(false)
+    const babyMonitorSetup = discoverBabyMonitorSetup(entityStates)
 
     const [toastMsg, setToastMsg] = useState<string | null>(null)
     const [configTileId, setConfigTileId] = useState<string | null>(null)
@@ -852,6 +855,7 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
             if (e.isDiagnostic) return -10 + unavailablePenalty
             let base = 1
             if (eid.startsWith('vacuum.') || eid.startsWith('lawn_mower.')) base = 22
+            else if (eid.startsWith('camera.')) base = 21
             else if (eid.startsWith('light.')) base = 20
             else if (eid.startsWith('climate.') || eid.startsWith('water_heater.')) base = 19
             else if (eid.startsWith('cover.')) base = 18
@@ -1471,8 +1475,8 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
     // --- UI Helpers ---
 
     const getDevicePriority = (type: string) => {
-        // High priority: Controls that do things
-        if (['light', 'switch', 'lock', 'cover', 'climate', 'water_heater', 'media', 'vacuum', 'lawn_mower', 'fan', 'humidifier', 'input_boolean', 'automation', 'select', 'button'].includes(type)) return 0
+        // High priority: Controls that do things & live cameras
+        if (['camera', 'light', 'switch', 'lock', 'cover', 'climate', 'water_heater', 'media', 'vacuum', 'lawn_mower', 'fan', 'humidifier', 'input_boolean', 'automation', 'select', 'button'].includes(type)) return 0
         // Medium: Binary Sensors (often security/occupancy)
         if (type === 'binary_sensor') return 1
         // Low: Read-only sensors
@@ -1485,6 +1489,11 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
             ? group.name
             : (primary?.name || group.name || '')
         const baseFallback = fallbackIcon || primary?.icon || '📦'
+        if (group.entities.some(e => e.type === 'camera')) {
+            const hay = `${name} ${group.entities.map(e => e.entityId || '').join(' ')}`.toLowerCase()
+            if (/babyfoon|baby|bcare|b-care|meari|nursery|babykamer/.test(hay)) return '🍼'
+            return '📷'
+        }
         if (group.entities.some(e => e.type === 'vacuum')) {
             return getApplianceIcon(name, '🤖')
         }
@@ -2050,6 +2059,37 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
 
                 {/* Scrollable Control Sections */}
                 <div className="device-sheet-scroller">
+
+                    {/* Live Ultra-Low-Latency WebRTC Video & Audio Feed for any Camera / Baby Monitor */}
+                    {(() => {
+                        const camEntities = group.entities.filter(e => e.type === 'camera' && e.entityId)
+                        if (camEntities.length === 0) return null
+                        const primaryCam = camEntities[0]
+                        const isBabyCam = /babyfoon|baby|bcare|b-care|meari|babykamer/i.test(
+                            `${group.name} ${primaryCam.entityId || ''}`
+                        )
+                        const effectivePrimaryId = (isBabyCam && babyMonitorSetup?.primaryCameraId)
+                            ? babyMonitorSetup.primaryCameraId
+                            : primaryCam.entityId!
+                        const effectiveBackupId = (isBabyCam && babyMonitorSetup?.backupCameraId && babyMonitorSetup.backupCameraId !== effectivePrimaryId)
+                            ? babyMonitorSetup.backupCameraId
+                            : camEntities.find(c => c.entityId && c.entityId !== effectivePrimaryId)?.entityId
+
+                        return (
+                            <div style={{ marginBottom: '4px' }}>
+                                <LiveCameraPlayer
+                                    entityId={effectivePrimaryId}
+                                    backupEntityId={effectiveBackupId}
+                                    title={group.name}
+                                    tempEntityId={isBabyCam ? babyMonitorSetup?.tempEntityId : undefined}
+                                    humidityEntityId={isBabyCam ? babyMonitorSetup?.humidityEntityId : undefined}
+                                    defaultMuted={false}
+                                    defaultKeepScreenOn={isBabyCam}
+                                    showEnvironmentalOverlay={true}
+                                />
+                            </div>
+                        )
+                    })()}
 
                     {/* 0. Dedicated Machine Program / Cycle Selector at the VERY TOP */}
                     {programSelectControls.length > 0 && (
@@ -2645,6 +2685,112 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
                     lineHeight: 1.4
                 }}>
                     <strong>⚠️ Offline (oude cache):</strong> {haLastError}. Controleer Wi-Fi/Tailscale of stel een <strong>2e URL</strong> in via <strong>⚙️ Instellingen</strong>.
+                </div>
+            )}
+
+            {/* 1-Tap SOTA Babyfoon Live Quick Bar (auto-discovered from HA local ONVIF + CloudEdge!) */}
+            {activeConnection && babyMonitorSetup && normalizedSearch.length < 2 && (() => {
+                const tempSt = babyMonitorSetup.tempEntityId ? entityStates[babyMonitorSetup.tempEntityId] : undefined
+                const humSt = babyMonitorSetup.humidityEntityId ? entityStates[babyMonitorSetup.humidityEntityId] : undefined
+                return (
+                    <div
+                        onClick={() => setShowBabyMonitorModal(true)}
+                        style={{
+                            marginBottom: '12px',
+                            padding: '11px 14px',
+                            borderRadius: '16px',
+                            background: 'linear-gradient(135deg, rgba(79, 70, 229, 0.22), rgba(16, 185, 129, 0.14))',
+                            border: '1px solid rgba(129, 140, 248, 0.38)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '10px',
+                            cursor: 'pointer'
+                        }}
+                    >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                            <div style={{
+                                width: '38px',
+                                height: '38px',
+                                borderRadius: '12px',
+                                background: 'rgba(79, 70, 229, 0.28)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                fontSize: '1.25rem',
+                                flexShrink: 0
+                            }}>
+                                🍼
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#ffffff', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <span>Babyfoon Live</span>
+                                    <span style={{
+                                        fontSize: '0.66rem',
+                                        padding: '2px 6px',
+                                        borderRadius: '999px',
+                                        background: 'rgba(34, 197, 94, 0.22)',
+                                        color: '#4ade80',
+                                        fontWeight: 700
+                                    }}>
+                                        WebRTC
+                                    </span>
+                                </div>
+                                <div style={{ fontSize: '0.75rem', color: 'rgba(226, 232, 240, 0.85)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                    {tempSt && !isNaN(parseFloat(tempSt.state)) && (
+                                        <span>🌡️ {tempSt.state}{tempSt.attributes?.unit_of_measurement || '°C'}</span>
+                                    )}
+                                    {humSt && !isNaN(parseFloat(humSt.state)) && (
+                                        <span>💧 {humSt.state}{humSt.attributes?.unit_of_measurement || '%'}</span>
+                                    )}
+                                    {(!tempSt || isNaN(parseFloat(tempSt.state))) && (
+                                        <span>Direct beeld & live geluid</span>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                        <span style={{
+                            padding: '6px 12px',
+                            borderRadius: '999px',
+                            background: '#4f46e5',
+                            color: '#ffffff',
+                            fontSize: '0.76rem',
+                            fontWeight: 700,
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0
+                        }}>
+                            ▶ Kijk live
+                        </span>
+                    </div>
+                )
+            })()}
+
+            {/* Dedicated Babyfoon Live Monitor Modal (WebRTC Local ONVIF + CloudEdge Backup + Live Audio + Quick Controls) */}
+            {showBabyMonitorModal && babyMonitorSetup && (
+                <div
+                    className="modal-overlay"
+                    onClick={() => setShowBabyMonitorModal(false)}
+                    style={{ zIndex: 4500 }}
+                >
+                    <div
+                        className="modal-content"
+                        onClick={e => e.stopPropagation()}
+                        style={{ maxWidth: '560px', width: '94%', padding: '14px' }}
+                    >
+                        <LiveCameraPlayer
+                            entityId={babyMonitorSetup.primaryCameraId}
+                            backupEntityId={babyMonitorSetup.backupCameraId}
+                            title="Babyfoon Live"
+                            tempEntityId={babyMonitorSetup.tempEntityId}
+                            humidityEntityId={babyMonitorSetup.humidityEntityId}
+                            controlEntityIds={babyMonitorSetup.controlEntityIds}
+                            defaultMuted={false}
+                            defaultKeepScreenOn={true}
+                            showEnvironmentalOverlay={true}
+                            showQuickControls={true}
+                            onClose={() => setShowBabyMonitorModal(false)}
+                        />
+                    </div>
                 </div>
             )}
 

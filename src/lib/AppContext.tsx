@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { supabase } from './supabase'
 import { HAConnection, Room, UIState, ChatMessage, Suggestion } from '../types'
 import { HAWebSocket } from '../utils/ha-websocket'
+import { Capacitor } from '@capacitor/core'
 import { Preferences } from '@capacitor/preferences'
 import { syncGoogleTokens } from '../utils/auth'
 import {
@@ -450,8 +451,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    if (isMixedContentWs) {
-      // Local Wi-Fi HTTP inside HTTPS WebView -> run REST rich topology IMMEDIATELY & poll states gently!
+    if (isMixedContentWs && !Capacitor.isNativePlatform()) {
+      // Plain HTTPS web browser -> http:// HA: use REST rich topology + gentle polling
       runRestTopologyFallback()
       restPollTimer = setInterval(() => {
         if (!isCancelled && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
@@ -464,6 +465,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           runRestTopologyFallback()
         }
       }, 2500)
+      if (isMixedContentWs) {
+        // Android native WS handles ws:// natively; keep gentle REST fallback only if WS drops
+        restPollTimer = setInterval(() => {
+          if (!isCancelled && !ws?.isConnected() && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+            fetchStatesViaRest()
+          }
+        }, 12000)
+      }
     }
 
     const handleNetworkOrResume = () => {
@@ -511,10 +520,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     loadRooms()
 
-    // 3. Initialize WebSocket (skipped cleanly when HTTPS WebView -> http:// Wi-Fi mixed-content would block ws://)
+    // 3. Initialize WebSocket (on Android, HAWebSocket uses NativeWebSocketPlugin automatically for local http:// ws://!)
     const initWebSocket = async () => {
-      if (isMixedContentWs) {
-        console.log('ℹ️ Local HTTP HA on HTTPS WebView detected — using CapacitorHttp REST mode + live polling')
+      if (isMixedContentWs && !Capacitor.isNativePlatform()) {
+        console.log('ℹ️ Local HTTP HA on HTTPS browser detected — using REST mode + live polling')
         return
       }
       const { logger } = await import('../utils/logger')

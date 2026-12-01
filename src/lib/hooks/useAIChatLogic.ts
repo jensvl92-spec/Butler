@@ -228,7 +228,7 @@ export function useAIChatLogic() {
                 action.executedLocally ||
                 [
                     'weather', 'navigation', 'energy', 'info', 'query', 'history', 'logbook',
-                    'camera', 'todo', 'calendar', 'automation', 'search', 'visual_card',
+                    'camera', 'camera_live', 'todo', 'calendar', 'automation', 'search', 'visual_card',
                     'deep_reasoning', 'proactive_worker', 'phone_control', 'cooking',
                     'google_docs', 'google_sheets', 'gmail', 'spotify', 'youtube', 'communicate'
                 ].includes(action.type) ||

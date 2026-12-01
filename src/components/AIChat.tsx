@@ -6,6 +6,7 @@ import { useDeepgramVoice } from '../lib/hooks/useDeepgramVoice'
 import { supabase } from '../lib/supabase'
 import { saveHAAutomation, manageHATodoItem } from '../utils/ha-api'
 import { startNativeTimer, openExternalUrl, openTurnByTurnNavigation } from '../lib/services/deviceControlService'
+import { LiveCameraPlayer } from './LiveCameraPlayer'
 
 // @ts-ignore
 import { logger } from '../utils/logger'
@@ -16,6 +17,60 @@ interface FloatingButtonPlugin {
 }
 
 const FloatingButton = registerPlugin<FloatingButtonPlugin>('FloatingButton');
+
+const ChatCameraCard: React.FC<{
+  entityId: string;
+  backupEntityId?: string;
+  snapshotUrl: string;
+  tempEntityId?: string;
+  humidityEntityId?: string;
+}> = ({ entityId, backupEntityId, snapshotUrl, tempEntityId, humidityEntityId }) => {
+  const [liveMode, setLiveMode] = useState(false);
+
+  if (liveMode) {
+    return (
+      <div style={{ marginTop: '6px', width: '100%' }}>
+        <LiveCameraPlayer
+          entityId={entityId}
+          backupEntityId={backupEntityId}
+          tempEntityId={tempEntityId}
+          humidityEntityId={humidityEntityId}
+          compact={true}
+          defaultMuted={false}
+          showEnvironmentalOverlay={true}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="camera-widget">
+      <img src={snapshotUrl} alt="Camera snapshot" className="camera-img" />
+      <div className="camera-overlay">
+        <div className="camera-live-badge">
+          <span className="camera-live-dot" />
+          <span>{entityId}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setLiveMode(true)}
+          style={{
+            padding: '4px 10px',
+            borderRadius: '999px',
+            border: '1px solid rgba(255,255,255,0.28)',
+            background: 'rgba(79, 70, 229, 0.92)',
+            color: '#ffffff',
+            fontSize: '0.72rem',
+            fontWeight: 700,
+            cursor: 'pointer'
+          }}
+        >
+          🎥 Live
+        </button>
+      </div>
+    </div>
+  );
+};
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
@@ -577,19 +632,35 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                           );
                         }
 
-                        // C. Camera Snapshot Widget
+                        // C1. Live Ultra-Low-Latency WebRTC Camera / Baby Monitor Stream
+                        if (a.type === 'camera_live' && (a.data?.entity_id || a.entity_id)) {
+                          return (
+                            <div key={i} style={{ marginTop: '6px', width: '100%' }}>
+                              <LiveCameraPlayer
+                                entityId={a.data?.entity_id || a.entity_id}
+                                backupEntityId={a.data?.backup_entity_id}
+                                title={a.data?.title}
+                                tempEntityId={a.data?.temp_entity_id}
+                                humidityEntityId={a.data?.humidity_entity_id}
+                                compact={true}
+                                defaultMuted={false}
+                                showEnvironmentalOverlay={true}
+                              />
+                            </div>
+                          );
+                        }
+
+                        // C2. Camera Snapshot Widget (with 1-tap upgrade to Live WebRTC!)
                         if (a.type === 'camera' && a.data?.snapshot_data_url) {
                           return (
-                            <div key={i} className="camera-widget">
-                              <img src={a.data.snapshot_data_url} alt="Camera snapshot" className="camera-img" />
-                              <div className="camera-overlay">
-                                <div className="camera-live-badge">
-                                  <span className="camera-live-dot" />
-                                  <span>{a.entity_id}</span>
-                                </div>
-                                <span style={{ opacity: 0.8 }}>Live Snapshot</span>
-                              </div>
-                            </div>
+                            <ChatCameraCard
+                              key={i}
+                              entityId={a.data?.entity_id || a.entity_id}
+                              backupEntityId={a.data?.backup_entity_id}
+                              snapshotUrl={a.data.snapshot_data_url}
+                              tempEntityId={a.data?.temp_entity_id}
+                              humidityEntityId={a.data?.humidity_entity_id}
+                            />
                           );
                         }
 

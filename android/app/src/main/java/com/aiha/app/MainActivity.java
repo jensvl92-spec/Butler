@@ -4,8 +4,10 @@ import com.getcapacitor.BridgeActivity;
 import com.aiha.app.FloatingButtonPlugin;
 import com.aiha.app.TimerPlugin;
 import com.aiha.app.DeviceControlPlugin;
+import com.aiha.app.NativeWebSocketPlugin;
 import android.content.Intent;
 import android.os.Bundle;
+import android.webkit.WebSettings;
 
 public class MainActivity extends BridgeActivity {
     public static boolean pendingVoiceInput = false;
@@ -15,8 +17,21 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(FloatingButtonPlugin.class);
         registerPlugin(TimerPlugin.class);
         registerPlugin(DeviceControlPlugin.class);
+        registerPlugin(NativeWebSocketPlugin.class);
         super.onCreate(savedInstanceState);
+        configureWebViewForMedia();
         checkVoiceIntent(getIntent());
+    }
+
+    private void configureWebViewForMedia() {
+        try {
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                WebSettings settings = this.bridge.getWebView().getSettings();
+                settings.setMediaPlaybackRequiresUserGesture(false);
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override

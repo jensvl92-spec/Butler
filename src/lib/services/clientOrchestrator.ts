@@ -216,11 +216,27 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'capture_camera_snapshot',
-            description: 'Maakt een live snapshot van een Home Assistant camera of deurbel zodat je het beeld direct visueel kunt analyseren en beschrijven.',
+            description: 'Maakt een live snapshot van een Home Assistant camera, babyfoon of deurbel zodat je het beeld direct visueel kunt analyseren en beschrijven (bv. "slaapt de baby nog?", "wie staat er aan de deur?").',
             parameters: {
                 type: 'object',
                 properties: {
-                    camera_entity_id: { type: 'string', description: 'Exacte camera entity_id (bv. camera.voordeur).' }
+                    camera_entity_id: { type: 'string', description: 'Exacte camera entity_id (geef bij een babyfoon de voorkeur aan de lokale stream, bv. camera.babyfoon_lokaal).' }
+                },
+                required: ['camera_entity_id']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'open_camera_stream',
+            description: 'Opent direct een ultra-low-latency live WebRTC video- en audiofeed van een Home Assistant camera of babyfoon in Butler (bv. "laat de babyfoon zien", "open de babyfoon", "toon live beeld van de babykamer/voordeur").',
+            parameters: {
+                type: 'object',
+                properties: {
+                    camera_entity_id: { type: 'string', description: 'Exacte camera entity_id (bv. camera.babyfoon_lokaal of camera.voordeur).' },
+                    backup_camera_entity_id: { type: 'string', description: 'Optionele backup camera entity_id (bv. camera.bcare_babyfoon) voor automatische failover.' },
+                    title: { type: 'string', description: 'Optionele nette titel (bv. "Babyfoon").' }
                 },
                 required: ['camera_entity_id']
             }
@@ -1707,7 +1723,7 @@ function selectInitialContextEntities(
         if (/licht|lamp|spot|light|dim/i.test(lowerMsg) && eid.startsWith('light.')) score += 6;
         if (/thermostaat|verwarm|temperatuur|graden|airco|climate|heat|temp/i.test(lowerMsg) && (eid.startsWith('climate.') || eid.includes('temperature'))) score += 6;
         if (/stroom|elektriciteit|energie|prijs|tarief|gas|spot|kwh|price|energy/i.test(lowerMsg) && (eid.includes('price') || eid.includes('prijs') || eid.includes('energy') || eid.includes('gas') || eid.includes('nordpool') || eid.includes('epex'))) score += 12;
-        if (/camera|deurbel|doorbell|voordeur/i.test(lowerMsg) && eid.startsWith('camera.')) score += 12;
+        if (/camera|deurbel|doorbell|voordeur|babyfoon|babykamer|baby|slaap|huil|beeld|kijk|stream|live/i.test(lowerMsg) && (eid.startsWith('camera.') || /babyfoon|babykamer|bcare|b-care|cloudedge/.test(hay))) score += 16;
         if (/boodschap|todo|lijst|shopping/i.test(lowerMsg) && eid.startsWith('todo.')) score += 12;
         if (/agenda|kalender|afval|calendar/i.test(lowerMsg) && eid.startsWith('calendar.')) score += 12;
         if (/rolluik|gordijn|screen|cover|poort|garage/i.test(lowerMsg) && eid.startsWith('cover.')) score += 8;
@@ -2459,7 +2475,19 @@ export async function runClientReActOrchestrator(
                             if (!options.haUrl || !options.haToken) {
                                 toolResult = { error: 'Geen actieve Home Assistant verbinding.' };
                             } else {
-                                const snap = await fetchHACameraSnapshot(options.haUrl, options.haToken, fnArgs.camera_entity_id);
+                                const camId = fnArgs.camera_entity_id;
+                                const isBaby = /babyfoon|baby|bcare|b-care|meari|babykamer/i.test(camId);
+                                const backupCam = isBaby
+                                    ? options.devices.find(d => d.entity_id.startsWith('camera.') && d.entity_id !== camId && /babyfoon|baby|bcare|b-care|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`))
+                                    : undefined;
+                                const tempSens = isBaby
+                                    ? options.devices.find(d => d.entity_id.startsWith('sensor.') && /babykamer|babyfoon|bcare|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`) && (d.attributes?.device_class === 'temperature' || /temp/i.test(d.entity_id)))
+                                    : undefined;
+                                const humSens = isBaby
+                                    ? options.devices.find(d => d.entity_id.startsWith('sensor.') && /babykamer|babyfoon|bcare|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`) && (d.attributes?.device_class === 'humidity' || /humid|vocht/i.test(d.entity_id)))
+                                    : undefined;
+
+                                const snap = await fetchHACameraSnapshot(options.haUrl, options.haToken, camId);
                                 // Queue real multimodal image block for Gemini vision (NEVER dump base64 into tool JSON!)
                                 pendingVisionImages.push({ entityId: snap.entity_id, dataUrl: snap.dataUrl });
                                 toolResult = {
@@ -2471,7 +2499,60 @@ export async function runClientReActOrchestrator(
                                     type: 'camera',
                                     entity_id: snap.entity_id,
                                     service: 'camera.snapshot',
-                                    data: { entity_id: snap.entity_id, snapshot_data_url: snap.dataUrl, has_image: true },
+                                    data: {
+                                        entity_id: snap.entity_id,
+                                        backup_entity_id: backupCam?.entity_id,
+                                        temp_entity_id: tempSens?.entity_id,
+                                        humidity_entity_id: humSens?.entity_id,
+                                        snapshot_data_url: snap.dataUrl,
+                                        has_image: true
+                                    },
+                                    result: 'success',
+                                    executedLocally: true
+                                });
+                            }
+                        } else if (fnName === 'open_camera_stream') {
+                            if (!options.haUrl || !options.haToken) {
+                                toolResult = { error: 'Geen actieve Home Assistant verbinding.' };
+                            } else {
+                                let primaryCamId = String(fnArgs.camera_entity_id || '').trim();
+                                const allCams = options.devices.filter(d => d.entity_id.startsWith('camera.'));
+                                const isBabyReq = /babyfoon|baby|bcare|b-care|meari|babykamer/i.test(`${primaryCamId} ${fnArgs.title || ''}`);
+                                if (isBabyReq) {
+                                    // Always prefer 100% local ONVIF/go2rtc camera (e.g. camera.babyfoon_lokaal) as primary for ultra-low latency!
+                                    const localBaby = allCams.find(d => /lokaal|local|onvif|rtsp/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`) && /baby|bcare|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`));
+                                    if (localBaby) primaryCamId = localBaby.entity_id;
+                                }
+                                let backupCamId = String(fnArgs.backup_camera_entity_id || '').trim() || undefined;
+                                if (!backupCamId && isBabyReq) {
+                                    const backup = allCams.find(d => d.entity_id !== primaryCamId && /baby|bcare|b-care|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`));
+                                    backupCamId = backup?.entity_id;
+                                }
+                                const tempSens = isBabyReq
+                                    ? options.devices.find(d => d.entity_id.startsWith('sensor.') && /babykamer|babyfoon|bcare|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`) && (d.attributes?.device_class === 'temperature' || /temp/i.test(d.entity_id)))
+                                    : undefined;
+                                const humSens = isBabyReq
+                                    ? options.devices.find(d => d.entity_id.startsWith('sensor.') && /babykamer|babyfoon|bcare|meari/i.test(`${d.entity_id} ${d.attributes?.friendly_name || ''}`) && (d.attributes?.device_class === 'humidity' || /humid|vocht/i.test(d.entity_id)))
+                                    : undefined;
+
+                                const matchedDev = allCams.find(d => d.entity_id === primaryCamId);
+                                const streamTitle = fnArgs.title || matchedDev?.attributes?.friendly_name || (isBabyReq ? 'Babyfoon Live' : primaryCamId);
+
+                                toolResult = {
+                                    success: true,
+                                    entity_id: primaryCamId,
+                                    backup_entity_id: backupCamId,
+                                    title: streamTitle,
+                                    temp_entity_id: tempSens?.entity_id,
+                                    humidity_entity_id: humSens?.entity_id,
+                                    temperature: tempSens ? `${tempSens.state}${tempSens.attributes?.unit_of_measurement || '°C'}` : undefined,
+                                    message: `Live WebRTC video- en audiofeed voor ${streamTitle} (${primaryCamId}) gestart.`
+                                };
+                                actionsTaken.push({
+                                    type: 'camera_live',
+                                    entity_id: primaryCamId,
+                                    service: 'camera.webrtc_stream',
+                                    data: toolResult,
                                     result: 'success',
                                     executedLocally: true
                                 });
