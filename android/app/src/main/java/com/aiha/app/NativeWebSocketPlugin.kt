@@ -62,7 +62,7 @@ class NativeWebSocketPlugin : Plugin() {
                 val rawPath = if (uri.rawPath.isNullOrEmpty()) "/" else uri.rawPath
                 val pathWithQuery = if (!uri.rawQuery.isNullOrEmpty()) "$rawPath?${uri.rawQuery}" else rawPath
 
-                sock = if (isSsl) {
+                val connectedSock: Socket = if (isSsl) {
                     val factory = SSLSocketFactory.getDefault()
                     factory.createSocket().apply {
                         connect(InetSocketAddress(host, port), 10000)
@@ -72,8 +72,9 @@ class NativeWebSocketPlugin : Plugin() {
                         connect(InetSocketAddress(host, port), 10000)
                     }
                 }
-                sock.tcpNoDelay = true
-                sock.soTimeout = 0
+                sock = connectedSock
+                connectedSock.tcpNoDelay = true
+                connectedSock.soTimeout = 0
 
                 val keyBytes = ByteArray(16)
                 rng.nextBytes(keyBytes)
@@ -90,11 +91,11 @@ class NativeWebSocketPlugin : Plugin() {
                     append("\r\n")
                 }
 
-                val out = sock.getOutputStream()
+                val out = connectedSock.getOutputStream()
                 out.write(handshake.toByteArray(Charsets.UTF_8))
                 out.flush()
 
-                val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 65536))
+                val input = DataInputStream(BufferedInputStream(connectedSock.getInputStream(), 65536))
                 val headerBuf = ByteArrayOutputStream()
                 var matched = 0
                 while (matched < 4) {
@@ -116,7 +117,7 @@ class NativeWebSocketPlugin : Plugin() {
                     throw IllegalStateException("WebSocket upgrade failed: $statusLine")
                 }
 
-                val managed = ManagedSocket(socketId, sock, out)
+                val managed = ManagedSocket(socketId, connectedSock, out)
                 sockets[socketId] = managed
 
                 val openRes = JSObject()
