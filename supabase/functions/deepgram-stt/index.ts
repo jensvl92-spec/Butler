@@ -60,9 +60,20 @@ serve(async (req: Request) => {
         });
     }
 
-    const language = url.searchParams.get('language') || 'multi';
+    const language = url.searchParams.get('language') || 'nl';
     const sampleRate = url.searchParams.get('sample_rate');
     const encoding = url.searchParams.get('encoding');
+    const diarizeParam = url.searchParams.get('diarize');
+    const endpointingRaw = parseInt(url.searchParams.get('endpointing') || '500', 10);
+    const utteranceEndRaw = parseInt(url.searchParams.get('utterance_end_ms') || '1200', 10);
+
+    const endpointing = Number.isFinite(endpointingRaw)
+        ? String(Math.max(200, Math.min(3000, endpointingRaw)))
+        : '500';
+    const utteranceEndMs = Number.isFinite(utteranceEndRaw)
+        ? String(Math.max(1000, Math.min(5000, utteranceEndRaw)))
+        : '1200';
+    const enableDiarize = diarizeParam !== 'false';
 
     let normalizedLanguage = language;
     if (language.includes('-')) {
@@ -77,8 +88,10 @@ serve(async (req: Request) => {
         punctuate: 'true',
         interim_results: 'true',
         smart_format: 'true',
-        endpointing: '300',
-        utterance_end_ms: '1000'
+        vad_events: 'true',
+        endpointing,
+        utterance_end_ms: utteranceEndMs,
+        ...(enableDiarize ? { diarize: 'true' } : {}),
     };
 
     if (encoding && encoding !== 'undefined' && encoding !== 'null') {
@@ -110,20 +123,35 @@ serve(async (req: Request) => {
         deepgramSocket.onmessage = (event) => {
             try {
                 const data = JSON.parse(event.data);
-                if (data.channel?.alternatives?.[0]?.transcript) {
-                    const transcript = data.channel.alternatives[0].transcript;
-                    if (transcript.trim() && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(JSON.stringify({
-                            type: 'transcript',
-                            transcript,
-                            is_final: data.is_final === true,
-                            speech_final: data.speech_final === true,
-                            confidence: data.channel.alternatives[0].confidence
-                        }));
-                    }
+                if (data.type === 'SpeechStarted' && clientSocket.readyState === WebSocket.OPEN) {
+                    clientSocket.send(JSON.stringify({ type: 'speech_started' }));
+                    return;
                 }
                 if (data.type === 'UtteranceEnd' && clientSocket.readyState === WebSocket.OPEN) {
                     clientSocket.send(JSON.stringify({ type: 'utterance_end' }));
+                    return;
+                }
+                const alt = data.channel?.alternatives?.[0];
+                const transcript = typeof alt?.transcript === 'string' ? alt.transcript : '';
+                const fromFinalize = data.from_finalize === true;
+                if ((transcript.trim() || fromFinalize) && clientSocket.readyState === WebSocket.OPEN) {
+                    const words = Array.isArray(alt?.words)
+                        ? alt.words.map((w: any) => ({
+                            word: w.word,
+                            punctuated_word: w.punctuated_word || w.word,
+                            speaker: typeof w.speaker === 'number' ? w.speaker : undefined,
+                            confidence: typeof w.confidence === 'number' ? w.confidence : undefined,
+                        }))
+                        : undefined;
+                    clientSocket.send(JSON.stringify({
+                        type: 'transcript',
+                        transcript,
+                        is_final: data.is_final === true,
+                        speech_final: data.speech_final === true,
+                        from_finalize: fromFinalize,
+                        confidence: alt?.confidence,
+                        ...(words ? { words } : {}),
+                    }));
                 }
             } catch (e) {
                 console.error('[Deepgram] Parse error:', e);
@@ -151,8 +179,13 @@ serve(async (req: Request) => {
             } else if (typeof event.data === 'string') {
                 try {
                     const msg = JSON.parse(event.data);
-                    if (msg.type === 'close') {
+                    if (msg.type === 'finalize') {
+                        deepgramSocket.send(JSON.stringify({ type: 'Finalize' }));
+                    } else if (msg.type === 'close') {
                         isClosing = true;
+                        try {
+                            deepgramSocket.send(JSON.stringify({ type: 'CloseStream' }));
+                        } catch { }
                         deepgramSocket.close();
                     } else if (msg.type === 'keepalive') {
                         deepgramSocket.send(JSON.stringify({ type: 'KeepAlive' }));

@@ -257,15 +257,36 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
   const [startedTimers, setStartedTimers] = useState<Record<string, boolean>>({})
   const chatEndRef = useRef<HTMLDivElement>(null)
 
-  const { isListening, isStarting, isFinalizing, partialTranscript, startListening, stopListening, error: voiceError, isWhisper } = useDeepgramVoice({
+  const isWhisperRef = useRef(false)
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const suppressNextClickRef = useRef(false)
+
+  const {
+    isListening,
+    isStarting,
+    isFinalizing,
+    partialTranscript,
+    audioLevel,
+    isHoldMode,
+    activeEngine,
+    startListening,
+    stopListening,
+    setHoldMode,
+    error: voiceError,
+    isWhisper
+  } = useDeepgramVoice({
     language: uiState.language,
     onTranscript: (text) => setInputText(text),
     onFinalTranscript: (text) => {
-      const wasWhispering = isWhisper;
+      const wasWhispering = isWhisperRef.current;
       setInputText('');
       sendMessage(text, { isWhisper: wasWhispering });
     }
   });
+
+  useEffect(() => {
+    isWhisperRef.current = isWhisper;
+  }, [isWhisper]);
 
   // Global Voice Trigger (Deep Links / Widget) — only active on primary AIChat instance
   useEffect(() => {
@@ -1321,18 +1342,34 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
 
       {/* Voice Transcript & Listening Waveform Indicator */}
       {isListening && (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '6px 0', background: isFinalizing ? 'rgba(99, 102, 241, 0.12)' : 'rgba(239, 68, 68, 0.08)', borderRadius: '12px', margin: '4px 12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '6px 12px', background: isFinalizing ? 'rgba(99, 102, 241, 0.12)' : isHoldMode ? 'rgba(245, 158, 11, 0.14)' : 'rgba(239, 68, 68, 0.08)', borderRadius: '12px', margin: '4px 12px' }}>
           <div className="waveform-bars">
-            <div className="waveform-bar" style={{ background: isFinalizing ? '#818cf8' : '#ef4444' }} />
-            <div className="waveform-bar" style={{ background: isFinalizing ? '#818cf8' : '#ef4444' }} />
-            <div className="waveform-bar" style={{ background: isFinalizing ? '#818cf8' : '#ef4444' }} />
-            <div className="waveform-bar" style={{ background: isFinalizing ? '#818cf8' : '#ef4444' }} />
-            <div className="waveform-bar" style={{ background: isFinalizing ? '#818cf8' : '#ef4444' }} />
+            {[0.55, 0.85, 1.0, 0.8, 0.5].map((weight, idx) => {
+              const dynamicHeight = isFinalizing
+                ? 8
+                : Math.max(5, Math.min(22, Math.round(5 + (audioLevel / 100) * 17 * weight)));
+              return (
+                <div
+                  key={idx}
+                  className="waveform-bar"
+                  style={{
+                    background: isFinalizing ? '#818cf8' : isHoldMode ? '#f59e0b' : '#ef4444',
+                    height: `${dynamicHeight}px`,
+                    animation: activeEngine === 'deepgram' ? 'none' : undefined,
+                    transition: 'height 80ms ease-out'
+                  }}
+                />
+              );
+            })}
           </div>
-          <span style={{ fontSize: '0.8rem', color: isFinalizing ? '#a5b4fc' : '#ef4444', fontWeight: 600 }}>
+          <span style={{ fontSize: '0.8rem', color: isFinalizing ? '#a5b4fc' : isHoldMode ? '#fbbf24' : '#ef4444', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {partialTranscript
-              ? `${isWhisper ? '🤫 ' : ''}${partialTranscript}${isFinalizing ? ' …' : ''}`
-              : isFinalizing ? 'Even verwerken...' : 'Butler luistert...'}
+              ? `${isHoldMode ? '🔒 ' : isWhisper ? '🤫 ' : ''}${partialTranscript}${isFinalizing ? ' …' : ''}`
+              : isFinalizing
+                ? 'Even verwerken...'
+                : isHoldMode
+                  ? '🔒 Blijf vasthouden — laat los om te versturen'
+                  : 'Butler luistert...'}
           </span>
         </div>
       )}
@@ -1344,13 +1381,47 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Vraag Butler iets of tik op de microfoon..."
+            placeholder="Vraag Butler iets of tik/houd microfoon vast..."
             disabled={false}
           />
           <button
             type="button"
             className={`voice-btn ${isListening ? 'listening' : ''} ${isStarting ? 'connecting' : ''}`}
+            onPointerDown={() => {
+              if (isStarting || isListening) return;
+              if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+              holdTimerRef.current = setTimeout(() => {
+                holdTimerRef.current = null;
+                suppressNextClickRef.current = true;
+                stopCurrentSpeech();
+                startListening();
+                setHoldMode(true);
+              }, 380);
+            }}
+            onPointerUp={() => {
+              if (holdTimerRef.current) {
+                clearTimeout(holdTimerRef.current);
+                holdTimerRef.current = null;
+              }
+              if (isHoldMode) {
+                setHoldMode(false);
+              }
+            }}
+            onPointerCancel={() => {
+              if (holdTimerRef.current) {
+                clearTimeout(holdTimerRef.current);
+                holdTimerRef.current = null;
+              }
+              if (isHoldMode) {
+                setHoldMode(false);
+              }
+            }}
+            onContextMenu={(e) => e.preventDefault()}
             onClick={() => {
+              if (suppressNextClickRef.current) {
+                suppressNextClickRef.current = false;
+                return;
+              }
               stopCurrentSpeech();
               if (isListening) {
                 stopListening('user_tap');
@@ -1359,10 +1430,14 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
               }
             }}
             disabled={isStarting}
-            style={{ backgroundColor: isListening ? '#ef4444' : isStarting ? '#eab308' : undefined }}
-            title={isListening ? 'Stop met luisteren' : 'Start spraakherkenning'}
+            style={{
+              backgroundColor: isHoldMode ? '#f59e0b' : isListening ? '#ef4444' : isStarting ? '#eab308' : undefined,
+              touchAction: 'none',
+              userSelect: 'none'
+            }}
+            title={isListening ? 'Tik om direct te verzenden' : 'Tik (handsfree) of houd ingedrukt (push-to-talk)'}
           >
-            {isListening ? '🛑' : isStarting ? '⏳' : '🎙️'}
+            {isHoldMode ? '🔒' : isListening ? '🛑' : isStarting ? '⏳' : '🎙️'}
           </button>
           <button type="submit" disabled={loading || !inputText.trim()}>
             {loading ? '...' : 'Verstuur'}

@@ -5,6 +5,7 @@ import com.aiha.app.FloatingButtonPlugin;
 import com.aiha.app.TimerPlugin;
 import com.aiha.app.DeviceControlPlugin;
 import com.aiha.app.NativeWebSocketPlugin;
+import com.aiha.app.NativeAudioCapturePlugin;
 import android.content.Intent;
 import android.os.Bundle;
 import android.webkit.WebSettings;
@@ -18,6 +19,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(TimerPlugin.class);
         registerPlugin(DeviceControlPlugin.class);
         registerPlugin(NativeWebSocketPlugin.class);
+        registerPlugin(NativeAudioCapturePlugin.class);
         super.onCreate(savedInstanceState);
         configureWebViewForMedia();
         checkVoiceIntent(getIntent());

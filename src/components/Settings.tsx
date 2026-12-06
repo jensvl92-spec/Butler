@@ -29,6 +29,11 @@ import {
     synthesizeGeminiTTS,
     synthesizeDeepgramTTS
 } from '../utils/speechUtils';
+import {
+    STTProviderPreference,
+    getSTTConfig,
+    saveSTTConfig
+} from '../utils/turnDetector';
 import { logger } from '../utils/logger';
 
 interface FloatingButtonPlugin {
@@ -71,6 +76,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
     const [snoozeUntil, setSnoozeUntil] = useState<number | null>(null);
     const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState(true);
     const [clearingHistory, setClearingHistory] = useState(false);
+
+    // SOTA STT Voice Input Settings
+    const initialStt = getSTTConfig();
+    const [sttProvider, setSttProvider] = useState<STTProviderPreference>(initialStt.provider);
+    const [sttBackgroundFilter, setSttBackgroundFilter] = useState<boolean>(initialStt.backgroundFilter);
 
     // Neural TTS Voice Settings
     const initialTts = getTTSConfig();
@@ -1365,6 +1375,75 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                 >
                     Log Out
                 </button>
+            </div>
+
+            {/* SOTA Speech-to-Text Section */}
+            <div style={{
+                marginBottom: '24px',
+                padding: '16px',
+                background: 'rgba(239, 68, 68, 0.07)',
+                borderRadius: '12px',
+                border: '1px solid rgba(239, 68, 68, 0.25)'
+            }}>
+                <h3 style={{ margin: '0 0 8px 0' }}>🎙️ Spraakherkenning (SOTA STT)</h3>
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: 1.4 }}>
+                    Onbeperkte spreekduur met slimme pauzedetectie (stopt vlot na een afgeronde zin, wacht automatisch als je midden in een zin nadenkt). Tip: houd de microfoon ingedrukt voor Push-to-Talk.
+                </p>
+
+                <div style={{ marginBottom: '12px' }}>
+                    <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, marginBottom: '4px', color: 'var(--text-primary, #ffffff)' }}>
+                        Spraakherkenning-engine
+                    </label>
+                    <select
+                        value={sttProvider}
+                        onChange={(e) => {
+                            const val = e.target.value as STTProviderPreference;
+                            setSttProvider(val);
+                            saveSTTConfig({ provider: val });
+                        }}
+                        style={{
+                            width: '100%',
+                            padding: '9px 12px',
+                            borderRadius: '8px',
+                            border: '1px solid var(--border, #3a3a4a)',
+                            background: 'var(--bg-elevated, #252532)',
+                            color: 'var(--text-primary, #ffffff)',
+                            fontSize: '0.84rem'
+                        }}
+                    >
+                        <option value="deepgram" style={{ background: '#1a1a24', color: '#ffffff' }}>
+                            ✨ Deepgram Nova-3 Streaming (Aanbevolen — lange opdrachten & ruisfilter)
+                        </option>
+                        <option value="native" style={{ background: '#1a1a24', color: '#ffffff' }}>
+                            📱 Apparaat (Android/Web Speech — gratis offline fallback)
+                        </option>
+                    </select>
+                </div>
+
+                {sttProvider === 'deepgram' && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                        <div>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary, #ffffff)' }}>
+                                🎯 Achtergrondspraak &amp; TV-filter
+                            </div>
+                            <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                                Near-field microfoongate + spreker-lock negeert tv en gesprekken op afstand.
+                            </div>
+                        </div>
+                        <label className="toggle-switch">
+                            <input
+                                type="checkbox"
+                                checked={sttBackgroundFilter}
+                                onChange={() => {
+                                    const next = !sttBackgroundFilter;
+                                    setSttBackgroundFilter(next);
+                                    saveSTTConfig({ backgroundFilter: next });
+                                }}
+                            />
+                            <span className="toggle-slider"></span>
+                        </label>
+                    </div>
+                )}
             </div>
 
             {/* Neural Voice & TTS Section */}
