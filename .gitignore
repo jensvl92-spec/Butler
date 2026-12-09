@@ -1,0 +1,37 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+google-services.json
+android/app/google-services.json
+android/key.properties
+*.keystore
+*.jks
+*.p12
+*.pem
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+*.apk
+*.aab
+*.log
+build_log*.txt
+gradle_error_log.txt
+
+# Android / Gradle
+android/local.properties
+android/.gradle/
+android/app/build/
+android/build/
+
+# Python / Misc / Tooling
+__pycache__/
+*.pyc
+venv/
+.DS_Store
+.gemini/
+.agent/
+.trunk/
+butler_addon/
+supabase/.temp/

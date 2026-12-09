@@ -1,0 +1,709 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Chart from 'react-apexcharts';
+import { ApexOptions } from 'apexcharts';
+import { useApp } from '../lib/AppContext';
+import { buildHAUrl, sanitizeHAToken, fetchWithTimeout } from '../utils/home-assistant';
+import {
+    GraphPoint,
+    resolvePeriodMs,
+    applyFormulaToPoints,
+    extractAttributeTimeSeries
+} from '../utils/graphData';
+import { AIChat } from './AIChat';
+
+export interface GraphSeries {
+    entity_id: string;
+    label: string;
+    color?: string;
+    yAxis?: 'left' | 'right';
+    source?: 'history' | 'attribute';
+    attribute_paths?: string[];
+    time_key?: string;
+    value_key?: string;
+    formula?: string;
+    unit?: string;
+    decimals?: number;
+}
+
+export interface GraphConfig {
+    id: string;
+    title: string;
+    period: '1h' | '6h' | '12h' | '24h' | '48h' | '1d' | '3d' | '7d' | '10d' | '14d' | '30d' | string;
+    series: GraphSeries[];
+    chartType?: 'line' | 'stepline' | 'bar';
+    showNowLine?: boolean;
+    createdAt: number;
+}
+
+interface GraphsProps {
+    onBack: () => void;
+}
+
+const STORAGE_KEY = 'butler_graphs';
+const MAX_GRAPHS = 5;
+
+// Default colors for series
+const defaultColors = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
+
+class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null }> {
+    constructor(props: { children: React.ReactNode }) {
+        super(props);
+        this.state = { hasError: false, error: null };
+    }
+
+    static getDerivedStateFromError(error: any) {
+        return { hasError: true, error };
+    }
+
+    componentDidCatch(error: any, errorInfo: any) {
+        console.error("ApexCharts Error:", error, errorInfo);
+    }
+
+    render() {
+        if (this.state.hasError) {
+            return (
+                <div style={{ height: 300, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444', textAlign: 'center', padding: '16px' }}>
+                    <p style={{ fontWeight: 'bold' }}>⚠️ Graph Error</p>
+                    <p style={{ fontSize: '0.8rem', marginTop: '8px' }}>{this.state.error?.message || 'Unknown render error'}</p>
+                </div>
+            );
+        }
+        return this.props.children;
+    }
+}
+
+// Memoized Graph Card Component to prevent unnecessary re-renders
+const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, warning }: {
+    graph: GraphConfig;
+    seriesData: GraphPoint[][] | undefined;
+    onDelete: (id: string) => void;
+    loading: boolean;
+    error: string | undefined;
+    warning?: string | undefined;
+}) => {
+    const isAttributeGraph = graph.series.some(s => s.source === 'attribute');
+    const hasFormula = graph.series.some(s => Boolean(s.formula && s.formula.trim()));
+
+    // Build series array indexed by position (supports multiple series sharing the same entity_id)
+    const series = useMemo(() => {
+        if (!seriesData) return [];
+        return graph.series.map((s, idx) => ({
+            name: s.label,
+            data: seriesData[idx] || []
+        }));
+    }, [graph, seriesData]);
+
+    const { hasData, minDataX, maxDataX } = useMemo(() => {
+        let found = false;
+        let minX = Infinity;
+        let maxX = -Infinity;
+        for (const s of series) {
+            for (const pt of s.data) {
+                found = true;
+                if (pt.x < minX) minX = pt.x;
+                if (pt.x > maxX) maxX = pt.x;
+            }
+        }
+        return {
+            hasData: found,
+            minDataX: found ? minX : undefined,
+            maxDataX: found ? maxX : undefined
+        };
+    }, [series]);
+
+    const apexType: 'line' | 'bar' = graph.chartType === 'bar' ? 'bar' : 'line';
+
+    // Build ApexCharts options
+    const options = useMemo<ApexOptions>(() => {
+        const hasRightAxis = graph.series.some(s => s.yAxis === 'right');
+        const now = Date.now();
+        const hasFuturePoints = typeof maxDataX === 'number' && maxDataX > now + 60_000;
+        const useDataRange = isAttributeGraph || hasFuturePoints;
+
+        const minTime = useDataRange && typeof minDataX === 'number'
+            ? minDataX
+            : now - resolvePeriodMs(graph.period);
+        const maxTime = useDataRange && typeof maxDataX === 'number'
+            ? maxDataX
+            : now;
+
+        const showNowMarker = (graph.showNowLine !== false) &&
+            useDataRange &&
+            typeof minDataX === 'number' &&
+            typeof maxDataX === 'number' &&
+            now >= minDataX &&
+            now <= maxDataX;
+
+        const primaryUnit = graph.series.find(s => s.unit)?.unit;
+        const primaryDecimals = graph.series.find(s => typeof s.decimals === 'number')?.decimals;
+
+        const formatYAxis = (val: number) => {
+            if (!Number.isFinite(val)) return '';
+            const formatted = typeof primaryDecimals === 'number'
+                ? val.toFixed(primaryDecimals)
+                : Number(val.toFixed(3)).toString();
+            return primaryUnit ? `${formatted} ${primaryUnit}` : formatted;
+        };
+
+        return {
+            chart: {
+                type: apexType,
+                height: 300,
+                background: 'transparent',
+                toolbar: { show: true, tools: { download: false, zoom: false, selection: false, zoomin: true, zoomout: true, pan: false, reset: true } },
+                zoom: { enabled: false },
+                animations: { enabled: false }
+            },
+            theme: { mode: 'dark' },
+            stroke: {
+                curve: graph.chartType === 'stepline' ? 'stepline' : 'smooth',
+                width: apexType === 'bar' ? 0 : 2
+            },
+            dataLabels: { enabled: false },
+            xaxis: {
+                type: 'datetime',
+                labels: { datetimeUTC: false },
+                min: minTime,
+                max: maxTime,
+                tooltip: { enabled: false }
+            },
+            yaxis: hasRightAxis
+                ? [
+                    {
+                        title: { text: 'Left Axis' },
+                        seriesName: graph.series.filter(s => s.yAxis !== 'right').map(s => s.label)
+                    },
+                    {
+                        opposite: true,
+                        title: { text: 'Right Axis' },
+                        seriesName: graph.series.filter(s => s.yAxis === 'right').map(s => s.label)
+                    }
+                ]
+                : {
+                    labels: {
+                        formatter: formatYAxis
+                    }
+                },
+            annotations: showNowMarker
+                ? {
+                    xaxis: [
+                        {
+                            x: now,
+                            borderColor: '#f59e0b',
+                            strokeDashArray: 4,
+                            label: {
+                                text: 'Nu',
+                                orientation: 'horizontal',
+                                style: {
+                                    color: '#111827',
+                                    background: '#f59e0b',
+                                    fontSize: '11px',
+                                    fontWeight: 700
+                                }
+                            }
+                        }
+                    ]
+                }
+                : undefined,
+            tooltip: {
+                x: { format: 'dd MMM HH:mm' },
+                y: {
+                    formatter: (val: number, opts?: { seriesIndex?: number }) => {
+                        if (!Number.isFinite(val)) return '-';
+                        const sCfg = typeof opts?.seriesIndex === 'number' ? graph.series[opts.seriesIndex] : undefined;
+                        const dec = typeof sCfg?.decimals === 'number' ? sCfg.decimals : primaryDecimals;
+                        const unit = sCfg?.unit || primaryUnit || '';
+                        const numText = typeof dec === 'number' ? val.toFixed(dec) : Number(val.toFixed(4)).toString();
+                        return unit ? `${numText} ${unit}` : numText;
+                    }
+                }
+            },
+            legend: { position: 'top' },
+            colors: graph.series.map((s, i) => s.color || defaultColors[i % defaultColors.length]),
+            grid: { borderColor: 'var(--border)' }
+        };
+    }, [graph, apexType, isAttributeGraph, minDataX, maxDataX]);
+
+    const subtitleBadges = [
+        isAttributeGraph ? 'Live' : graph.period,
+        `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}`,
+        hasFormula ? 'Formule' : null
+    ].filter(Boolean).join(' • ');
+
+    return (
+        <div
+            style={{
+                background: 'var(--bg-card)',
+                borderRadius: '16px',
+                border: '1px solid var(--border)',
+                padding: '16px',
+                position: 'relative',
+                overflow: 'hidden'
+            }}
+        >
+            {/* Graph Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '8px' }}>
+                <div style={{ minWidth: 0 }}>
+                    <h3 style={{ margin: 0, fontSize: '1.1rem', overflowWrap: 'break-word' }}>{graph.title}</h3>
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                        {subtitleBadges}
+                    </span>
+                </div>
+                <button
+                    onClick={() => onDelete(graph.id)}
+                    style={{
+                        background: 'rgba(239, 68, 68, 0.2)',
+                        border: 'none',
+                        borderRadius: '8px',
+                        padding: '8px 12px',
+                        color: '#ef4444',
+                        cursor: 'pointer',
+                        flexShrink: 0
+                    }}
+                >
+                    Delete
+                </button>
+            </div>
+
+            {warning && !loading && !error && (
+                <div style={{
+                    marginBottom: '10px',
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(245, 158, 11, 0.12)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    color: '#fbbf24',
+                    fontSize: '0.78rem',
+                    lineHeight: 1.4,
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word'
+                }}>
+                    ⚠️ {warning}
+                </div>
+            )}
+
+            {/* Chart */}
+            {loading ? (
+                <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <span>Loading...</span>
+                </div>
+            ) : error ? (
+                <div style={{
+                    minHeight: 240,
+                    padding: '16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    textAlign: 'center',
+                    color: 'var(--text-secondary)',
+                    maxWidth: '100%',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word'
+                }}>
+                    <span style={{ fontSize: '2rem', marginBottom: '8px' }}>📉</span>
+                    <span style={{ maxWidth: '100%', lineHeight: 1.45, fontSize: '0.9rem' }}>{error}</span>
+                    <span style={{ fontSize: '0.8rem', marginTop: '8px', opacity: 0.8 }}>
+                        Vraag Butler om de exacte sensor-ID&apos;s uit Home Assistant te controleren
+                    </span>
+                </div>
+            ) : !hasData ? (
+                <div style={{ height: 300, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', textAlign: 'center', padding: '16px' }}>
+                    <span style={{ fontSize: '2rem', marginBottom: '8px' }}>📊</span>
+                    <span>Geen datapunten gevonden voor deze periode</span>
+                </div>
+            ) : (
+                <ChartErrorBoundary>
+                    <Chart
+                        key={`${graph.id}-${apexType}-${seriesData ? 'loaded' : 'loading'}`}
+                        options={options}
+                        series={series}
+                        type={apexType}
+                        height={300}
+                    />
+                </ChartErrorBoundary>
+            )}
+        </div>
+    );
+});
+
+// Main Component
+export function Graphs({ onBack }: GraphsProps) {
+    const { activeConnection, entityStates } = useApp();
+    const [graphs, setGraphs] = useState<GraphConfig[]>(() => {
+        try {
+            const stored = localStorage.getItem(STORAGE_KEY);
+            const parsed = stored ? JSON.parse(stored) : [];
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            console.error('Failed to parse stored graphs:', e);
+            return [];
+        }
+    });
+    const [chartData, setChartData] = useState<Record<string, GraphPoint[][]>>({});
+    const [loading, setLoading] = useState<Record<string, boolean>>({});
+    const [errors, setErrors] = useState<Record<string, string>>({});
+    const [warnings, setWarnings] = useState<Record<string, string>>({});
+    const [refreshNonce, setRefreshNonce] = useState(0);
+
+    // Stay in sync when a graph is created while Graphs view is already open
+    useEffect(() => {
+        const handleExternalUpdate = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            if (Array.isArray(detail)) {
+                setGraphs(detail);
+            }
+        };
+        window.addEventListener('butler-graphs-updated', handleExternalUpdate);
+        return () => window.removeEventListener('butler-graphs-updated', handleExternalUpdate);
+    }, []);
+
+    // Save graphs to localStorage when they change
+    useEffect(() => {
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(graphs));
+        } catch { }
+    }, [graphs]);
+
+    // Fetch live HA history and/or attribute time-series + evaluate any AI formulas
+    const fetchGraphData = useCallback(async (graph: GraphConfig, signal?: AbortSignal) => {
+        if (!activeConnection) return;
+
+        setLoading(prev => ({ ...prev, [graph.id]: true }));
+        setErrors(prev => ({ ...prev, [graph.id]: '' }));
+        setWarnings(prev => ({ ...prev, [graph.id]: '' }));
+
+        try {
+            const now = new Date();
+            const periodMs = resolvePeriodMs(graph.period);
+            const startTime = new Date(now.getTime() - periodMs);
+            const token = sanitizeHAToken(activeConnection.api_token || (activeConnection as any).token || '');
+            const hasKnownEntityMap = entityStates && Object.keys(entityStates).length > 0;
+
+            // Deduplicate HA fetches when multiple series share the same entity_id (e.g. raw + formula)
+            const liveStatePromises = new Map<string, Promise<{ stateObj: any | null; httpStatus?: number; error?: string }>>();
+            const historyPromises = new Map<string, Promise<{ points: GraphPoint[]; httpStatus?: number; error?: string }>>();
+
+            const getLiveEntityState = (entityId: string) => {
+                if (!liveStatePromises.has(entityId)) {
+                    liveStatePromises.set(entityId, (async () => {
+                        try {
+                            const url = buildHAUrl(`/api/states/${encodeURIComponent(entityId)}`, activeConnection.api_url);
+                            const res = await fetchWithTimeout(url, {
+                                headers: { Authorization: `Bearer ${token}` }
+                            }, 15000);
+                            if (res.ok) {
+                                const stateObj = await res.json();
+                                return { stateObj };
+                            }
+                            if (res.status === 404) {
+                                return { stateObj: null, httpStatus: 404 };
+                            }
+                            // Fallback to cached WebSocket state if REST returned transient error
+                            if (entityStates?.[entityId]) {
+                                return { stateObj: entityStates[entityId] };
+                            }
+                            return { stateObj: null, httpStatus: res.status };
+                        } catch (e: any) {
+                            if (entityStates?.[entityId]) {
+                                return { stateObj: entityStates[entityId] };
+                            }
+                            return { stateObj: null, error: e?.message || 'netwerkfout' };
+                        }
+                    })());
+                }
+                return liveStatePromises.get(entityId)!;
+            };
+
+            const getHistoryPoints = (entityId: string) => {
+                if (!historyPromises.has(entityId)) {
+                    historyPromises.set(entityId, (async () => {
+                        try {
+                            const historyPath = `/api/history/period/${encodeURIComponent(startTime.toISOString())}`;
+                            const url = `${buildHAUrl(historyPath, activeConnection.api_url)}?filter_entity_id=${encodeURIComponent(entityId)}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response=1&no_attributes=1`;
+
+                            const res = await fetchWithTimeout(url, {
+                                headers: { Authorization: `Bearer ${token}` }
+                            }, 20000);
+
+                            if (!res.ok) {
+                                return { points: [], httpStatus: res.status };
+                            }
+
+                            const data = await res.json();
+                            const history = Array.isArray(data?.[0]) ? data[0] : [];
+
+                            const points: GraphPoint[] = history
+                                .filter((p: any) => {
+                                    const raw = typeof p.state === 'string' ? p.state.trim() : p.state;
+                                    if (raw === '' || raw === null || raw === undefined) return false;
+                                    const num = Number(raw);
+                                    const ts = new Date(p.last_changed || p.last_updated).getTime();
+                                    return Number.isFinite(num) && Number.isFinite(ts);
+                                })
+                                .map((p: any) => ({
+                                    x: new Date(p.last_changed || p.last_updated).getTime(),
+                                    y: Number(typeof p.state === 'string' ? p.state.trim() : p.state)
+                                }));
+
+                            return { points };
+                        } catch (e: any) {
+                            return { points: [], error: e?.message || 'netwerkfout' };
+                        }
+                    })());
+                }
+                return historyPromises.get(entityId)!;
+            };
+
+            const allSeriesPoints: GraphPoint[][] = new Array(graph.series.length).fill([]);
+            let hasAnyData = false;
+            const missingEntities: string[] = [];
+            const formulaErrors: string[] = [];
+            const networkFailedEntities: string[] = [];
+            let lastFetchError = '';
+
+            await Promise.all(graph.series.map(async (s, idx) => {
+                if (signal?.aborted) return;
+                try {
+                    const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
+                    let rawPoints: GraphPoint[] = [];
+
+                    if (s.source === 'attribute') {
+                        const { stateObj, httpStatus, error: fetchErr } = await getLiveEntityState(s.entity_id);
+                        if (signal?.aborted) return;
+
+                        if (!stateObj) {
+                            if (httpStatus === 404 || !existsInHA) {
+                                if (!missingEntities.includes(s.entity_id)) missingEntities.push(s.entity_id);
+                            } else {
+                                lastFetchError = fetchErr || (httpStatus ? `HTTP ${httpStatus}` : 'netwerkfout');
+                                networkFailedEntities.push(s.entity_id);
+                            }
+                            allSeriesPoints[idx] = [];
+                            return;
+                        }
+
+                        const extracted = extractAttributeTimeSeries(stateObj.attributes, {
+                            attributePaths: s.attribute_paths,
+                            timeKey: s.time_key,
+                            valueKey: s.value_key,
+                            extendLastStep: graph.chartType === 'stepline'
+                        });
+                        rawPoints = extracted.points;
+                    } else {
+                        const { points, httpStatus, error: fetchErr } = await getHistoryPoints(s.entity_id);
+                        if (signal?.aborted) return;
+
+                        if (httpStatus || fetchErr) {
+                            lastFetchError = fetchErr || `HTTP ${httpStatus}`;
+                            networkFailedEntities.push(s.entity_id);
+                            allSeriesPoints[idx] = [];
+                            return;
+                        }
+                        rawPoints = points;
+                    }
+
+                    let finalPoints = rawPoints;
+                    if (rawPoints.length > 0 && (s.formula || typeof s.decimals === 'number')) {
+                        try {
+                            finalPoints = applyFormulaToPoints(rawPoints, s.formula, s.decimals);
+                        } catch (fe: any) {
+                            formulaErrors.push(`${s.label}: ${fe?.message || 'ongeldige formule'}`);
+                            finalPoints = [];
+                        }
+                    }
+
+                    allSeriesPoints[idx] = finalPoints;
+                    if (finalPoints.length > 0) {
+                        hasAnyData = true;
+                    } else if (!existsInHA && !missingEntities.includes(s.entity_id)) {
+                        missingEntities.push(s.entity_id);
+                    }
+                } catch (e: any) {
+                    if (signal?.aborted || e?.name === 'AbortError') return;
+                    lastFetchError = e?.message || 'netwerkfout';
+                    networkFailedEntities.push(s.entity_id);
+                    allSeriesPoints[idx] = [];
+                }
+            }));
+
+            if (signal?.aborted) return;
+            setChartData(prev => ({ ...prev, [graph.id]: allSeriesPoints }));
+
+            if (!hasAnyData) {
+                let msg = 'Geen numerieke data beschikbaar voor deze periode';
+                if (formulaErrors.length > 0) {
+                    msg = `Formulefout: ${formulaErrors.join('; ')}`;
+                } else if (missingEntities.length > 0) {
+                    msg = `Sensoren bestaan niet in Home Assistant: ${missingEntities.join(', ')}`;
+                } else if (networkFailedEntities.length > 0) {
+                    msg = `Kon grafiekdata niet ophalen uit Home Assistant (${lastFetchError || 'verbindingsfout'})`;
+                }
+                setErrors(prev => ({ ...prev, [graph.id]: msg }));
+            } else {
+                const warnParts: string[] = [];
+                if (missingEntities.length > 0) {
+                    warnParts.push(`Niet gevonden in HA: ${missingEntities.join(', ')}`);
+                }
+                if (formulaErrors.length > 0) {
+                    warnParts.push(`Formulefout: ${formulaErrors.join('; ')}`);
+                }
+                if (warnParts.length > 0) {
+                    setWarnings(prev => ({ ...prev, [graph.id]: warnParts.join(' • ') }));
+                }
+            }
+        } catch (e: any) {
+            if (e?.name === 'AbortError') return;
+            setErrors(prev => ({ ...prev, [graph.id]: `Kon grafiekdata niet laden (${e?.message || 'onbekende fout'})` }));
+        } finally {
+            if (!signal?.aborted) {
+                setLoading(prev => ({ ...prev, [graph.id]: false }));
+            }
+        }
+    }, [activeConnection, entityStates]);
+
+    const graphSignature = graphs
+        .map(g => `${g.id}:${g.period}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
+        .join('|');
+
+    // Automatically re-render live attribute-based graphs whenever HA pushes an updated state over WebSocket
+    const liveAttributeVersion = useMemo(() => {
+        const attrIds = new Set<string>();
+        for (const g of graphs) {
+            for (const s of g.series || []) {
+                if (s.source === 'attribute' && s.entity_id) {
+                    attrIds.add(s.entity_id);
+                }
+            }
+        }
+        return Array.from(attrIds)
+            .sort()
+            .map(id => `${id}=${entityStates?.[id]?.last_updated || ''}`)
+            .join('|');
+    }, [graphs, entityStates]);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        graphs.forEach(g => fetchGraphData(g, controller.signal));
+        return () => controller.abort();
+    }, [graphSignature, activeConnection?.id, activeConnection?.api_url, liveAttributeVersion, refreshNonce]);
+
+    const deleteGraph = (id: string) => {
+        setGraphs(prev => prev.filter(g => g.id !== id));
+    };
+
+    return (
+        <div style={{ padding: '16px', minHeight: '100vh', background: 'var(--bg-primary)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <button
+                        onClick={onBack}
+                        style={{
+                            background: 'var(--bg-card)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '8px',
+                            padding: '8px 12px',
+                            color: 'var(--text-primary)',
+                            cursor: 'pointer'
+                        }}
+                    >
+                        ← Terug
+                    </button>
+                    <h1 style={{ margin: 0, fontSize: '1.5rem' }}>📊 Grafieken</h1>
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+                        ({graphs.length}/{MAX_GRAPHS})
+                    </span>
+                </div>
+                {graphs.length > 0 && (
+                    <button
+                        onClick={() => setRefreshNonce(n => n + 1)}
+                        title="Vernieuw live data"
+                        style={{
+                            background: 'var(--bg-card)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '8px',
+                            padding: '8px 12px',
+                            color: 'var(--text-primary)',
+                            cursor: 'pointer'
+                        }}
+                    >
+                        ↻
+                    </button>
+                )}
+            </div>
+
+            {graphs.length === 0 && (
+                <div style={{
+                    textAlign: 'center',
+                    padding: '48px 24px',
+                    background: 'var(--bg-card)',
+                    borderRadius: '16px',
+                    border: '1px solid var(--border)'
+                }}>
+                    <div style={{ fontSize: '3rem', marginBottom: '16px' }}>📈</div>
+                    <h2 style={{ margin: '0 0 8px 0' }}>Nog geen grafieken</h2>
+                    <p style={{ color: 'var(--text-secondary)', margin: 0 }}>
+                        Vraag Butler om een grafiek te maken, bv.<br />
+                        <em>"Toon een grafiek van de woonkamertemperatuur van de laatste 24 uur"</em>
+                    </p>
+                </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                {graphs.map(graph => (
+                    <GraphCard
+                        key={graph.id}
+                        graph={graph}
+                        seriesData={chartData[graph.id]}
+                        onDelete={deleteGraph}
+                        loading={!!loading[graph.id]}
+                        error={errors[graph.id]}
+                        warning={warnings[graph.id]}
+                    />
+                ))}
+                <div style={{
+                    marginTop: '24px',
+                    background: 'var(--bg-card)',
+                    borderRadius: '16px',
+                    border: '1px solid var(--border)',
+                    height: '400px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    overflow: 'hidden',
+                    boxShadow: 'var(--shadow-lg)'
+                }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
+                        <span style={{ fontSize: '1.2rem' }}>🤖</span>
+                        <h3 style={{ margin: 0, fontSize: '1rem' }}>Vraag Butler over deze grafieken</h3>
+                    </div>
+                    <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+                        <AIChat disableGlobalVoiceListeners />
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+// Export helper to add graphs from outside (e.g., from App.tsx action handler)
+export function addGraph(
+    config: Omit<GraphConfig, 'id' | 'createdAt'>,
+    setGraphs: React.Dispatch<React.SetStateAction<GraphConfig[]>>
+) {
+    const newGraph: GraphConfig = {
+        ...config,
+        id: `graph_${Date.now()}`,
+        createdAt: Date.now()
+    };
+
+    setGraphs(prev => {
+        // Remove oldest if at max
+        const updated = prev.length >= MAX_GRAPHS
+            ? [...prev.slice(1), newGraph]
+            : [...prev, newGraph];
+
+        // Save to localStorage immediately
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+        return updated;
+    });
+}
