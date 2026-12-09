@@ -5,20 +5,23 @@
 -- ============================================================================
 
 -- 1. Security Helper Functions
+-- SECURITY INVOKER is safe and non-recursive here because ha_connections RLS checks user_id directly.
 CREATE OR REPLACE FUNCTION public.user_owns_connection(p_connection_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1
     FROM public.ha_connections c
     WHERE c.id = p_connection_id
-      AND c.user_id = auth.uid()
+      AND c.user_id = (SELECT auth.uid())
   );
 $$;
+REVOKE ALL ON FUNCTION public.user_owns_connection(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.user_owns_connection(UUID) TO authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION public.set_app_user(p_user_id UUID)
 RETURNS VOID
@@ -30,6 +33,7 @@ BEGIN
   PERFORM set_config('app.current_user_id', p_user_id::text, false);
 END;
 $$;
+REVOKE ALL ON FUNCTION public.set_app_user(UUID) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.set_app_user(UUID) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.cleanup_expired_short_term_memory()
@@ -42,6 +46,8 @@ BEGIN
   DELETE FROM public.short_term_memory WHERE expires_at < NOW();
 END;
 $$;
+REVOKE ALL ON FUNCTION public.cleanup_expired_short_term_memory() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cleanup_expired_short_term_memory() TO service_role;
 
 -- 2. Tenant-Scoped Semantic Memory Search RPC (fixes cross-tenant memory leakage)
 DROP FUNCTION IF EXISTS public.match_memories(VECTOR(1536), FLOAT, INT);
@@ -83,7 +89,8 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.match_memories(VECTOR(1536), FLOAT, INT, UUID) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.match_memories(VECTOR(1536), FLOAT, INT, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.match_memories(VECTOR(1536), FLOAT, INT, UUID) TO service_role;
 
 -- 3. Strict RLS on User-Owned Tables (`ha_connections`, `user_settings`, `user_tokens`, `agents`)
 DO $$
@@ -96,7 +103,7 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.ha_connections', pol.policyname);
   END LOOP;
   CREATE POLICY ha_connections_service_all ON public.ha_connections FOR ALL TO service_role USING (true) WITH CHECK (true);
-  CREATE POLICY ha_connections_owner_all ON public.ha_connections FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+  CREATE POLICY ha_connections_owner_all ON public.ha_connections FOR ALL TO authenticated USING ((SELECT auth.uid()) = user_id) WITH CHECK ((SELECT auth.uid()) = user_id);
 
   -- user_settings
   ALTER TABLE public.user_settings ENABLE ROW LEVEL SECURITY;
@@ -104,7 +111,7 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.user_settings', pol.policyname);
   END LOOP;
   CREATE POLICY user_settings_service_all ON public.user_settings FOR ALL TO service_role USING (true) WITH CHECK (true);
-  CREATE POLICY user_settings_owner_all ON public.user_settings FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+  CREATE POLICY user_settings_owner_all ON public.user_settings FOR ALL TO authenticated USING ((SELECT auth.uid()) = user_id) WITH CHECK ((SELECT auth.uid()) = user_id);
 
   -- user_tokens
   ALTER TABLE public.user_tokens ENABLE ROW LEVEL SECURITY;
@@ -112,7 +119,11 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.user_tokens', pol.policyname);
   END LOOP;
   CREATE POLICY user_tokens_service_all ON public.user_tokens FOR ALL TO service_role USING (true) WITH CHECK (true);
-  CREATE POLICY user_tokens_owner_all ON public.user_tokens FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+  CREATE POLICY user_tokens_owner_all ON public.user_tokens FOR ALL TO authenticated USING ((SELECT auth.uid()) = user_id) WITH CHECK ((SELECT auth.uid()) = user_id);
+
+  -- Missing FK index on scheduled_actions & drop legacy duplicate index on chat_history
+  CREATE INDEX IF NOT EXISTS idx_scheduled_actions_connection_id ON public.scheduled_actions (connection_id);
+  DROP INDEX IF EXISTS public.idx_chat_history_connection;
 
   -- agents (read-only catalog for authenticated users, managed by service_role)
   ALTER TABLE public.agents ENABLE ROW LEVEL SECURITY;
