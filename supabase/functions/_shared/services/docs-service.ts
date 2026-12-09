@@ -118,7 +118,7 @@ export async function getDocument(userId: string, documentId: string) {
     try {
         const token = await getAccessToken(userId);
 
-        const url = `https://docs.googleapis.com/v1/documents/${documentId}`;
+        const url = `https://docs.googleapis.com/v1/documents/`;
 
         const response = await fetch(url, {
             headers: { 'Authorization': `Bearer ${token}` }
@@ -133,7 +133,7 @@ export async function getDocument(userId: string, documentId: string) {
             id: data.documentId,
             title: data.title,
             content,
-            url: `https://docs.google.com/document/d/${documentId}/edit`
+            url: `https://docs.google.com/document/d//edit`
         };
     } catch (e: any) {
         console.error('[DocsService] Error getting document:', e);
@@ -187,7 +187,7 @@ export async function createDocument(userId: string, title: string, initialConte
 
     if (initialContent && initialContent.trim().length > 0) {
         try {
-            const insertResponse = await fetch(`https://docs.googleapis.com/v1/documents/${documentId}:batchUpdate`, {
+            const insertResponse = await fetch(`https://docs.googleapis.com/v1/documents/:batchUpdate`, {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${token}`,
@@ -216,7 +216,7 @@ export async function createDocument(userId: string, title: string, initialConte
     return {
         id: documentId,
         title: data.title,
-        url: `https://docs.google.com/document/d/${documentId}/edit`
+        url: `https://docs.google.com/document/d//edit`
     };
 }
 
@@ -226,7 +226,7 @@ export async function createDocument(userId: string, title: string, initialConte
 export async function appendToDocument(userId: string, documentId: string, text: string) {
     const token = await getAccessToken(userId);
 
-    const docResponse = await fetch(`https://docs.googleapis.com/v1/documents/${documentId}`, {
+    const docResponse = await fetch(`https://docs.googleapis.com/v1/documents/`, {
         headers: { 'Authorization': `Bearer ${token}` }
     });
 
@@ -240,7 +240,7 @@ export async function appendToDocument(userId: string, documentId: string, text:
     const isNewDoc = endIndex <= 2;
     const textToInsert = isNewDoc ? text : '\n' + text;
 
-    const response = await fetch(`https://docs.googleapis.com/v1/documents/${documentId}:batchUpdate`, {
+    const response = await fetch(`https://docs.googleapis.com/v1/documents/:batchUpdate`, {
         method: 'POST',
         headers: {
             'Authorization': `Bearer ${token}`,
@@ -264,7 +264,7 @@ export async function appendToDocument(userId: string, documentId: string, text:
     return {
         id: documentId,
         appended: textToInsert.length,
-        url: `https://docs.google.com/document/d/${documentId}/edit`
+        url: `https://docs.google.com/document/d//edit`
     };
 }
 
@@ -274,7 +274,7 @@ export async function appendToDocument(userId: string, documentId: string, text:
 export async function getDocumentInfo(userId: string, documentId: string) {
     const token = await getAccessToken(userId);
 
-    const url = `https://docs.googleapis.com/v1/documents/${documentId}?fields=documentId,title`;
+    const url = `https://docs.googleapis.com/v1/documents/?fields=documentId,title`;
 
     const response = await fetch(url, {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -286,6 +286,6 @@ export async function getDocumentInfo(userId: string, documentId: string) {
     return {
         id: data.documentId,
         title: data.title,
-        url: `https://docs.google.com/document/d/${documentId}/edit`
+        url: `https://docs.google.com/document/d//edit`
     };
 }

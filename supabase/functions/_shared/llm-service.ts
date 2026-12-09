@@ -88,7 +88,9 @@ export async function chatCompletion(
                     console.warn(`[LLM] ${candidateModel} returned ${response.status}, failing over to ${modelChain[i + 1]}`);
                     continue;
                 }
-                throw new Error(lastError);
+                const fatalErr: any = new Error(lastError);
+                fatalErr.nonRetryable = !retryable;
+                throw fatalErr;
             }
 
             const data = await response.json();
@@ -108,7 +110,7 @@ export async function chatCompletion(
             return choice.message.content ?? "";
         } catch (err: any) {
             lastError = err?.message || String(err);
-            if (i < modelChain.length - 1) {
+            if (!err?.nonRetryable && i < modelChain.length - 1) {
                 console.warn(`[LLM] ${candidateModel} failed (${lastError}), failing over to ${modelChain[i + 1]}`);
                 continue;
             }

@@ -118,7 +118,7 @@ export async function getSpreadsheetData(userId: string, spreadsheetId: string, 
     try {
         const token = await getAccessToken(userId);
 
-        const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}`;
+        const url = `https://sheets.googleapis.com/v4/spreadsheets//values/${encodeURIComponent(range)}`;
 
         const response = await fetch(url, {
             headers: { 'Authorization': `Bearer ${token}` }
@@ -143,7 +143,7 @@ export async function getSpreadsheetData(userId: string, spreadsheetId: string, 
 export async function updateSpreadsheetData(userId: string, spreadsheetId: string, range: string, values: any[][]) {
     const token = await getAccessToken(userId);
 
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets//values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
 
     const response = await fetch(url, {
         method: 'PUT',
@@ -169,7 +169,7 @@ export async function updateSpreadsheetData(userId: string, spreadsheetId: strin
 export async function appendSpreadsheetData(userId: string, spreadsheetId: string, range: string, values: any[][]) {
     const token = await getAccessToken(userId);
 
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets//values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
 
     const response = await fetch(url, {
         method: 'POST',
@@ -224,7 +224,7 @@ export async function createSpreadsheet(userId: string, title: string) {
 export async function getSpreadsheetInfo(userId: string, spreadsheetId: string) {
     const token = await getAccessToken(userId);
 
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=properties.title,sheets.properties`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/?fields=properties.title,sheets.properties`;
 
     const response = await fetch(url, {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -251,7 +251,7 @@ export async function batchUpdate(userId: string, spreadsheetId: string, request
     const token = await getAccessToken(userId);
 
     const response = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+        `https://sheets.googleapis.com/v4/spreadsheets/:batchUpdate`,
         {
             method: 'POST',
             headers: {

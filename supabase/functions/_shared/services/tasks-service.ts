@@ -115,7 +115,7 @@ export async function getTasks(userId: string, taskListId: string = '@default', 
     try {
         const token = await getAccessToken(userId);
 
-        const url = `https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks?maxResults=${limit}&showCompleted=false`;
+        const url = `https://tasks.googleapis.com/tasks/v1/lists//tasks?maxResults=${limit}&showCompleted=false`;
 
         const response = await fetch(url, {
             headers: { 'Authorization': `Bearer ${token}` }
@@ -148,7 +148,7 @@ export async function createTask(userId: string, title: string, notes?: string, 
     if (notes) taskBody.notes = notes;
     if (dueDate) taskBody.due = new Date(dueDate).toISOString();
 
-    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks`, {
+    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists//tasks`, {
         method: 'POST',
         headers: {
             'Authorization': `Bearer ${token}`,
@@ -174,7 +174,7 @@ export async function createTask(userId: string, title: string, notes?: string, 
 export async function completeTask(userId: string, taskId: string, taskListId: string = '@default') {
     const token = await getAccessToken(userId);
 
-    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks/${taskId}`, {
+    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists//tasks/`, {
         method: 'PATCH',
         headers: {
             'Authorization': `Bearer ${token}`,
@@ -197,7 +197,7 @@ export async function completeTask(userId: string, taskId: string, taskListId: s
 export async function deleteTask(userId: string, taskId: string, taskListId: string = '@default') {
     const token = await getAccessToken(userId);
 
-    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks/${taskId}`, {
+    const response = await fetch(`https://tasks.googleapis.com/tasks/v1/lists//tasks/`, {
         method: 'DELETE',
         headers: { 'Authorization': `Bearer ${token}` }
     });

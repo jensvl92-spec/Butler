@@ -27,43 +27,46 @@ export function getFirebase(): admin.app.App {
 }
 
 export async function sendFCM(token: string, title: string, body: string, category?: string, customData?: Record<string, string>) {
-    const app = getFirebase();
-
-    // Construct message payload for V1 API
-    const message: admin.messaging.Message = {
-        token: token,
-        notification: {
-            title: title,
-            body: body
-        },
-        data: {
-            title: title,
-            body: body,
-            actionId: category || "",
-            ...customData
-        },
-        android: {
-            priority: 'high',
-            notification: {
-                clickAction: category || "FCM_PLUGIN_ACTIVITY",
-                channelId: "butler_channel"
-            }
-        },
-        apns: {
-            payload: {
-                aps: {
-                    category: category,
-                    sound: "default"
-                }
-            }
-        }
-    };
+    if (!token) return null;
 
     try {
+        const app = getFirebase();
+
+        // Construct message payload for V1 API
+        const message: admin.messaging.Message = {
+            token: token,
+            notification: {
+                title: title,
+                body: body
+            },
+            data: {
+                title: title,
+                body: body,
+                actionId: category || "",
+                ...customData
+            },
+            android: {
+                priority: 'high',
+                notification: {
+                    clickAction: category || "FCM_PLUGIN_ACTIVITY",
+                    channelId: "butler_channel"
+                }
+            },
+            apns: {
+                payload: {
+                    aps: {
+                        category: category,
+                        sound: "default"
+                    }
+                }
+            }
+        };
+
         const response = await app.messaging().send(message);
         console.log("✅ FCM Sent:", response);
         return response;
     } catch (error) {
-        console.error("❌ FCM Failed:", error);
+        console.error("❌ FCM Failed (non-fatal):", error);
+        return null;
     }
 }

@@ -138,6 +138,10 @@ export async function verifyConnectionOwnership(
         return { valid: false, status: 403, error: 'Forbidden: connection does not belong to user.' };
     }
 
+    if (conn.api_url && !isSafeExternalUrl(conn.api_url)) {
+        return { valid: false, status: 400, error: 'Unsafe or invalid Home Assistant URL.' };
+    }
+
     return { valid: true, connection: conn };
 }
 

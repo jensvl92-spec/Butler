@@ -8,8 +8,8 @@ on:
         required: true
         default: true
         type: boolean
-      apply_security_migration:
-        description: 'Apply idempotent RLS & schema hardening SQL migration'
+      apply_migrations:
+        description: 'Apply idempotent SQL schema, RLS & RPC migrations'
         required: true
         default: true
         type: boolean
@@ -19,7 +19,7 @@ on:
     paths:
       - '.github/workflows/deploy-supabase.yml'
       - 'supabase/functions/**'
-      - 'supabase/migrations/20261121000001_security_rls_and_schema_hardening.sql'
+      - 'supabase/migrations/**'
       - 'supabase/config.toml'
 
 jobs:
@@ -44,7 +44,7 @@ jobs:
           fi
 
       - name: Setup Supabase CLI
-        uses: supabase/setup-cli@v1
+        uses: supabase/setup-cli@v3
         with:
           version: latest
 
@@ -64,34 +64,36 @@ jobs:
               continue
             fi
             echo "🚀 Deploying Edge Function: ${fn_name}"
-            supabase functions deploy "$fn_name" --remote="$SUPABASE_PROJECT_REF" --yes
+            supabase functions deploy "$fn_name" --project-ref "$SUPABASE_PROJECT_REF" || \
+              supabase functions deploy "$fn_name" --remote="$SUPABASE_PROJECT_REF" --yes
           done
 
-      - name: Apply idempotent RLS & Schema Hardening Migration
-        if: ${{ github.event_name == 'push' || inputs.apply_security_migration }}
+      - name: Apply idempotent SQL Migrations
+        if: ${{ github.event_name == 'push' || inputs.apply_migrations }}
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
         run: |
           set -euo pipefail
-          MIGRATION_FILE="supabase/migrations/20261121000001_security_rls_and_schema_hardening.sql"
-          echo "🛡️ Applying idempotent migration: ${MIGRATION_FILE}"
-          PAYLOAD=$(python3 -c '
+          for mig_file in $(ls -1 supabase/migrations/*.sql | sort); do
+            echo "🛡️ Applying idempotent migration: ${mig_file}"
+            PAYLOAD=$(python3 -c '
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as f:
               print(json.dumps({"query": f.read()}))
-          ' "$MIGRATION_FILE")
+          ' "$mig_file")
 
-          HTTP_CODE=$(curl -sS -o /tmp/sb_mig_resp.txt -w "%{http_code}" \
-            -X POST "https://api.supabase.com/v1/projects/${SUPABASE_PROJECT_REF}/database/query" \
-            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD")
+            HTTP_CODE=$(curl -sS -o /tmp/sb_mig_resp.txt -w "%{http_code}" \
+              -X POST "https://api.supabase.com/v1/projects/${SUPABASE_PROJECT_REF}/database/query" \
+              -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
 
-          echo "Supabase Management API HTTP status: ${HTTP_CODE}"
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            cat /tmp/sb_mig_resp.txt
-            echo ""
-            exit 1
-          fi
-          echo "✅ RLS & schema hardening migration applied successfully!"
+            echo "Supabase Management API HTTP status: ${HTTP_CODE}"
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+              cat /tmp/sb_mig_resp.txt
+              echo ""
+              exit 1
+            fi
+          done
+          echo "✅ All migrations applied successfully!"

@@ -5,7 +5,7 @@
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { verifyRequestAuth, verifyConnectionOwnership, CORS_HEADERS } from '../_shared/auth.ts';
+import { verifyRequestAuth, verifyConnectionOwnership, isSafeExternalUrl, CORS_HEADERS } from '../_shared/auth.ts';
 import { fetchHAStates } from '../_shared/ha-api.ts';
 import { fetchWithTimeout } from '../_shared/model-registry.ts';
 
@@ -85,7 +85,7 @@ Deno.serve(async (req: Request) => {
 
         for (const conn of connections) {
             try {
-                if (!conn.api_url || !conn.api_token) continue;
+                if (!conn.api_url || !conn.api_token || !isSafeExternalUrl(conn.api_url)) continue;
                 const baseUrl = conn.api_url.replace(/\/+$/, '');
 
                 const allStates = await fetchHAStates(conn);

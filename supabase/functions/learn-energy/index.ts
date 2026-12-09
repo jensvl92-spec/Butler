@@ -5,7 +5,7 @@
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { verifyRequestAuth, verifyConnectionOwnership, CORS_HEADERS } from '../_shared/auth.ts';
+import { verifyRequestAuth, verifyConnectionOwnership, isSafeExternalUrl, CORS_HEADERS } from '../_shared/auth.ts';
 import { fetchWithTimeout } from '../_shared/model-registry.ts';
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -156,7 +156,7 @@ Deno.serve(async (req: Request) => {
                 .eq('id', connectionId)
                 .single();
 
-            if (!conn) continue;
+            if (!conn || !conn.api_url || !isSafeExternalUrl(conn.api_url)) continue;
 
             for (const session of sessions) {
                 try {

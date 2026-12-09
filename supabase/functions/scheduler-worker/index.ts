@@ -46,13 +46,19 @@ Deno.serve(async (req: Request) => {
             }
         }
 
-        // 1. Recover stale 'processing' tasks (older than 5 minutes based on locked_at/scheduled_for, capped at 3 retries)
+        // 1. Recover stale 'processing' tasks (locked >5 minutes ago, strictly tenant-scoped, capped at 3 retries)
         const staleThreshold = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-        const { data: staleTasks } = await supabase
+        let staleQuery = supabase
             .from('scheduled_actions')
             .select('id, retry_count')
             .eq('status', 'processing')
-            .lte('scheduled_for', staleThreshold);
+            .or(`locked_at.lte.${staleThreshold},and(locked_at.is.null,scheduled_for.lte.${staleThreshold})`);
+
+        if (allowedConnectionIds) {
+            staleQuery = staleQuery.in('connection_id', allowedConnectionIds);
+        }
+
+        const { data: staleTasks } = await staleQuery;
 
         if (staleTasks && staleTasks.length > 0) {
             for (const st of staleTasks) {

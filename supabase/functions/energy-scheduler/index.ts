@@ -256,7 +256,7 @@ Deno.serve(async (req: Request) => {
                     success: false,
                     message: 'Geen elektriciteitsprijssensor gevonden in Home Assistant (Nordpool, Tibber, EnergyZero, ENTSO-E).',
                     error: 'No electricity price sensor found'
-                }, 404);
+                }, 200);
             }
 
             const prices = parsePriceForecast(priceSensor.entity, priceSensor.provider);
@@ -284,7 +284,7 @@ Deno.serve(async (req: Request) => {
                     success: false,
                     message: 'Geen stroomprijssensor gevonden in Home Assistant.',
                     error: 'No price sensor found'
-                }, 404);
+                }, 200);
             }
 
             const prices = parsePriceForecast(priceSensor.entity, priceSensor.provider);

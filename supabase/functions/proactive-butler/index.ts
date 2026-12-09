@@ -348,23 +348,26 @@ Current Time: ${timeContext}
             } catch { /* ignore */ }
         }
 
-        // --- MATCH MEMORIES (Tenant-filtered) ---
+        // --- MATCH MEMORIES (Strictly tenant-filtered in SQL + JS) ---
         let memoryContext = "";
-        try {
-            const queryText = `Event: ${event.event_type} ${event.entity_id} ${event.state}. Context: ${contextDescription}`;
-            const embedding = await createEmbedding(queryText);
-            if (embedding) {
-                const { data: memories } = await supabase.rpc('match_memories', {
-                    query_embedding: embedding,
-                    match_threshold: 0.5,
-                    match_count: 5
-                });
-                const scoped = (memories || []).filter((m: any) => !payloadConnectionId || !m.connection_id || m.connection_id === payloadConnectionId);
-                if (scoped.length > 0) {
-                    memoryContext = `RELEVANT MEMORIES:\n${scoped.slice(0, 3).map((m: any) => `- "${m.content}"`).join('\n')}`;
+        if (payloadConnectionId) {
+            try {
+                const queryText = `Event: ${event.event_type} ${event.entity_id} ${event.state}. Context: ${contextDescription}`;
+                const embedding = await createEmbedding(queryText);
+                if (embedding) {
+                    const { data: memories } = await supabase.rpc('match_memories', {
+                        query_embedding: embedding,
+                        match_threshold: 0.5,
+                        match_count: 5,
+                        filter_connection_id: payloadConnectionId
+                    });
+                    const scoped = (memories || []).filter((m: any) => m.connection_id === payloadConnectionId);
+                    if (scoped.length > 0) {
+                        memoryContext = `RELEVANT MEMORIES:\n${scoped.slice(0, 3).map((m: any) => `- "${m.content}"`).join('\n')}`;
+                    }
                 }
-            }
-        } catch { /* ignore */ }
+            } catch { /* ignore */ }
+        }
 
         // --- PROACTIVE AGENT REASONING LOOP ---
         const systemPrompt = `

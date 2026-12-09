@@ -7,6 +7,7 @@ export interface HAConnection {
 
 export interface AIAction {
     type: string
+    domain?: string
     entity_id: string
     service: string
     data?: Record<string, any>

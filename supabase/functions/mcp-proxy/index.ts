@@ -96,36 +96,48 @@ serve(async (req: Request) => {
         }
 
         // ============================================
-        // POST /tools/search - Unified semantic search
+        // POST /tools/search - Tenant-scoped keyword search (replaces dropped vector RPC)
         // ============================================
         if (path === '/tools/search' && req.method === 'POST') {
-            const { query_embedding, limit = 30, connection_id, match_threshold = 0.25, device_states = {} } = await req.json();
+            const { query = '', limit = 30, connection_id, device_states = {} } = await req.json();
 
-            if (!query_embedding) return jsonResponse({ error: 'query_embedding required' }, 400);
             if (connection_id) {
                 const ownership = await verifyConnectionOwnership(supabase, auth, connection_id);
                 if (!ownership.valid) return jsonResponse({ error: ownership.error }, ownership.status || 403);
             }
 
-            const { data: resources, error } = await supabase.rpc('match_mcp_resources', {
-                query_embedding,
-                match_threshold,
-                match_count: limit,
-                filter_connection_id: connection_id,
-                filter_types: ['tool', 'device', 'room', 'agent']
-            });
+            const q = String(query || '').trim().toLowerCase();
+            const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
 
+            let resQuery = supabase
+                .from('mcp_resources')
+                .select('id, resource_type, name, display_name, domain, room, description, state, metadata')
+                .limit(safeLimit * 2);
+
+            if (connection_id) {
+                resQuery = resQuery.or(`connection_id.is.null,connection_id.eq.${connection_id}`);
+            } else {
+                resQuery = resQuery.is('connection_id', null);
+            }
+
+            const { data: rawResources, error } = await resQuery;
             if (error) throw error;
 
-            const tools = (resources || []).filter((r: any) => r.resource_type === 'tool');
-            const devices = (resources || []).filter((r: any) => r.resource_type === 'device').map((d: any) => {
+            const resources = (rawResources || []).filter((r: any) => {
+                if (!q) return true;
+                const hay = `${r.name || ''} ${r.display_name || ''} ${r.domain || ''} ${r.room || ''} ${r.description || ''}`.toLowerCase();
+                return q.split(/\s+/).some(tok => tok.length >= 2 && hay.includes(tok));
+            }).slice(0, safeLimit);
+
+            const tools = resources.filter((r: any) => r.resource_type === 'tool');
+            const devices = resources.filter((r: any) => r.resource_type === 'device').map((d: any) => {
                 if (device_states && device_states[d.name]) d.state = device_states[d.name];
                 return d;
             });
-            const rooms = (resources || []).filter((r: any) => r.resource_type === 'room');
-            const agents = (resources || []).filter((r: any) => r.resource_type === 'agent');
+            const rooms = resources.filter((r: any) => r.resource_type === 'room');
+            const agents = resources.filter((r: any) => r.resource_type === 'agent');
 
-            return jsonResponse({ tools, devices, rooms, agents, total: resources?.length || 0 });
+            return jsonResponse({ tools, devices, rooms, agents, total: resources.length });
         }
 
         // ============================================
@@ -217,13 +229,14 @@ serve(async (req: Request) => {
         }
 
         // ============================================
-        // POST /context - Set device context for request
+        // POST /context - Set device context for request (tenant-scoped key)
         // ============================================
         if (path === '/context' && req.method === 'POST') {
             const { request_id, devices } = await req.json();
             if (!request_id || !devices) return jsonResponse({ error: 'request_id and devices required' }, 400);
 
-            REQUEST_DEVICES.set(request_id, devices);
+            const scopedKey = `${auth.userId || 'service'}:${request_id}`;
+            REQUEST_DEVICES.set(scopedKey, devices);
             if (REQUEST_DEVICES.size > 100) {
                 const keys = Array.from(REQUEST_DEVICES.keys());
                 for (let i = 0; i < keys.length - 100; i++) REQUEST_DEVICES.delete(keys[i]);
@@ -246,7 +259,8 @@ serve(async (req: Request) => {
                 verifiedConn = ownership.connection;
             }
 
-            let devices = inlineDevices || REQUEST_DEVICES.get(request_id) || [];
+            const scopedKey = request_id ? `${auth.userId || 'service'}:${request_id}` : '';
+            let devices = inlineDevices || (scopedKey ? REQUEST_DEVICES.get(scopedKey) : null) || [];
             if (devices.length === 0 && connection_id) {
                 const { data: dbDevices } = await supabase
                     .from('device_inventory')

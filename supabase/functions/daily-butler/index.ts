@@ -1,8 +1,20 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { verifyRequestAuth, verifyConnectionOwnership, CORS_HEADERS } from '../_shared/auth.ts';
-import { fetchHAStates, syncScriptsToDB } from '../_shared/ha-api.ts';
+import { verifyRequestAuth, verifyConnectionOwnership, isSafeExternalUrl, CORS_HEADERS } from '../_shared/auth.ts';
+import { fetchHAConfig, fetchHAStates, syncScriptsToDB } from '../_shared/ha-api.ts';
 import { chatCompletion } from '../_shared/llm-service.ts';
+
+function getLocalHour(timezone: string): number {
+    try {
+        const h = parseInt(
+            new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', hour12: false }).format(new Date()),
+            10
+        );
+        return Number.isFinite(h) ? h % 24 : new Date().getUTCHours();
+    } catch {
+        return new Date().getUTCHours();
+    }
+}
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -22,9 +34,8 @@ Deno.serve(async (req: Request) => {
             });
         }
 
-        const now = new Date();
-        const currentHour = now.getHours();
-        let mode = (currentHour >= 20 || currentHour < 5) ? "night_watch" : "morning_briefing";
+        const defaultHour = getLocalHour('Europe/Brussels');
+        let mode = (defaultHour >= 20 || defaultHour < 5) ? "night_watch" : "morning_briefing";
 
         const rawBody = await req.text().catch(() => '');
         const payload = rawBody ? JSON.parse(rawBody) : {};
@@ -61,12 +72,15 @@ Deno.serve(async (req: Request) => {
         const results: any[] = [];
 
         for (const conn of connections) {
-            if (!conn.api_url || !conn.api_token) {
-                results.push({ id: conn.id, status: "skipped", reason: "Missing HA credentials" });
+            if (!conn.api_url || !conn.api_token || !isSafeExternalUrl(conn.api_url)) {
+                results.push({ id: conn.id, status: "skipped", reason: "Missing or unsafe HA URL/credentials" });
                 continue;
             }
 
             try {
+                const haConfig = await fetchHAConfig(conn);
+                const connMode = payload.mode || ((getLocalHour(haConfig?.time_zone || 'Europe/Brussels') >= 20 || getLocalHour(haConfig?.time_zone || 'Europe/Brussels') < 5) ? "night_watch" : "morning_briefing");
+                mode = connMode;
                 await syncScriptsToDB(conn, supabase);
                 const allStates = await fetchHAStates(conn);
 

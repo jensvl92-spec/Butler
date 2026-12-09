@@ -247,18 +247,18 @@ export async function deleteCoreMemory(
 }
 
 export async function retrieveMemories(query: string, supabase: any, connectionId?: string): Promise<string> {
+    if (!connectionId) return '';
     try {
         const embedding = await createEmbedding(query);
         if (!embedding) return '';
         const { data: memories } = await supabase.rpc('match_memories', {
             query_embedding: embedding,
             match_threshold: 0.6,
-            match_count: 5
+            match_count: 5,
+            filter_connection_id: connectionId
         });
         if (memories && memories.length > 0) {
-            const scoped = connectionId
-                ? memories.filter((m: any) => !m.connection_id || m.connection_id === connectionId)
-                : memories;
+            const scoped = memories.filter((m: any) => m.connection_id === connectionId);
             return scoped.map((m: any) => `- ${m.content}`).join('\n');
         }
     } catch {

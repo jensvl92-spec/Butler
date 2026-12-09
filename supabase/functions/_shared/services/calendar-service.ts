@@ -98,11 +98,12 @@ export async function getUpcomingEvents(userId: string, limit: number = 10) {
         const data = await response.json();
         if (data.error) throw new Error(data.error.message);
 
-        return data.items.map((event: any) => ({
+        const items = Array.isArray(data?.items) ? data.items : [];
+        return items.map((event: any) => ({
             id: event.id,
             summary: event.summary,
-            start: event.start.dateTime || event.start.date,
-            end: event.end.dateTime || event.end.date,
+            start: event.start?.dateTime || event.start?.date,
+            end: event.end?.dateTime || event.end?.date,
             location: event.location,
             description: event.description
         }));
@@ -202,7 +203,7 @@ export async function updateEvent(userId: string, eventId: string, summary: stri
 export async function deleteEvent(userId: string, eventId: string) {
     const token = await getAccessToken(userId);
 
-    const response = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${eventId}`, {
+    const response = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`, {
         method: 'DELETE',
         headers: {
             'Authorization': `Bearer ${token}`

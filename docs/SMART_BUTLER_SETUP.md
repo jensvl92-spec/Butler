@@ -76,7 +76,7 @@ To receive proactive alerts and morning briefings when the Android app is closed
 2. **Client Config:** Download `google-services.json` and place it in `android/app/google-services.json` (this file is git-ignored).
 3. **Server Secret:** Generate a Firebase Admin Service Account JSON key (Project Settings → Service Accounts → Generate new private key) and store it as a Supabase secret:
    ```bash
-   supabase secrets set FCM_SERVICE_ACCOUNT_JSON='<PASTE_MINIFIED_SERVICE_ACCOUNT_JSON>'
+   supabase secrets set FIREBASE_SERVICE_ACCOUNT='<PASTE_MINIFIED_SERVICE_ACCOUNT_JSON>'
    ```
 
 ---

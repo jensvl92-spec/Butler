@@ -99,19 +99,19 @@ export async function getUnreadEmails(userId: string, limit: number = 5) {
         const data = await response.json();
         if (!data.messages) return [];
 
-        const emails = await Promise.all(data.messages.map(async (msg: any) => {
-            const detailRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}`, {
+        const emails = (await Promise.all(data.messages.map(async (msg: any) => {
+            const detailRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msg.id)}`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            const detail = await detailRes.json();
-
-            const headers = detail.payload.headers;
+            if (!detailRes.ok) return null;
+            const detail = await detailRes.json().catch(() => null);
+            const headers = Array.isArray(detail?.payload?.headers) ? detail.payload.headers : [];
             const subject = headers.find((h: any) => h.name === 'Subject')?.value || '(No Subject)';
             const from = headers.find((h: any) => h.name === 'From')?.value || '(Unknown)';
-            const snippet = detail.snippet;
+            const snippet = detail?.snippet || '';
 
             return { id: msg.id, from, subject, snippet };
-        }));
+        }))).filter(Boolean);
 
         return emails;
     } catch (e: any) {
