@@ -6,8 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
-import android.os.Handler
-import android.os.Looper
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -15,13 +13,8 @@ import kotlin.concurrent.thread
 
 /**
  * Butler Dashboard Widget
- * Shows temperature, energy usage, and presence status with direct HA API fetching.
- * 
- * Features:
- * - 15-minute auto-refresh via system
- * - Manual refresh button
- * - Voice input button
- * - Direct Home Assistant API calls
+ * Shows temperature, energy usage, and presence status with a single batched HA API fetch
+ * well within Android's 10-second BroadcastReceiver.goAsync() window.
  */
 class ButlerDashboardWidget : AppWidgetProvider() {
 
@@ -30,16 +23,7 @@ class ButlerDashboardWidget : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        val pendingResult = goAsync()
-        thread {
-            try {
-                for (appWidgetId in appWidgetIds) {
-                    updateAppWidgetSync(context, appWidgetManager, appWidgetId)
-                }
-            } finally {
-                pendingResult.finish()
-            }
-        }
+        updateWidgetsAsync(context, appWidgetManager, appWidgetIds)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -47,20 +31,26 @@ class ButlerDashboardWidget : AppWidgetProvider() {
             val appWidgetManager = AppWidgetManager.getInstance(context)
             val appWidgetIds = intent.getIntArrayExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS)
             if (appWidgetIds != null && appWidgetIds.isNotEmpty()) {
-                val pendingResult = goAsync()
-                thread {
-                    try {
-                        appWidgetIds.forEach { id ->
-                            updateAppWidgetSync(context, appWidgetManager, id)
-                        }
-                    } finally {
-                        pendingResult.finish()
-                    }
-                }
+                updateWidgetsAsync(context, appWidgetManager, appWidgetIds)
             }
             return
         }
         super.onReceive(context, intent)
+    }
+
+    private fun updateWidgetsAsync(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        val pendingResult = goAsync()
+        thread(name = "ButlerWidgetRefresh") {
+            try {
+                updateWidgetsBatchSync(context.applicationContext, appWidgetManager, appWidgetIds)
+            } finally {
+                pendingResult.finish()
+            }
+        }
     }
 
     companion object {
@@ -94,159 +84,179 @@ class ButlerDashboardWidget : AppWidgetProvider() {
                 .apply()
         }
 
-        internal fun updateAppWidgetSync(
+        private fun buildRemoteViews(
+            context: Context,
+            appWidgetId: Int,
+            tempValue: String,
+            energyValue: String,
+            presenceText: String
+        ): RemoteViews {
+            val views = RemoteViews(context.packageName, R.layout.widget_dashboard)
+
+            val voiceIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("butler://voice")).apply {
+                setPackage(context.packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val voicePendingIntent = PendingIntent.getActivity(
+                context, appWidgetId, voiceIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.voice_button, voicePendingIntent)
+
+            val refreshIntent = Intent(context, ButlerDashboardWidget::class.java).apply {
+                action = ACTION_REFRESH
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, intArrayOf(appWidgetId))
+            }
+            val refreshPendingIntent = PendingIntent.getBroadcast(
+                context, appWidgetId + 1000, refreshIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.refresh_button, refreshPendingIntent)
+
+            views.setTextViewText(R.id.temp_value, tempValue)
+            views.setTextViewText(R.id.energy_value, energyValue)
+            views.setTextViewText(R.id.presence_text, presenceText)
+            return views
+        }
+
+        internal fun updateWidgetsBatchSync(
             context: Context,
             appWidgetManager: AppWidgetManager,
-            appWidgetId: Int
+            appWidgetIds: IntArray
         ) {
             try {
                 val capacitorPrefs = context.getSharedPreferences(CAPACITOR_PREFS, Context.MODE_PRIVATE)
                 val widgetPrefs = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
 
-                val views = RemoteViews(context.packageName, R.layout.widget_dashboard)
+                val cachedTemp = widgetPrefs.getString(KEY_CACHE_TEMP, "--°C") ?: "--°C"
+                val cachedEnergy = widgetPrefs.getString(KEY_CACHE_ENERGY, "-- kWh") ?: "-- kWh"
+                val cachedPresence = widgetPrefs.getString(KEY_CACHE_PRESENCE, "👤 Tap to refresh") ?: "👤 Tap to refresh"
 
-                val voiceIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("butler://voice")).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                val voicePendingIntent = PendingIntent.getActivity(
-                    context, appWidgetId, voiceIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(R.id.voice_button, voicePendingIntent)
-
-                val refreshIntent = Intent(context, ButlerDashboardWidget::class.java).apply {
-                    action = ACTION_REFRESH
-                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, intArrayOf(appWidgetId))
-                }
-                val refreshPendingIntent = PendingIntent.getBroadcast(
-                    context, appWidgetId + 1000, refreshIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(R.id.refresh_button, refreshPendingIntent)
-
-                views.setTextViewText(R.id.temp_value, widgetPrefs.getString(KEY_CACHE_TEMP, "--°C"))
-                views.setTextViewText(R.id.energy_value, widgetPrefs.getString(KEY_CACHE_ENERGY, "-- kWh"))
-                views.setTextViewText(R.id.presence_text, widgetPrefs.getString(KEY_CACHE_PRESENCE, "👤 Tap to refresh"))
-                Handler(Looper.getMainLooper()).post {
-                    appWidgetManager.updateAppWidget(appWidgetId, views)
+                // Push cached values immediately (AppWidgetManager binder IPC is thread-safe)
+                for (id in appWidgetIds) {
+                    appWidgetManager.updateAppWidget(
+                        id,
+                        buildRemoteViews(context, id, cachedTemp, cachedEnergy, cachedPresence)
+                    )
                 }
 
                 val haUrl = capacitorPrefs.getString(KEY_HA_URL, null)
                 val haToken = capacitorPrefs.getString(KEY_HA_TOKEN, null)
+                if (haUrl.isNullOrBlank() || haToken.isNullOrBlank()) return
 
-                if (haUrl != null && haToken != null) {
-                    val states = fetchHAStates(haUrl, haToken)
+                // Fetch HA states ONCE for all widgets in this batch (4s connect / 4s read < 10s ANR limit)
+                val states = fetchHAStates(haUrl, haToken)
 
-                    val tempEntity = widgetPrefs.getString(KEY_TEMP_ENTITY, "sensor.temperature") ?: ""
-                    val energyEntity = widgetPrefs.getString(KEY_ENERGY_ENTITY, "sensor.daily_energy") ?: ""
+                val tempEntity = widgetPrefs.getString(KEY_TEMP_ENTITY, "sensor.temperature") ?: ""
+                val energyEntity = widgetPrefs.getString(KEY_ENERGY_ENTITY, "sensor.daily_energy") ?: ""
 
-                    var tempValue = "--°C"
-                    var energyValue = "-- kWh"
-                    val presencePeople = mutableListOf<String>()
-                    val tempCandidates = mutableListOf<Triple<String, Double, Int>>()
+                var tempValue = "--°C"
+                var energyValue = "-- kWh"
+                val presencePeople = mutableListOf<String>()
+                val tempCandidates = mutableListOf<Triple<String, Double, Int>>()
 
-                    for (i in 0 until states.length()) {
-                        val entity = states.getJSONObject(i)
-                        val entityId = entity.getString("entity_id")
-                        val state = entity.getString("state")
-                        val attrs = entity.optJSONObject("attributes")
-                        val friendlyName = attrs?.optString("friendly_name", "")?.lowercase() ?: ""
-                        val entityIdLower = entityId.lowercase()
-                        val deviceClass = attrs?.optString("device_class", "") ?: ""
+                for (i in 0 until states.length()) {
+                    val entity = states.getJSONObject(i)
+                    val entityId = entity.getString("entity_id")
+                    val state = entity.getString("state")
+                    val attrs = entity.optJSONObject("attributes")
+                    val friendlyName = attrs?.optString("friendly_name", "")?.lowercase() ?: ""
+                    val entityIdLower = entityId.lowercase()
+                    val deviceClass = attrs?.optString("device_class", "") ?: ""
 
-                        val isTemperatureSensor = (deviceClass == "temperature") ||
-                            (entityIdLower.startsWith("sensor.") && entityIdLower.contains("temperature")) ||
-                            (entityIdLower.startsWith("climate."))
+                    val isTemperatureSensor = (deviceClass == "temperature") ||
+                        (entityIdLower.startsWith("sensor.") && entityIdLower.contains("temperature")) ||
+                        (entityIdLower.startsWith("climate."))
 
-                        val isConfiguredEntity = entityId == tempEntity && tempEntity.isNotEmpty()
+                    val isConfiguredEntity = entityId == tempEntity && tempEntity.isNotEmpty()
 
-                        if (isTemperatureSensor || isConfiguredEntity) {
-                            if (state == "unavailable" || state == "unknown" || state.isEmpty()) continue
-                            try {
-                                val temp = if (entityIdLower.startsWith("climate.")) {
-                                    attrs?.optDouble("current_temperature", Double.NaN) ?: Double.NaN
-                                } else {
-                                    state.toDouble()
-                                }
-                                if (temp.isNaN() || temp < -40 || temp > 60) continue
+                    if (isTemperatureSensor || isConfiguredEntity) {
+                        if (state == "unavailable" || state == "unknown" || state.isEmpty()) continue
+                        try {
+                            val temp = if (entityIdLower.startsWith("climate.")) {
+                                attrs?.optDouble("current_temperature", Double.NaN) ?: Double.NaN
+                            } else {
+                                state.toDouble()
+                            }
+                            if (temp.isNaN() || temp < -40 || temp > 60) continue
 
-                                val isSystemSensor = listOf(
-                                    "cpu", "processor", "raspberry", "soc", "core", "thermal",
-                                    "hardware", "system", "disk", "memory", "gpu", "chipset",
-                                    "motherboard", "nvme", "ssd", "hdd", "acpi", "pch",
-                                    "vrm", "power_supply", "ups", "nas", "server", "pi_hole"
-                                ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
+                            val isSystemSensor = listOf(
+                                "cpu", "processor", "raspberry", "soc", "core", "thermal",
+                                "hardware", "system", "disk", "memory", "gpu", "chipset",
+                                "motherboard", "nvme", "ssd", "hdd", "acpi", "pch",
+                                "vrm", "power_supply", "ups", "nas", "server", "pi_hole"
+                            ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
 
-                                val isOutdoor = listOf(
-                                    "outdoor", "buiten", "external", "outside", "weer", "weather",
-                                    "forecast", "openweathermap", "ecowitt", "netatmo_outdoor", "tuin", "garden"
-                                ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
+                            val isOutdoor = listOf(
+                                "outdoor", "buiten", "external", "outside", "weer", "weather",
+                                "forecast", "openweathermap", "ecowitt", "netatmo_outdoor", "tuin", "garden"
+                            ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
 
-                                val isLivingRoom = listOf(
-                                    "woonkamer", "living", "huiskamer", "lounge", "salon"
-                                ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
+                            val isLivingRoom = listOf(
+                                "woonkamer", "living", "huiskamer", "lounge", "salon"
+                            ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
 
-                                val isOtherRoom = listOf(
-                                    "slaapkamer", "bedroom", "keuken", "kitchen", "badkamer",
-                                    "bathroom", "kantoor", "office", "gang", "hallway", "zolder",
-                                    "attic", "kelder", "basement", "garage"
-                                ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
+                            val isOtherRoom = listOf(
+                                "slaapkamer", "bedroom", "keuken", "kitchen", "badkamer",
+                                "bathroom", "kantoor", "office", "gang", "hallway", "zolder",
+                                "attic", "kelder", "basement", "garage"
+                            ).any { pattern -> entityIdLower.contains(pattern) || friendlyName.contains(pattern) }
 
-                                val priority = when {
-                                    isConfiguredEntity -> 0
-                                    isSystemSensor -> 100
-                                    isOutdoor -> 99
-                                    isLivingRoom -> 1
-                                    isOtherRoom -> 2
-                                    deviceClass == "temperature" -> 3
-                                    entityIdLower.startsWith("climate.") -> 4
-                                    else -> 10
-                                }
+                            val priority = when {
+                                isConfiguredEntity -> 0
+                                isSystemSensor -> 100
+                                isOutdoor -> 99
+                                isLivingRoom -> 1
+                                isOtherRoom -> 2
+                                deviceClass == "temperature" -> 3
+                                entityIdLower.startsWith("climate.") -> 4
+                                else -> 10
+                            }
 
-                                tempCandidates.add(Triple(entityId, temp, priority))
-                            } catch (_: Exception) {}
-                        }
-
-                        if ((entityIdLower.contains("daily") && entityIdLower.contains("energy")) || entityId == energyEntity) {
-                            val unit = attrs?.optString("unit_of_measurement", "kWh") ?: "kWh"
-                            try {
-                                val energy = state.toDouble()
-                                energyValue = "${"%.1f".format(energy)} $unit"
-                            } catch (_: Exception) {}
-                        }
-
-                        if (entityId.startsWith("person.") && state == "home") {
-                            val name = attrs?.optString("friendly_name", entityId.replace("person.", ""))
-                                ?: entityId.replace("person.", "")
-                            presencePeople.add(name)
-                        }
+                            tempCandidates.add(Triple(entityId, temp, priority))
+                        } catch (_: Exception) {}
                     }
 
-                    if (tempCandidates.isNotEmpty()) {
-                        val roomCandidates = tempCandidates.filter { it.third < 50 }
-                        val finalCandidates = if (roomCandidates.isNotEmpty()) roomCandidates else tempCandidates
-                        val best = finalCandidates.minByOrNull { it.third }!!
-                        tempValue = "${best.second.toInt()}°C"
+                    if ((entityIdLower.contains("daily") && entityIdLower.contains("energy")) || entityId == energyEntity) {
+                        val unit = attrs?.optString("unit_of_measurement", "kWh") ?: "kWh"
+                        try {
+                            val energy = state.toDouble()
+                            energyValue = "${"%.1f".format(energy)} $unit"
+                        } catch (_: Exception) {}
                     }
 
-                    val presenceText = when {
-                        presencePeople.isEmpty() -> "👤 Nobody home"
-                        presencePeople.size == 1 -> "👤 ${presencePeople[0]} home"
-                        else -> "👤 ${presencePeople.size} people home"
+                    if (entityId.startsWith("person.") && state == "home") {
+                        val name = attrs?.optString("friendly_name", entityId.replace("person.", ""))
+                            ?: entityId.replace("person.", "")
+                        presencePeople.add(name)
                     }
+                }
 
-                    Handler(Looper.getMainLooper()).post {
-                        widgetPrefs.edit()
-                            .putString(KEY_CACHE_TEMP, tempValue)
-                            .putString(KEY_CACHE_ENERGY, energyValue)
-                            .putString(KEY_CACHE_PRESENCE, presenceText)
-                            .apply()
+                if (tempCandidates.isNotEmpty()) {
+                    val roomCandidates = tempCandidates.filter { it.third < 50 }
+                    val finalCandidates = if (roomCandidates.isNotEmpty()) roomCandidates else tempCandidates
+                    val best = finalCandidates.minByOrNull { it.third }!!
+                    tempValue = "${best.second.toInt()}°C"
+                }
 
-                        views.setTextViewText(R.id.temp_value, tempValue)
-                        views.setTextViewText(R.id.energy_value, energyValue)
-                        views.setTextViewText(R.id.presence_text, presenceText)
-                        appWidgetManager.updateAppWidget(appWidgetId, views)
-                    }
+                val presenceText = when {
+                    presencePeople.isEmpty() -> "👤 Nobody home"
+                    presencePeople.size == 1 -> "👤 ${presencePeople[0]} home"
+                    else -> "👤 ${presencePeople.size} people home"
+                }
+
+                // Persist & update synchronously BEFORE pendingResult.finish() completes
+                widgetPrefs.edit()
+                    .putString(KEY_CACHE_TEMP, tempValue)
+                    .putString(KEY_CACHE_ENERGY, energyValue)
+                    .putString(KEY_CACHE_PRESENCE, presenceText)
+                    .commit()
+
+                for (id in appWidgetIds) {
+                    appWidgetManager.updateAppWidget(
+                        id,
+                        buildRemoteViews(context, id, tempValue, energyValue, presenceText)
+                    )
                 }
             } catch (e: Exception) {
                 android.util.Log.e("ButlerWidget", "Error updating widget", e)
@@ -260,8 +270,8 @@ class ButlerDashboardWidget : AppWidgetProvider() {
                 connection.requestMethod = "GET"
                 connection.setRequestProperty("Authorization", "Bearer $token")
                 connection.setRequestProperty("Content-Type", "application/json")
-                connection.connectTimeout = 10000
-                connection.readTimeout = 10000
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
 
                 val status = connection.responseCode
                 if (status !in 200..299) {

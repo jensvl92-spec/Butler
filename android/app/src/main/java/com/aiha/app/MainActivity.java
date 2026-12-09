@@ -10,9 +10,10 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.webkit.WebSettings;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
-    public static boolean pendingVoiceInput = false;
+    public static final AtomicBoolean pendingVoiceInput = new AtomicBoolean(false);
     private boolean showingCrashReport = false;
 
     private void markStage(String stage) {
@@ -65,6 +66,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onSaveInstanceState(Bundle outState) {
         if (showingCrashReport || this.bridge == null) {
+            super.onSaveInstanceState(outState);
             return;
         }
         super.onSaveInstanceState(outState);
@@ -72,15 +74,14 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onRestart() {
-        if (showingCrashReport || this.bridge == null) {
-            return;
-        }
+        // Always call super.onRestart() to satisfy Android's SuperNotCalledException check
         super.onRestart();
     }
 
     @Override
     public void onDetachedFromWindow() {
         if (showingCrashReport || this.bridge == null) {
+            super.onDetachedFromWindow();
             return;
         }
         super.onDetachedFromWindow();
@@ -100,12 +101,13 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         checkVoiceIntent(intent);
     }
 
     private void checkVoiceIntent(Intent intent) {
         if (intent != null && "com.aiha.app.ACTION_VOICE_INPUT".equals(intent.getAction())) {
-            pendingVoiceInput = true;
+            pendingVoiceInput.set(true);
         }
     }
 }

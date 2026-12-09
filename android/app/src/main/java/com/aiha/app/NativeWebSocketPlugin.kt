@@ -1,5 +1,6 @@
 package com.aiha.app
 
+import android.os.Build
 import android.util.Base64
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -16,13 +17,18 @@ import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
  * Pure-Kotlin RFC 6455 WebSocket bridge for Android Capacitor.
- * Allows https://localhost WebView to connect to local Wi-Fi ws:// Home Assistant
- * (bypassing Chromium mixed-content blocking) so real-time HA states & WebRTC signaling
- * work seamlessly on local Wi-Fi with zero external dependencies.
+ * - Strict FIFO ordered writes via per-socket single-threaded executor
+ * - Handshake timeout + proper SNI & HTTPS hostname verification for wss://
+ * - Cancellation tracking for in-flight connections and 32MB fragmented frame cap
  */
 @CapacitorPlugin(name = "NativeWebSocketPlugin")
 class NativeWebSocketPlugin : Plugin() {
@@ -31,12 +37,20 @@ class NativeWebSocketPlugin : Plugin() {
         val id: String,
         val socket: Socket,
         val output: OutputStream,
+        val writeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
         val writeLock: Any = Any(),
-        @Volatile var closed: Boolean = false
+        val closed: AtomicBoolean = AtomicBoolean(false)
     )
 
     private val sockets = ConcurrentHashMap<String, ManagedSocket>()
+    private val pendingConnectSockets = ConcurrentHashMap<String, Socket>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val rng = SecureRandom()
+
+    companion object {
+        private const val MAX_FRAME_BYTES = 32 * 1024 * 1024
+        private const val CONNECT_TIMEOUT_MS = 10000
+    }
 
     @PluginMethod
     fun connect(call: PluginCall) {
@@ -50,8 +64,11 @@ class NativeWebSocketPlugin : Plugin() {
         }
 
         closeInternal(socketId, notify = false)
+        cancelledIds.remove(socketId)
 
-        Thread {
+        val callSettled = AtomicBoolean(false)
+
+        Thread({
             var sock: Socket? = null
             try {
                 val uri = URI(rawUrl)
@@ -63,18 +80,38 @@ class NativeWebSocketPlugin : Plugin() {
                 val pathWithQuery = if (!uri.rawQuery.isNullOrEmpty()) "$rawPath?${uri.rawQuery}" else rawPath
 
                 val connectedSock: Socket = if (isSsl) {
-                    val factory = SSLSocketFactory.getDefault()
-                    factory.createSocket().apply {
-                        connect(InetSocketAddress(host, port), 10000)
+                    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                    val sslSocket = factory.createSocket() as SSLSocket
+                    pendingConnectSockets[socketId] = sslSocket
+                    if (cancelledIds.contains(socketId)) {
+                        try { sslSocket.close() } catch (_: Exception) {}
+                        throw IllegalStateException("Connection cancelled")
                     }
+                    sslSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                    val sslParams = sslSocket.sslParameters
+                    sslParams.endpointIdentificationAlgorithm = "HTTPS"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !host.matches(Regex("^[0-9.]+$")) && !host.contains(":")) {
+                        sslParams.serverNames = listOf(SNIHostName(host))
+                    }
+                    sslSocket.sslParameters = sslParams
+                    sslSocket.soTimeout = CONNECT_TIMEOUT_MS
+                    sslSocket.startHandshake()
+                    sslSocket
                 } else {
-                    Socket().apply {
-                        connect(InetSocketAddress(host, port), 10000)
+                    val plainSocket = Socket()
+                    pendingConnectSockets[socketId] = plainSocket
+                    if (cancelledIds.contains(socketId)) {
+                        try { plainSocket.close() } catch (_: Exception) {}
+                        throw IllegalStateException("Connection cancelled")
                     }
+                    plainSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                    plainSocket
                 }
+
                 sock = connectedSock
                 connectedSock.tcpNoDelay = true
-                connectedSock.soTimeout = 0
+                // Enforce timeout during HTTP 101 handshake so stalled servers never hang forever
+                connectedSock.soTimeout = CONNECT_TIMEOUT_MS
 
                 val keyBytes = ByteArray(16)
                 rng.nextBytes(keyBytes)
@@ -117,12 +154,22 @@ class NativeWebSocketPlugin : Plugin() {
                     throw IllegalStateException("WebSocket upgrade failed: $statusLine")
                 }
 
+                if (cancelledIds.remove(socketId)) {
+                    throw IllegalStateException("Connection cancelled during handshake")
+                }
+
+                // Upgrade succeeded -> disable read timeout for persistent WebSocket stream
+                connectedSock.soTimeout = 0
+                pendingConnectSockets.remove(socketId)
+
                 val managed = ManagedSocket(socketId, connectedSock, out)
                 sockets[socketId] = managed
 
-                val openRes = JSObject()
-                openRes.put("id", socketId)
-                call.resolve(openRes)
+                if (callSettled.compareAndSet(false, true)) {
+                    val openRes = JSObject()
+                    openRes.put("id", socketId)
+                    call.resolve(openRes)
+                }
 
                 val openEvt = JSObject()
                 openEvt.put("id", socketId)
@@ -130,21 +177,29 @@ class NativeWebSocketPlugin : Plugin() {
 
                 readLoop(managed, input)
             } catch (e: Exception) {
+                pendingConnectSockets.remove(socketId)
                 try { sock?.close() } catch (_: Exception) {}
-                val wasRegistered = sockets.remove(socketId) != null
-                if (!wasRegistered) {
+                val wasCancelled = cancelledIds.remove(socketId)
+                val managed = sockets.remove(socketId)
+                if (managed != null) {
+                    managed.closed.set(true)
+                    managed.writeExecutor.shutdownNow()
+                }
+                if (callSettled.compareAndSet(false, true)) {
                     call.reject("WebSocket connect failed: ${e.message}")
                 }
-                val errEvt = JSObject()
-                errEvt.put("id", socketId)
-                errEvt.put("message", e.message ?: "WebSocket error")
-                notifyListeners("wsError", errEvt)
+                if (!wasCancelled) {
+                    val errEvt = JSObject()
+                    errEvt.put("id", socketId)
+                    errEvt.put("message", e.message ?: "WebSocket error")
+                    notifyListeners("wsError", errEvt)
 
-                val closeEvt = JSObject()
-                closeEvt.put("id", socketId)
-                notifyListeners("wsClose", closeEvt)
+                    val closeEvt = JSObject()
+                    closeEvt.put("id", socketId)
+                    notifyListeners("wsClose", closeEvt)
+                }
             }
-        }.start()
+        }, "ButlerWS-$socketId").start()
     }
 
     private fun readLoop(managed: ManagedSocket, input: DataInputStream) {
@@ -152,7 +207,7 @@ class NativeWebSocketPlugin : Plugin() {
         var fragmentOpcode = -1
 
         try {
-            while (!managed.closed) {
+            while (!managed.closed.get()) {
                 val b0 = input.read()
                 if (b0 == -1) break
                 val b1 = input.read()
@@ -169,7 +224,7 @@ class NativeWebSocketPlugin : Plugin() {
                     payloadLen = input.readLong()
                 }
 
-                if (payloadLen < 0 || payloadLen > 32 * 1024 * 1024) {
+                if (payloadLen < 0 || payloadLen > MAX_FRAME_BYTES) {
                     throw IllegalStateException("Invalid WebSocket frame length: $payloadLen")
                 }
 
@@ -189,10 +244,11 @@ class NativeWebSocketPlugin : Plugin() {
 
                 when (opcode) {
                     0x9 -> { // Ping -> Pong
-                        sendFrame(managed, 0xA, payload)
+                        managed.writeExecutor.execute {
+                            try { sendFrame(managed, 0xA, payload) } catch (_: Exception) {}
+                        }
                     }
                     0xA -> { // Pong
-                        // Ignore
                     }
                     0x8 -> { // Close
                         try { sendFrame(managed, 0x8, ByteArray(0)) } catch (_: Exception) {}
@@ -209,6 +265,9 @@ class NativeWebSocketPlugin : Plugin() {
                     }
                     0x0 -> { // Continuation
                         if (fragmentOpcode != -1) {
+                            if (fragmentBuffer.size() + payload.size > MAX_FRAME_BYTES) {
+                                throw IllegalStateException("Fragmented WebSocket message exceeded 32MB limit")
+                            }
                             fragmentBuffer.write(payload)
                             if (fin) {
                                 val fullBytes = fragmentBuffer.toByteArray()
@@ -222,7 +281,7 @@ class NativeWebSocketPlugin : Plugin() {
                 }
             }
         } catch (e: Exception) {
-            if (!managed.closed) {
+            if (!managed.closed.get()) {
                 val errEvt = JSObject()
                 errEvt.put("id", managed.id)
                 errEvt.put("message", e.message ?: "Read error")
@@ -242,15 +301,13 @@ class NativeWebSocketPlugin : Plugin() {
 
     private fun sendFrame(managed: ManagedSocket, opcode: Int, payload: ByteArray) {
         synchronized(managed.writeLock) {
-            if (managed.closed) throw IllegalStateException("Socket closed")
+            if (managed.closed.get()) throw IllegalStateException("Socket closed")
             val out = managed.output
             val frame = ByteArrayOutputStream(payload.size + 14)
 
-            // FIN = 1, opcode
             frame.write(0x80 or (opcode and 0x0F))
 
             val len = payload.size
-            // Client-to-server frames MUST have MASK bit = 1
             when {
                 len < 126 -> frame.write(0x80 or len)
                 len <= 65535 -> {
@@ -296,16 +353,24 @@ class NativeWebSocketPlugin : Plugin() {
             call.reject("Socket not connected")
             return
         }
+        if (managed.closed.get() || managed.writeExecutor.isShutdown) {
+            call.reject("Socket closed")
+            return
+        }
 
-        Thread {
-            try {
-                sendFrame(managed, 0x1, data.toByteArray(Charsets.UTF_8))
-                call.resolve()
-            } catch (e: Exception) {
-                call.reject("Send failed: ${e.message}")
-                closeInternal(socketId, notify = true)
+        try {
+            managed.writeExecutor.execute {
+                try {
+                    sendFrame(managed, 0x1, data.toByteArray(Charsets.UTF_8))
+                    call.resolve()
+                } catch (e: Exception) {
+                    call.reject("Send failed: ${e.message}")
+                    closeInternal(socketId, notify = true)
+                }
             }
-        }.start()
+        } catch (e: Exception) {
+            call.reject("Send rejected: ${e.message}")
+        }
     }
 
     @PluginMethod
@@ -316,9 +381,16 @@ class NativeWebSocketPlugin : Plugin() {
     }
 
     private fun closeInternal(socketId: String, notify: Boolean) {
+        if (socketId.isEmpty()) return
+        val pending = pendingConnectSockets.remove(socketId)
+        if (pending != null) {
+            cancelledIds.add(socketId)
+            try { pending.close() } catch (_: Exception) {}
+        }
+
         val managed = sockets.remove(socketId) ?: return
-        if (managed.closed) return
-        managed.closed = true
+        if (!managed.closed.compareAndSet(false, true)) return
+        managed.writeExecutor.shutdownNow()
         try {
             managed.socket.close()
         } catch (_: Exception) {}
@@ -330,8 +402,8 @@ class NativeWebSocketPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
-        val keys = sockets.keys.toList()
-        keys.forEach { closeInternal(it, notify = false) }
+        pendingConnectSockets.keys.toList().forEach { closeInternal(it, notify = false) }
+        sockets.keys.toList().forEach { closeInternal(it, notify = false) }
         super.handleOnDestroy()
     }
 }

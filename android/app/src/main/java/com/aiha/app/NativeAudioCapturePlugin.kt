@@ -24,7 +24,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
@@ -36,7 +35,7 @@ import kotlin.math.sqrt
  * 2. Real-time adaptive ambient noise floor + near-field primary speaker tracking.
  * 3. Smart near-field speech gating: rejects distant TV/background chatter once the user
  *    finishes speaking so end-of-turn detection stays snappy even in noisy living rooms.
- * 4. Real whisper detection & normalized audio level (0-100) for reactive UI waveforms.
+ * 4. Per-session resource isolation & strict error handling (no CPU busy-loop or cross-session DSP races).
  */
 @CapacitorPlugin(
     name = "NativeAudioCapturePlugin",
@@ -49,12 +48,37 @@ import kotlin.math.sqrt
 )
 class NativeAudioCapturePlugin : Plugin() {
 
+    private class AudioSessionResources(
+        val sessionId: String,
+        val record: AudioRecord,
+        val noiseSuppressor: NoiseSuppressor?,
+        val echoCanceler: AcousticEchoCanceler?,
+        val gainControl: AutomaticGainControl?
+    ) {
+        private val released = AtomicBoolean(false)
+
+        fun stopRecordingQuietly() {
+            try {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop()
+                }
+            } catch (_: Exception) {}
+        }
+
+        fun releaseOnce() {
+            if (!released.compareAndSet(false, true)) return
+            try { noiseSuppressor?.release() } catch (_: Exception) {}
+            try { echoCanceler?.release() } catch (_: Exception) {}
+            try { gainControl?.release() } catch (_: Exception) {}
+            stopRecordingQuietly()
+            try { record.release() } catch (_: Exception) {}
+        }
+    }
+
+    private val lifecycleLock = Any()
     private val isCapturing = AtomicBoolean(false)
     @Volatile private var captureThread: Thread? = null
-    @Volatile private var audioRecord: AudioRecord? = null
-    @Volatile private var noiseSuppressor: NoiseSuppressor? = null
-    @Volatile private var echoCanceler: AcousticEchoCanceler? = null
-    @Volatile private var gainControl: AutomaticGainControl? = null
+    @Volatile private var activeSession: AudioSessionResources? = null
     @Volatile private var currentSessionId: String = ""
 
     @PluginMethod
@@ -96,85 +120,92 @@ class NativeAudioCapturePlugin : Plugin() {
         val sampleRate = call.getInt("sampleRate", 16000) ?: 16000
         val nearFieldGateEnabled = call.getBoolean("nearFieldGate", true) ?: true
 
-        stopInternal()
+        synchronized(lifecycleLock) {
+            stopInternalLocked()
 
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-        val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        if (minBufBytes == AudioRecord.ERROR || minBufBytes == AudioRecord.ERROR_BAD_VALUE) {
-            call.reject("Kan AudioRecord buffer niet initialiseren.")
-            return
-        }
-
-        // 100ms chunks -> 1600 samples = 3200 bytes at 16kHz mono PCM16
-        val chunkSamples = max(sampleRate / 10, 320)
-        val bufferSizeBytes = max(minBufBytes * 2, chunkSamples * 2 * 4)
-
-        val record = createBestAudioRecord(sampleRate, channelConfig, audioFormat, bufferSizeBytes)
-        if (record == null) {
-            call.reject("Kon Android microfoon (AudioRecord) niet openen.")
-            return
-        }
-
-        val audioSessionId = record.audioSessionId
-        var nsEnabled = false
-        var aecEnabled = false
-        var agcEnabled = false
-
-        try {
-            if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(audioSessionId)?.apply {
-                    enabled = true
-                    nsEnabled = enabled
-                }
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+            val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            if (minBufBytes == AudioRecord.ERROR || minBufBytes == AudioRecord.ERROR_BAD_VALUE) {
+                call.reject("Kan AudioRecord buffer niet initialiseren.")
+                return
             }
-        } catch (_: Exception) {}
 
-        try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(audioSessionId)?.apply {
-                    enabled = true
-                    aecEnabled = enabled
-                }
+            // 100ms chunks -> 1600 samples = 3200 bytes at 16kHz mono PCM16
+            val chunkSamples = max(sampleRate / 10, 320)
+            val bufferSizeBytes = max(minBufBytes * 2, chunkSamples * 2 * 4)
+
+            val record = createBestAudioRecord(sampleRate, channelConfig, audioFormat, bufferSizeBytes)
+            if (record == null) {
+                call.reject("Kon Android microfoon (AudioRecord) niet openen.")
+                return
             }
-        } catch (_: Exception) {}
 
-        try {
-            if (AutomaticGainControl.isAvailable()) {
-                gainControl = AutomaticGainControl.create(audioSessionId)?.apply {
-                    enabled = true
-                    agcEnabled = enabled
+            val audioSessionId = record.audioSessionId
+            var ns: NoiseSuppressor? = null
+            var aec: AcousticEchoCanceler? = null
+            var agc: AutomaticGainControl? = null
+            var nsEnabled = false
+            var aecEnabled = false
+            var agcEnabled = false
+
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(audioSessionId)?.apply {
+                        enabled = true
+                        nsEnabled = enabled
+                    }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
 
-        try {
-            record.startRecording()
-        } catch (e: Exception) {
-            releaseAudioResources(record)
-            call.reject("Kon opname niet starten: ${e.message}")
-            return
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(audioSessionId)?.apply {
+                        enabled = true
+                        aecEnabled = enabled
+                    }
+                }
+            } catch (_: Exception) {}
+
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    agc = AutomaticGainControl.create(audioSessionId)?.apply {
+                        enabled = true
+                        agcEnabled = enabled
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val resources = AudioSessionResources(sessionId, record, ns, aec, agc)
+
+            try {
+                record.startRecording()
+            } catch (e: Exception) {
+                resources.releaseOnce()
+                call.reject("Kon opname niet starten: ${e.message}")
+                return
+            }
+
+            activeSession = resources
+            currentSessionId = sessionId
+            isCapturing.set(true)
+
+            val thread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                runCaptureLoop(resources, chunkSamples, nearFieldGateEnabled)
+            }, "ButlerAudioCapture-$sessionId")
+            captureThread = thread
+            thread.start()
+
+            val res = JSObject()
+            res.put("started", true)
+            res.put("sessionId", sessionId)
+            res.put("sampleRate", sampleRate)
+            res.put("noiseSuppressor", nsEnabled)
+            res.put("echoCanceler", aecEnabled)
+            res.put("gainControl", agcEnabled)
+            call.resolve(res)
         }
-
-        audioRecord = record
-        currentSessionId = sessionId
-        isCapturing.set(true)
-
-        val thread = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            runCaptureLoop(sessionId, record, chunkSamples, nearFieldGateEnabled)
-        }, "ButlerAudioCapture")
-        captureThread = thread
-        thread.start()
-
-        val res = JSObject()
-        res.put("started", true)
-        res.put("sessionId", sessionId)
-        res.put("sampleRate", sampleRate)
-        res.put("noiseSuppressor", nsEnabled)
-        res.put("echoCanceler", aecEnabled)
-        res.put("gainControl", agcEnabled)
-        call.resolve(res)
     }
 
     @PluginMethod
@@ -213,11 +244,12 @@ class NativeAudioCapturePlugin : Plugin() {
     }
 
     private fun runCaptureLoop(
-        sessionId: String,
-        record: AudioRecord,
+        resources: AudioSessionResources,
         chunkSamples: Int,
         nearFieldGateEnabled: Boolean
     ) {
+        val sessionId = resources.sessionId
+        val record = resources.record
         val shortBuf = ShortArray(chunkSamples)
         val outShortBuf = ShortArray(chunkSamples)
         val byteBuffer = ByteBuffer.allocate(chunkSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -231,16 +263,36 @@ class NativeAudioCapturePlugin : Plugin() {
         var consecutiveNonSpeechFrames = 0
         var speechFramesCount = 0
         var speechDbSum = 0.0
+        var consecutiveZeroReads = 0
 
         try {
             while (isCapturing.get() && currentSessionId == sessionId) {
                 val read = record.read(shortBuf, 0, chunkSamples)
-                if (read <= 0) {
-                    if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_BAD_VALUE) {
+                if (read < 0) {
+                    // Any negative AudioRecord return code (ERROR, ERROR_BAD_VALUE, ERROR_INVALID_OPERATION, ERROR_DEAD_OBJECT)
+                    if (isCapturing.get() && currentSessionId == sessionId) {
+                        val errEvt = JSObject()
+                        errEvt.put("sessionId", sessionId)
+                        errEvt.put("message", "AudioRecord read error ($read)")
+                        notifyListeners("audioError", errEvt)
+                    }
+                    break
+                }
+                if (read == 0) {
+                    consecutiveZeroReads++
+                    if (consecutiveZeroReads >= 50) {
+                        if (isCapturing.get() && currentSessionId == sessionId) {
+                            val errEvt = JSObject()
+                            errEvt.put("sessionId", sessionId)
+                            errEvt.put("message", "AudioRecord stalled (0 bytes)")
+                            notifyListeners("audioError", errEvt)
+                        }
                         break
                     }
+                    try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                     continue
                 }
+                consecutiveZeroReads = 0
 
                 frameCount++
 
@@ -265,10 +317,6 @@ class NativeAudioCapturePlugin : Plugin() {
                     }
                 }
 
-                // Dynamic near-field threshold:
-                // - Before user starts talking: require clear margin above room noise floor
-                // - Once primary speaker is locked: require voice within ~16 dB of their near-field peak
-                //   (covers soft consonants/trails while rejecting distant TV / chatter 18-28 dB quieter)
                 val baseThresholdDb = max(noiseFloorDb + 8.0, -47.0)
                 val thresholdDb = if (!hasUserSpoken || !nearFieldGateEnabled) {
                     baseThresholdDb
@@ -283,14 +331,13 @@ class NativeAudioCapturePlugin : Plugin() {
                         hasUserSpoken = true
                         speakerPeakDb = db.coerceIn(-42.0, -4.0)
                     } else {
-                        // Fast attack when user speaks louder, very slow adaptation otherwise
                         speakerPeakDb = if (db > speakerPeakDb) {
                             (speakerPeakDb * 0.6 + db * 0.4).coerceAtMost(-3.0)
                         } else {
                             (speakerPeakDb * 0.96 + db * 0.04).coerceAtLeast(-42.0)
                         }
                     }
-                    hangoverFrames = 3 // 300ms hangover covers intra-word gaps & soft consonants
+                    hangoverFrames = 3
                     consecutiveNonSpeechFrames = 0
                     speechFramesCount++
                     speechDbSum += db
@@ -299,11 +346,9 @@ class NativeAudioCapturePlugin : Plugin() {
                         hangoverFrames--
                     } else {
                         consecutiveNonSpeechFrames++
-                        // Gently track slowly-changing background noise floor (fans, traffic, AC)
                         if (db < thresholdDb - 1.5) {
                             noiseFloorDb = (noiseFloorDb * 0.93 + db * 0.07).coerceIn(-68.0, -22.0)
                         }
-                        // Very gentle speaker peak decay during long sessions so softer continuation still triggers
                         if (hasUserSpoken && consecutiveNonSpeechFrames > 10) {
                             speakerPeakDb = max(speakerPeakDb - 0.12, noiseFloorDb + 10.0)
                         }
@@ -312,9 +357,6 @@ class NativeAudioCapturePlugin : Plugin() {
 
                 val isNearFieldSpeech = isRawSpeech || hangoverFrames > 0
 
-                // Soft comfort-noise attenuation ONLY when nearFieldGate is ON, user has already spoken,
-                // and we have sustained (>400ms) far-field background sound below threshold.
-                // Never hard-zeros (Deepgram Nova-3 VAD works best with subtle low-level noise floor).
                 val shouldAttenuateBackground = nearFieldGateEnabled &&
                     hasUserSpoken &&
                     !isNearFieldSpeech &&
@@ -341,7 +383,6 @@ class NativeAudioCapturePlugin : Plugin() {
                 byteBuffer.get(pcmBytes)
                 val pcmBase64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
 
-                // Normalized visual level (0..100) relative to ambient noise floor
                 val snr = db - noiseFloorDb
                 val level = ((snr + 2.0) / 34.0 * 100.0).toInt().coerceIn(0, 100)
 
@@ -370,46 +411,35 @@ class NativeAudioCapturePlugin : Plugin() {
                 notifyListeners("audioError", errEvt)
             }
         } finally {
-            releaseAudioResources(record)
+            // Only releases THIS session's own resources (never touches a newer session)
+            resources.releaseOnce()
         }
     }
 
     private fun stopInternal() {
+        synchronized(lifecycleLock) {
+            stopInternalLocked()
+        }
+    }
+
+    private fun stopInternalLocked() {
         isCapturing.set(false)
         currentSessionId = ""
-        val rec = audioRecord
-        audioRecord = null
-        if (rec != null) {
-            try {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
-            } catch (_: Exception) {}
-        }
+        val session = activeSession
+        activeSession = null
+        session?.stopRecordingQuietly()
+
         val t = captureThread
         captureThread = null
         if (t != null && t != Thread.currentThread()) {
             try {
-                t.join(350)
+                t.interrupt()
+                t.join(500)
             } catch (_: InterruptedException) {}
         }
-        releaseAudioResources(rec)
-    }
-
-    private fun releaseAudioResources(rec: AudioRecord?) {
-        try { noiseSuppressor?.release() } catch (_: Exception) {}
-        noiseSuppressor = null
-        try { echoCanceler?.release() } catch (_: Exception) {}
-        echoCanceler = null
-        try { gainControl?.release() } catch (_: Exception) {}
-        gainControl = null
-        if (rec != null) {
-            try {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
-            } catch (_: Exception) {}
-            try { rec.release() } catch (_: Exception) {}
+        // Only release here if the capture thread already exited; otherwise its finally block releases safely
+        if (t == null || !t.isAlive) {
+            session?.releaseOnce()
         }
     }
 

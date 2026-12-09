@@ -15,70 +15,90 @@ import com.getcapacitor.annotation.CapacitorPlugin
  */
 @CapacitorPlugin(name = "FloatingButton")
 class FloatingButtonPlugin : Plugin() {
-    
+
     @PluginMethod
     fun start(call: PluginCall) {
-        val context = activity
-        
-        // Check overlay permission
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-            // Request permission
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:${context.packageName}")
-            )
-            context.startActivity(intent)
-            call.reject("Overlay permission required. Please grant and try again.")
+        val ctx = context ?: run {
+            call.reject("Android context unavailable.")
             return
         }
-        
-        // Start the floating button service (as foreground service on O+)
-        val serviceIntent = Intent(context, FloatingButtonService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(serviceIntent)
-        } else {
-            context.startService(serviceIntent)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${ctx.packageName}")
+                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                ctx.startActivity(intent)
+                call.reject("Overlay permission required. Please grant and try again.")
+            } catch (e: Exception) {
+                call.reject("Unable to open overlay permission settings: ${e.message}")
+            }
+            return
         }
-        
-        call.resolve(JSObject().put("started", true))
+
+        try {
+            val serviceIntent = Intent(ctx, FloatingButtonService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(serviceIntent)
+            } else {
+                ctx.startService(serviceIntent)
+            }
+            call.resolve(JSObject().put("started", true))
+        } catch (e: Exception) {
+            call.reject("Unable to start floating button service: ${e.message}")
+        }
     }
-    
+
     @PluginMethod
     fun stop(call: PluginCall) {
-        val context = activity
-        val serviceIntent = Intent(context, FloatingButtonService::class.java)
-        context.stopService(serviceIntent)
-        
-        call.resolve(JSObject().put("stopped", true))
+        val ctx = context ?: run {
+            call.reject("Android context unavailable.")
+            return
+        }
+        try {
+            val serviceIntent = Intent(ctx, FloatingButtonService::class.java)
+            ctx.stopService(serviceIntent)
+            call.resolve(JSObject().put("stopped", true))
+        } catch (e: Exception) {
+            call.reject("Unable to stop floating button service: ${e.message}")
+        }
     }
-    
+
     @PluginMethod
     fun hasOverlayPermission(call: PluginCall) {
-        val hasPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.canDrawOverlays(activity)
+        val ctx = context
+        val hasPermission = if (ctx != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.canDrawOverlays(ctx)
         } else {
-            true
+            ctx != null
         }
         call.resolve(JSObject().put("hasPermission", hasPermission))
     }
-    
+
     @PluginMethod
     fun requestOverlayPermission(call: PluginCall) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:${activity.packageName}")
-            )
-            activity.startActivity(intent)
+        val ctx = context ?: run {
+            call.reject("Android context unavailable.")
+            return
         }
-        call.resolve()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${ctx.packageName}")
+                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                ctx.startActivity(intent)
+            }
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("Unable to open overlay permission settings: ${e.message}")
+        }
     }
-    
+
     @PluginMethod
     fun checkPendingVoiceInput(call: PluginCall) {
-        val pending = MainActivity.pendingVoiceInput
-        // Clear the flag after reading
-        MainActivity.pendingVoiceInput = false
+        val pending = MainActivity.pendingVoiceInput.getAndSet(false)
         call.resolve(JSObject().put("pending", pending))
     }
 }

@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -22,7 +23,7 @@ import androidx.core.app.ServiceCompat
 /**
  * Floating Button Service
  * Creates a chat-head style floating mic button that stays on top of all apps.
- * Android 14+ foreground service compliant with overlay permission guards.
+ * Android 14+ foreground service compliant with overlay permission & FGS exception guards.
  */
 class FloatingButtonService : Service() {
 
@@ -49,17 +50,23 @@ class FloatingButtonService : Service() {
             return START_NOT_STICKY
         }
 
-        // Start foreground immediately with Android 14+ specialUse type
-        val notification = createNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Start foreground immediately with Android 14+ specialUse type & defensive exception handling
+        try {
+            val notification = createNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("FloatingButtonService", "Unable to start foreground service", e)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         // Guard against missing SYSTEM_ALERT_WINDOW permission (prevents BadTokenException crash)
@@ -70,7 +77,8 @@ class FloatingButtonService : Service() {
         }
 
         attachOverlayIfNeeded()
-        return START_STICKY
+        // START_NOT_STICKY prevents Android 12+ ForegroundServiceStartNotAllowedException on background restart
+        return START_NOT_STICKY
     }
 
     private fun attachOverlayIfNeeded() {
@@ -142,11 +150,17 @@ class FloatingButtonService : Service() {
     }
 
     private fun openButlerWithVoice() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            action = "com.aiha.app.ACTION_VOICE_INPUT"
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        // Use butler://voice deep link so Capacitor's appUrlOpen listener triggers voice
+        // immediately both on cold launch AND when Butler is already running in background!
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("butler://voice")).apply {
+                setPackage(packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            android.util.Log.e("FloatingButtonService", "Failed to open Butler voice deep link", e)
         }
-        startActivity(intent)
     }
 
     private fun createNotificationChannel() {

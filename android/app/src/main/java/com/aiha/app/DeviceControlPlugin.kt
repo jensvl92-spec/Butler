@@ -10,6 +10,9 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.WindowManager
@@ -22,8 +25,48 @@ import com.getcapacitor.annotation.CapacitorPlugin
 @CapacitorPlugin(name = "DeviceControlPlugin")
 class DeviceControlPlugin : Plugin() {
 
-    companion object {
-        private var torchEnabled: Boolean = false
+    @Volatile private var torchEnabled: Boolean = false
+    @Volatile private var flashCameraId: String? = null
+    private var torchCallback: CameraManager.TorchCallback? = null
+
+    override fun load() {
+        super.load()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+                flashCameraId = findFlashCameraId(cm)
+                val cb = object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                        if (flashCameraId == null || cameraId == flashCameraId) {
+                            torchEnabled = enabled
+                        }
+                    }
+                }
+                cm.registerTorchCallback(cb, Handler(Looper.getMainLooper()))
+                torchCallback = cb
+            } catch (_: Exception) {}
+        }
+    }
+
+    override fun handleOnDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                torchCallback?.let { cm?.unregisterTorchCallback(it) }
+                torchCallback = null
+            } catch (_: Exception) {}
+        }
+        super.handleOnDestroy()
+    }
+
+    private fun startIntentSafely(intent: Intent) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val act = activity
+        if (act != null && !act.isFinishing && !act.isDestroyed) {
+            act.startActivity(intent)
+        } else {
+            context.startActivity(intent)
+        }
     }
 
     private fun findFlashCameraId(cameraManager: CameraManager): String? {
@@ -36,7 +79,6 @@ class DeviceControlPlugin : Plugin() {
                     return id
                 }
             }
-            // Fallback: any camera with flash
             for (id in cameraManager.cameraIdList) {
                 val chars = cameraManager.getCameraCharacteristics(id)
                 if (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
@@ -58,7 +100,7 @@ class DeviceControlPlugin : Plugin() {
             return
         }
 
-        val cameraId = findFlashCameraId(cameraManager)
+        val cameraId = flashCameraId ?: findFlashCameraId(cameraManager)?.also { flashCameraId = it }
         if (cameraId == null) {
             call.reject("Geen zaklamp/flitser gevonden op dit toestel.")
             return
@@ -101,6 +143,7 @@ class DeviceControlPlugin : Plugin() {
             "ring", "beltoon", "ringer" -> AudioManager.STREAM_RING
             "alarm", "wekker" -> AudioManager.STREAM_ALARM
             "notification", "melding" -> AudioManager.STREAM_NOTIFICATION
+            "call", "bellen", "voice_call", "gesprek" -> AudioManager.STREAM_VOICE_CALL
             else -> AudioManager.STREAM_MUSIC
         }
 
@@ -151,7 +194,6 @@ class DeviceControlPlugin : Plugin() {
             res.put("mode", mode)
             call.resolve(res)
         } catch (se: SecurityException) {
-            // Android requires Notification Policy Access for silent/DND mode
             try {
                 audioManager.ringerMode = AudioManager.RINGER_MODE_VIBRATE
                 val res = JSObject()
@@ -174,17 +216,58 @@ class DeviceControlPlugin : Plugin() {
             return
         }
         try {
-            val intent = Intent(Intent.ACTION_DIAL).apply {
-                data = Uri.parse("tel:${Uri.encode(phone)}")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-            activity.startActivity(intent)
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
+            startIntentSafely(intent)
             val res = JSObject()
             res.put("opened", true)
             res.put("phone", phone)
             call.resolve(res)
         } catch (e: Exception) {
             call.reject("Kon telefoon-app niet openen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun openUri(call: PluginCall) {
+        val rawUri = (call.getString("uri") ?: "").trim()
+        val pkg = (call.getString("packageName") ?: "").trim()
+        if (rawUri.isEmpty()) {
+            call.reject("Geen URI opgegeven.")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUri)).apply {
+                if (pkg.isNotEmpty()) setPackage(pkg)
+            }
+            startIntentSafely(intent)
+            val res = JSObject()
+            res.put("opened", true)
+            res.put("uri", rawUri)
+            call.resolve(res)
+        } catch (e: Exception) {
+            call.reject("Kon URI niet openen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun sendSms(call: PluginCall) {
+        val phone = (call.getString("phone") ?: "").trim()
+        val body = (call.getString("message") ?: "").trim()
+        if (phone.isEmpty()) {
+            call.reject("Geen telefoonnummer opgegeven.")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
+                if (body.isNotEmpty()) putExtra("sms_body", body)
+            }
+            startIntentSafely(intent)
+            val res = JSObject()
+            res.put("opened", true)
+            res.put("phone", phone)
+            call.resolve(res)
+        } catch (e: Exception) {
+            call.reject("Kon SMS-app niet openen: ${e.message}")
         }
     }
 
@@ -209,40 +292,37 @@ class DeviceControlPlugin : Plugin() {
             "sheets" to "com.google.android.apps.docs.editors.sheets",
             "google sheets" to "com.google.android.apps.docs.editors.sheets",
             "drive" to "com.google.android.apps.docs",
-            "clock" to "com.google.android.deskclock",
-            "klok" to "com.google.android.deskclock",
-            "camera" to "com.android.camera",
             "waze" to "com.waze"
         )
 
         try {
             if (appName == "settings" || appName == "instellingen") {
-                val intent = Intent(Settings.ACTION_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                activity.startActivity(intent)
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("app", "settings")
-                call.resolve(res)
+                startIntentSafely(Intent(Settings.ACTION_SETTINGS))
+                call.resolve(JSObject().put("opened", true).put("app", "settings"))
                 return
             }
 
             if (appName == "wifi" || appName == "wi-fi") {
-                val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                activity.startActivity(intent)
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("app", "wifi")
-                call.resolve(res)
+                startIntentSafely(Intent(Settings.ACTION_WIFI_SETTINGS))
+                call.resolve(JSObject().put("opened", true).put("app", "wifi"))
                 return
             }
 
             if (appName == "bluetooth") {
-                val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                activity.startActivity(intent)
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("app", "bluetooth")
-                call.resolve(res)
+                startIntentSafely(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                call.resolve(JSObject().put("opened", true).put("app", "bluetooth"))
+                return
+            }
+
+            if (appName == "clock" || appName == "klok") {
+                startIntentSafely(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+                call.resolve(JSObject().put("opened", true).put("app", "clock"))
+                return
+            }
+
+            if (appName == "camera") {
+                startIntentSafely(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
+                call.resolve(JSObject().put("opened", true).put("app", "camera"))
                 return
             }
 
@@ -253,20 +333,14 @@ class DeviceControlPlugin : Plugin() {
                         setPackage("com.spotify.music")
                         putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
                         putExtra(SearchManager.QUERY, query)
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     }
-                    activity.startActivity(playIntent)
+                    startIntentSafely(playIntent)
                     startedAutoPlay = true
                 } catch (_: Exception) {
                     val uri = Uri.parse("spotify:search:${Uri.encode(query)}")
-                    val intent = Intent(Intent.ACTION_VIEW, uri).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                    activity.startActivity(intent)
+                    startIntentSafely(Intent(Intent.ACTION_VIEW, uri))
                 }
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("playing", startedAutoPlay)
-                res.put("app", "spotify")
-                call.resolve(res)
+                call.resolve(JSObject().put("opened", true).put("playing", startedAutoPlay).put("app", "spotify"))
                 return
             }
 
@@ -275,61 +349,40 @@ class DeviceControlPlugin : Plugin() {
                 val effectiveVideoId = if (rawVideoId.isNotEmpty()) rawVideoId else (regexMatch?.groupValues?.getOrNull(1) ?: "")
 
                 if (effectiveVideoId.isNotEmpty()) {
-                    // Direct vnd.youtube:<id> launches the native YouTube player and IMMEDIATELY starts playback!
                     try {
                         val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$effectiveVideoId")).apply {
                             setPackage("com.google.android.youtube")
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
                         }
-                        activity.startActivity(appIntent)
+                        startIntentSafely(appIntent)
                     } catch (_: Exception) {
-                        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$effectiveVideoId")).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        }
-                        activity.startActivity(webIntent)
+                        startIntentSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$effectiveVideoId")))
                     }
-                    val res = JSObject()
-                    res.put("opened", true)
-                    res.put("playing", true)
-                    res.put("videoId", effectiveVideoId)
-                    res.put("app", "youtube")
-                    call.resolve(res)
+                    call.resolve(JSObject().put("opened", true).put("playing", true).put("videoId", effectiveVideoId).put("app", "youtube"))
                     return
                 }
 
-                // Fallback when no videoId was resolved: ask YouTube directly to auto-play top search match
                 var startedAutoPlay = false
                 try {
                     val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                         setPackage("com.google.android.youtube")
                         putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
                         putExtra(SearchManager.QUERY, query)
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     }
-                    activity.startActivity(playIntent)
+                    startIntentSafely(playIntent)
                     startedAutoPlay = true
                 } catch (_: Exception) {
                     val uri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
-                    val intent = Intent(Intent.ACTION_VIEW, uri).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                    activity.startActivity(intent)
+                    startIntentSafely(Intent(Intent.ACTION_VIEW, uri))
                 }
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("playing", startedAutoPlay)
-                res.put("app", "youtube")
-                call.resolve(res)
+                call.resolve(JSObject().put("opened", true).put("playing", startedAutoPlay).put("app", "youtube"))
                 return
             }
 
             val pkg = packageMap[appName] ?: appName
             val launchIntent = pm.getLaunchIntentForPackage(pkg)
             if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                activity.startActivity(launchIntent)
-                val res = JSObject()
-                res.put("opened", true)
-                res.put("app", appName)
-                call.resolve(res)
+                startIntentSafely(launchIntent)
+                call.resolve(JSObject().put("opened", true).put("app", appName))
             } else {
                 call.reject("App '$appName' is niet geïnstalleerd op dit toestel.")
             }
@@ -361,19 +414,31 @@ class DeviceControlPlugin : Plugin() {
     @PluginMethod
     fun setKeepScreenOn(call: PluginCall) {
         val enabled = call.getBoolean("enabled", false) ?: false
-        activity.runOnUiThread {
-            try {
-                if (enabled) {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val act = activity ?: run {
+            call.reject("Activity niet beschikbaar.")
+            return
+        }
+        try {
+            act.runOnUiThread {
+                try {
+                    if (act.isFinishing || act.isDestroyed) {
+                        call.reject("Activity wordt afgesloten.")
+                        return@runOnUiThread
+                    }
+                    if (enabled) {
+                        act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    val res = JSObject()
+                    res.put("enabled", enabled)
+                    call.resolve(res)
+                } catch (e: Exception) {
+                    call.reject("Kon schermstand niet aanpassen: ${e.message}")
                 }
-                val res = JSObject()
-                res.put("enabled", enabled)
-                call.resolve(res)
-            } catch (e: Exception) {
-                call.reject("Kon schermstand niet aanpassen: ${e.message}")
             }
+        } catch (e: Exception) {
+            call.reject("Kon schermstand niet aanpassen: ${e.message}")
         }
     }
 
