@@ -1,4 +1,5 @@
 
+import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { HADevice } from '../types'
 import { supabase } from '../lib/supabase'
 import { buildHAUrl, sanitizeHAToken, fetchWithTimeout } from './home-assistant'
@@ -853,6 +854,34 @@ export async function fetchHACameraSnapshot(
 ): Promise<{ base64: string; dataUrl: string; mimeType: string; entity_id: string }> {
     const url = getUrl(`/api/camera_proxy/${encodeURIComponent(cameraEntityId)}`, apiUrl);
     logger.info(`fetchHACameraSnapshot: Fetching snapshot from ${cameraEntityId}`);
+
+    // On Android native, CapacitorHttp's patched fetch().arrayBuffer() can corrupt binary JPEG bytes;
+    // use CapacitorHttp.get({ responseType: 'blob' }) which natively returns intact Base64 in res.data.
+    if (Capacitor.isNativePlatform()) {
+        const res = await CapacitorHttp.get({
+            url,
+            headers: getHeaders(apiToken, false),
+            responseType: 'blob',
+            connectTimeout: 15000,
+            readTimeout: 15000
+        });
+        if (res.status < 200 || res.status >= 300) {
+            throw new Error(`Failed to fetch camera snapshot (${res.status})`);
+        }
+        const ctHeader = res.headers?.['content-type'] || res.headers?.['Content-Type'] || 'image/jpeg';
+        const mimeType = String(ctHeader).split(';')[0].trim() || 'image/jpeg';
+        const rawData = typeof res.data === 'string' ? res.data : '';
+        const base64 = rawData.includes(',') ? rawData.split(',')[1] : rawData;
+        if (!base64) {
+            throw new Error('Empty camera snapshot data received');
+        }
+        return {
+            base64,
+            dataUrl: `data:${mimeType};base64,${base64}`,
+            mimeType,
+            entity_id: cameraEntityId
+        };
+    }
 
     const res = await fetchWithTimeout(url, { headers: getHeaders(apiToken, false) }, 15000);
     if (!res.ok) {

@@ -805,13 +805,18 @@ async function executeDeviceControl(
 }
 
 // -------------------------------------------------------------
-// 4. Core Memory Tool (localStorage + real Supabase `user_memories` sync)
+// 4. Core Memory Tool (connection-scoped localStorage + real Supabase `user_memories` sync)
 // -------------------------------------------------------------
 const CORE_MEMORY_KEY = 'butler_core_memories_v2';
 
-function getStoredMemories(): Array<{ id: string; content: string; created_at: string }> {
+function getCoreMemoryStorageKey(connectionId?: string): string {
+    return connectionId ? `${CORE_MEMORY_KEY}_${connectionId}` : CORE_MEMORY_KEY;
+}
+
+function getStoredMemories(connectionId?: string): Array<{ id: string; content: string; created_at: string }> {
     try {
-        const raw = localStorage.getItem(CORE_MEMORY_KEY);
+        const key = getCoreMemoryStorageKey(connectionId);
+        const raw = localStorage.getItem(key) || (connectionId ? localStorage.getItem(CORE_MEMORY_KEY) : null);
         const parsed = raw ? JSON.parse(raw) : [];
         return Array.isArray(parsed) ? parsed : [];
     } catch {
@@ -820,68 +825,93 @@ function getStoredMemories(): Array<{ id: string; content: string; created_at: s
 }
 
 async function saveMemoryItem(content: string, connectionId?: string) {
-    const items = getStoredMemories();
-    const newItem = { id: `mem_${Date.now()}`, content, created_at: new Date().toISOString() };
-    items.push(newItem);
-    try {
-        localStorage.setItem(CORE_MEMORY_KEY, JSON.stringify(items.slice(-50)));
-    } catch { }
+    const items = getStoredMemories(connectionId);
+    let newItem = { id: `mem_${Date.now()}`, content, created_at: new Date().toISOString() };
 
-    // Sync to real `user_memories` table (columns: connection_id, category, content)
+    // Sync to real `user_memories` table (columns: connection_id, text, metadata)
     if (connectionId) {
         try {
-            const { error } = await supabase.from('user_memories').insert({
-                connection_id: connectionId,
-                category: 'core_preference',
-                content
-            });
+            const { data, error } = await supabase
+                .from('user_memories')
+                .insert({
+                    connection_id: connectionId,
+                    text: content,
+                    metadata: { category: 'core_preference' }
+                })
+                .select('id, created_at')
+                .maybeSingle();
             if (error) {
                 logger.warn('[ClientOrchestrator] Supabase user_memories sync error:', error.message);
+            } else if (data?.id) {
+                newItem = { id: data.id, content, created_at: data.created_at || newItem.created_at };
             }
         } catch { }
     }
+
+    items.push(newItem);
+    try {
+        localStorage.setItem(getCoreMemoryStorageKey(connectionId), JSON.stringify(items.slice(-50)));
+    } catch { }
     return newItem;
 }
 
 async function deleteMemoryItem(idOrKeyword: string, connectionId?: string): Promise<boolean> {
-    const items = getStoredMemories();
-    const lower = (idOrKeyword || '').toLowerCase().trim();
+    const items = getStoredMemories(connectionId);
+    const trimmed = (idOrKeyword || '').trim();
+    const lower = trimmed.toLowerCase();
     if (!lower) return false;
-    const filtered = items.filter(m => m.id !== idOrKeyword && !m.content.toLowerCase().includes(lower));
+    const filtered = items.filter(m => m.id !== trimmed && !m.content.toLowerCase().includes(lower));
     try {
-        localStorage.setItem(CORE_MEMORY_KEY, JSON.stringify(filtered));
+        localStorage.setItem(getCoreMemoryStorageKey(connectionId), JSON.stringify(filtered));
     } catch { }
 
+    let deletedInDb = false;
     if (connectionId) {
         try {
-            const safePattern = lower.replace(/[%_]/g, '');
-            if (safePattern.length >= 2) {
-                await supabase
+            const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+            if (isUuid) {
+                const { error } = await supabase
                     .from('user_memories')
                     .delete()
                     .eq('connection_id', connectionId)
-                    .ilike('content', `%${safePattern}%`);
+                    .eq('id', trimmed);
+                if (!error) deletedInDb = true;
+            } else {
+                const safePattern = lower.replace(/[%_]/g, '');
+                if (safePattern.length >= 2) {
+                    const { error } = await supabase
+                        .from('user_memories')
+                        .delete()
+                        .eq('connection_id', connectionId)
+                        .ilike('text', `%${safePattern}%`);
+                    if (!error) deletedInDb = true;
+                }
             }
         } catch { }
     }
 
-    return filtered.length < items.length;
+    return filtered.length < items.length || deletedInDb;
 }
 
 async function executeCoreMemoryTool(args: any, connectionId?: string): Promise<any> {
     if (args.action === 'get') {
-        const localMems = getStoredMemories();
+        const localMems = getStoredMemories(connectionId);
         if (connectionId) {
             try {
                 const { data } = await supabase
                     .from('user_memories')
-                    .select('id, content, created_at')
+                    .select('id, text, created_at')
                     .eq('connection_id', connectionId)
                     .order('created_at', { ascending: false })
                     .limit(30);
                 if (Array.isArray(data) && data.length > 0) {
+                    const mappedDb = data.map((d: any) => ({
+                        id: d.id,
+                        content: d.text,
+                        created_at: d.created_at
+                    }));
                     const seen = new Set(localMems.map(m => m.content));
-                    const merged = [...localMems, ...data.filter(d => !seen.has(d.content))];
+                    const merged = [...localMems, ...mappedDb.filter(d => !seen.has(d.content))];
                     return { memories: merged };
                 }
             } catch { }
@@ -1839,7 +1869,7 @@ function buildSystemPrompt(options: ClientOrchestratorOptions): string {
     const dateStr = now.toLocaleDateString('nl-BE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 
     const ctx = selectInitialContextEntities(userMessage, devices, connectionId);
-    const storedMems = getStoredMemories().map(m => `- ${m.content}`).join('\n') || '- Geen voorkeuren opgeslagen.';
+    const storedMems = getStoredMemories(connectionId).map(m => `- ${m.content}`).join('\n') || '- Geen voorkeuren opgeslagen.';
     const locationContext = location
         ? `Coördinaten: ${location.lat.toFixed(4)}, ${location.lon.toFixed(4)}`
         : 'Locatie: Thuisbasis (geen live GPS)';
@@ -2643,39 +2673,47 @@ export async function runClientReActOrchestrator(
                                 } else {
                                     toolResult = haRes;
                                 }
-                            } else if (fnArgs.action === 'add_many' && Array.isArray(fnArgs.items) && fnArgs.items.length > 0) {
-                                let targetList = fnArgs.list_entity_id;
-                                if (!targetList) {
-                                    const discovered = await fetchHATodoItems(options.haUrl, options.haToken);
-                                    targetList = (discovered as any)?.list_entity_id || 'todo.shopping_list';
+                            } else if (fnArgs.action === 'add_many') {
+                                if (!Array.isArray(fnArgs.items) || fnArgs.items.length === 0) {
+                                    toolResult = { error: 'Geef minstens één item mee in items om toe te voegen.' };
+                                } else {
+                                    let targetList = fnArgs.list_entity_id;
+                                    if (!targetList) {
+                                        const discovered = await fetchHATodoItems(options.haUrl, options.haToken);
+                                        targetList = (discovered as any)?.list_entity_id || 'todo.shopping_list';
+                                    }
+                                    const addedItems: string[] = [];
+                                    for (const rawItem of fnArgs.items.slice(0, 30)) {
+                                        const clean = String(rawItem || '').trim();
+                                        if (!clean) continue;
+                                        await manageHATodoItem(options.haUrl, options.haToken, 'add', {
+                                            listEntityId: targetList,
+                                            item: clean
+                                        });
+                                        addedItems.push(clean);
+                                    }
+                                    toolResult = {
+                                        success: true,
+                                        action: 'add_many',
+                                        list_entity_id: targetList,
+                                        added_count: addedItems.length,
+                                        pending_items: addedItems.map(summary => ({ summary }))
+                                    };
                                 }
-                                const addedItems: string[] = [];
-                                for (const rawItem of fnArgs.items.slice(0, 30)) {
-                                    const clean = String(rawItem || '').trim();
-                                    if (!clean) continue;
-                                    await manageHATodoItem(options.haUrl, options.haToken, 'add', {
-                                        listEntityId: targetList,
-                                        item: clean
-                                    });
-                                    addedItems.push(clean);
-                                }
-                                toolResult = {
-                                    success: true,
-                                    action: 'add_many',
-                                    list_entity_id: targetList,
-                                    added_count: addedItems.length,
-                                    pending_items: addedItems.map(summary => ({ summary }))
-                                };
                             } else {
-                                let targetList = fnArgs.list_entity_id;
-                                if (!targetList) {
-                                    const discovered = await fetchHATodoItems(options.haUrl, options.haToken);
-                                    targetList = (discovered as any)?.list_entity_id || 'todo.shopping_list';
+                                if (!fnArgs.item || !String(fnArgs.item).trim()) {
+                                    toolResult = { error: `Geef een item-naam mee voor actie "${fnArgs.action}".` };
+                                } else {
+                                    let targetList = fnArgs.list_entity_id;
+                                    if (!targetList) {
+                                        const discovered = await fetchHATodoItems(options.haUrl, options.haToken);
+                                        targetList = (discovered as any)?.list_entity_id || 'todo.shopping_list';
+                                    }
+                                    toolResult = await manageHATodoItem(options.haUrl, options.haToken, fnArgs.action, {
+                                        listEntityId: targetList,
+                                        item: fnArgs.item
+                                    });
                                 }
-                                toolResult = await manageHATodoItem(options.haUrl, options.haToken, fnArgs.action, {
-                                    listEntityId: targetList,
-                                    item: fnArgs.item
-                                });
                             }
                             actionsTaken.push({
                                 type: 'todo',
@@ -3232,10 +3270,18 @@ export async function runClientReActOrchestrator(
     // If loop ended without text (e.g., hit MAX_TURNS after tool calls), ask LLM directly with tools disabled
     if (!finalResponseText) {
         log('🤖 Requesting final natural language synthesis from LLM...');
-        messages.push({
-            role: 'user',
-            content: 'Geef nu direct een beknopt, natuurlijk antwoord aan de gebruiker op basis van alle opgehaalde gegevens.'
-        });
+        const synthesisPrompt = 'Geef nu direct een beknopt, natuurlijk antwoord aan de gebruiker op basis van alle opgehaalde gegevens.';
+        const lastMsg = messages[messages.length - 1];
+        if (lastMsg && lastMsg.role === 'user') {
+            // Avoid adjacent user turns (strictly rejected by Gemini endpoints after a vision turn)
+            if (Array.isArray(lastMsg.content)) {
+                lastMsg.content.push({ type: 'text', text: synthesisPrompt });
+            } else {
+                lastMsg.content = `${lastMsg.content || ''}\n\n${synthesisPrompt}`.trim();
+            }
+        } else {
+            messages.push({ role: 'user', content: synthesisPrompt });
+        }
         try {
             const { data } = await callLLMWithFailover(config, messages, false, log);
             finalResponseText = (data?.choices?.[0]?.message?.content || '').trim();

@@ -98,8 +98,8 @@ async function getValidProviderToken(provider: 'google' | 'spotify'): Promise<{ 
             }
         }
 
-        // 3. Active Google session provider_token fallback
-        if (provider === 'google' && session?.provider_token) {
+        // 3. Active Google session provider_token fallback (ONLY when no expired DB tokenRow exists!)
+        if (provider === 'google' && !tokenRow && session?.provider_token) {
             return { token: session.provider_token };
         }
 
@@ -182,8 +182,12 @@ export async function createGoogleCalendarEvent(params: {
     const auth = await getValidProviderToken('google');
     if (!auth.token) return { error: auth.error, needs_oauth: auth.needsOAuth };
 
+    const rawStart = (params.start_time || '').trim();
+    if (!rawStart) {
+        return { error: 'Geef een starttijd (start_time) mee om een agenda-afspraak aan te maken.' };
+    }
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Brussels';
-    let cleanStart = (params.start_time.includes('T') ? params.start_time : `${params.start_time}T09:00:00`).replace(/Z$/i, '');
+    let cleanStart = (rawStart.includes('T') ? rawStart : `${rawStart}T09:00:00`).replace(/Z$/i, '');
     if (/T\d{2}:\d{2}$/.test(cleanStart)) cleanStart += ':00';
     const duration = Math.max(5, Number(params.duration_minutes) || 60);
     const cleanEnd = addMinutesToWallClock(cleanStart, duration);
@@ -221,7 +225,9 @@ export async function updateGoogleCalendarEvent(params: {
 }) {
     const auth = await getValidProviderToken('google');
     if (!auth.token) return { error: auth.error, needs_oauth: auth.needsOAuth };
-
+    if (!params.event_id || !params.event_id.trim()) {
+        return { error: 'Geef een event_id mee om een afspraak bij te werken.' };
+    }
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Brussels';
     const patch: Record<string, any> = {};
     if (params.summary) patch.summary = params.summary;
@@ -246,6 +252,9 @@ export async function updateGoogleCalendarEvent(params: {
 export async function deleteGoogleCalendarEvent(eventId: string) {
     const auth = await getValidProviderToken('google');
     if (!auth.token) return { error: auth.error, needs_oauth: auth.needsOAuth };
+    if (!eventId || !eventId.trim()) {
+        return { error: 'Geef een event_id mee om een afspraak te verwijderen.' };
+    }
 
     await apiJson(
         `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
@@ -459,11 +468,12 @@ export async function manageGoogleSheets(args: {
     }
     if (!sid) return { error: 'Geen spreadsheet_id of naam gevonden. Gebruik eerst action="list".' };
 
-    // Auto-detect actual first sheet name (handles Dutch "Blad1" vs English "Sheet1"!)
+    // Auto-detect actual first sheet name & quote it safely for A1 notation (handles spaces/hyphens!)
     let targetRange = (args.range || '').trim();
     if (!targetRange) {
         const info = await apiJson(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}?fields=properties.title,sheets.properties.title`, auth.token);
-        targetRange = info.sheets?.[0]?.properties?.title || 'Sheet1';
+        const rawTab = info.sheets?.[0]?.properties?.title || 'Sheet1';
+        targetRange = `'${String(rawTab).replace(/'/g, "''")}'`;
     }
 
     if (args.action === 'read') {
@@ -552,7 +562,12 @@ export async function manageGoogleTasks(args: {
     if (args.action === 'add' && args.item) {
         const body: any = { title: args.item };
         if (args.notes) body.notes = args.notes;
-        if (args.due_date) body.due = new Date(args.due_date).toISOString();
+        if (args.due_date) {
+            const parsedDue = new Date(args.due_date);
+            if (!isNaN(parsedDue.getTime())) {
+                body.due = parsedDue.toISOString();
+            }
+        }
         const created = await apiJson(`https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks`, auth.token, {
             method: 'POST',
             body: JSON.stringify(body)
@@ -728,6 +743,11 @@ export async function controlSpotify(args: {
             headers: { Authorization: `Bearer ${auth.token}` }
         }, 10000);
         if (res.status === 204) return { is_playing: false, message: 'Er speelt momenteel niets op Spotify.' };
+        if (!res.ok) {
+            const errBody = await res.json().catch(() => ({}));
+            const msg = errBody?.error?.message || `Spotify HTTP ${res.status}`;
+            return { error: msg, needs_oauth: res.status === 401 };
+        }
         const data = await res.json();
         return {
             is_playing: !!data.is_playing,

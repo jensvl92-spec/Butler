@@ -11,6 +11,7 @@
 
 import { fetchWithTimeout } from './home-assistant';
 import { logger } from './logger';
+import { supabaseAnonKey } from '../lib/supabase';
 
 export type TTSProviderPreference = 'auto' | 'gemini' | 'deepgram' | 'native';
 
@@ -327,7 +328,8 @@ export async function synthesizeDeepgramTTS(
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${jwt}`
+                'Authorization': `Bearer ${jwt}`,
+                ...(supabaseAnonKey ? { 'apikey': supabaseAnonKey } : {})
             },
             body: JSON.stringify({
                 text: spokenText.slice(0, 1500),

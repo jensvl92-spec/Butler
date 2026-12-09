@@ -72,8 +72,8 @@ export class HAWebSocket {
     private maxReconnectAttempts = 12
     private isClosedExplicitly = false
 
-    // Generic Event Subscriptions (ID -> { eventType, callback })
-    private eventSubscriptions = new Map<number, { eventType: string; callback: (event: any) => void }>()
+    // Generic Event Subscriptions (ID -> mutable handle updated in-place on reconnect)
+    private eventSubscriptions = new Map<number, { id: number; eventType: string; callback: (event: any) => void }>()
     // Direct Subscription-Command Listeners (e.g. camera/webrtc/offer -> session/answer/candidate events)
     private messageSubscriptions = new Map<number, (event: any) => void>()
 
@@ -150,7 +150,11 @@ export class HAWebSocket {
                 }
             }
 
-            const handleClose = () => {
+            const handleClose = (closingTransport?: TransportAdapter) => {
+                // Ignore stale close events from an older superseded socket!
+                if (closingTransport && this.ws && this.ws !== closingTransport) {
+                    return
+                }
                 console.log('🔌 WS Closed')
                 const wasAuthenticated = this.authenticated
                 this.authenticated = false
@@ -221,25 +225,33 @@ export class HAWebSocket {
                     }),
                     NativeWebSocketPlugin.addListener('wsClose', (evt) => {
                         if (evt.id !== socketId) return
-                        handleClose()
+                        handleClose(adapter)
                     })
                 ]).then((handles) => {
-                    if (this.isClosedExplicitly) {
+                    if (this.isClosedExplicitly || this.ws !== adapter) {
                         handles.forEach(h => h.remove().catch(() => {}))
                         return
                     }
                     this.nativeListeners = handles
                     return NativeWebSocketPlugin.connect({ id: socketId, url: this.url })
-                }).then(() => {
+                }).then((connectRes) => {
+                    if (!connectRes) return
+                    if (this.isClosedExplicitly || this.ws !== adapter) {
+                        NativeWebSocketPlugin.close({ id: socketId }).catch(() => {})
+                        return
+                    }
                     if (adapter.readyState === WebSocket.CONNECTING) {
                         adapter.readyState = WebSocket.OPEN
                     }
                 }).catch((err) => {
                     console.error('🔌 Native WS connect error:', err)
                     adapter.readyState = WebSocket.CLOSED
-                    this.cleanupNativeListeners()
-                    safeReject(err)
-                    if (!this.isClosedExplicitly) this.scheduleReconnect()
+                    if (this.ws === adapter) {
+                        this.cleanupNativeListeners()
+                        this.connectionPromise = null
+                        safeReject(err)
+                        if (!this.isClosedExplicitly) this.scheduleReconnect()
+                    }
                 })
                 return
             }
@@ -277,7 +289,7 @@ export class HAWebSocket {
             }
 
             rawWs.onclose = () => {
-                handleClose()
+                handleClose(browserAdapter)
             }
         })
 
@@ -415,8 +427,14 @@ export class HAWebSocket {
     private resubscribeGenericEvents() {
         const existing = Array.from(this.eventSubscriptions.values())
         this.eventSubscriptions.clear()
-        existing.forEach(({ eventType, callback }) => {
-            this.subscribeEvents(eventType, callback).catch(() => {})
+        existing.forEach((handle) => {
+            this.sendMessage({
+                type: 'subscribe_events',
+                event_type: handle.eventType
+            }).then((result) => {
+                handle.id = result.id
+                this.eventSubscriptions.set(handle.id, handle)
+            }).catch(() => {})
         })
     }
 
@@ -535,16 +553,17 @@ export class HAWebSocket {
                 event_type: eventType
             })
 
-            const subscriptionId = result.id
-            this.eventSubscriptions.set(subscriptionId, { eventType, callback })
+            const handle = { id: result.id, eventType, callback }
+            this.eventSubscriptions.set(handle.id, handle)
 
             return () => {
-                if (this.eventSubscriptions.has(subscriptionId)) {
-                    this.eventSubscriptions.delete(subscriptionId)
+                const currentId = handle.id
+                if (this.eventSubscriptions.has(currentId)) {
+                    this.eventSubscriptions.delete(currentId)
                     if (this.isConnected()) {
                         this.sendMessage({
                             type: 'unsubscribe_events',
-                            subscription: subscriptionId
+                            subscription: currentId
                         }, 3000).catch(() => {})
                     }
                 }

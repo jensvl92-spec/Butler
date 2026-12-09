@@ -562,6 +562,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           console.warn('[StateSync] Failed to sync states:', e)
         } finally {
           isFlushing = false
+          if (!isCancelled && Object.keys(stateQueue).length > 0 && !syncTimer) {
+            syncTimer = setTimeout(() => {
+              syncTimer = null
+              flushStateQueue()
+            }, 1500)
+          }
         }
       }
 
@@ -652,6 +658,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         activeApiToken,
         (entityId, newState) => {
           if (isCancelled) return
+          if (!newState) {
+            setEntityStates(prev => {
+              if (!(entityId in prev)) return prev
+              const next = { ...prev }
+              delete next[entityId]
+              return next
+            })
+            return
+          }
           setEntityStates(prev => ({
             ...prev,
             [entityId]: newState
@@ -783,7 +798,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem(`ha_registries_${id}`)
     } catch { }
     setConnections(prev => prev.filter(c => c.id !== id))
-    setActiveConnection(prev => (prev?.id === id ? null : prev))
+    setActiveConnection(prev => {
+      if (prev?.id === id) {
+        if (Capacitor.isNativePlatform()) {
+          Preferences.remove({ key: 'ButlerWidget.ha_url' }).catch(() => {})
+          Preferences.remove({ key: 'ButlerWidget.ha_token' }).catch(() => {})
+        }
+        return null
+      }
+      return prev
+    })
   }, [])
 
   const addRoom = useCallback((room: Room) => {

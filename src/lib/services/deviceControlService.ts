@@ -8,6 +8,8 @@ interface DeviceControlPluginInterface {
     setVolume(opts: { stream?: string; percent?: number; direction?: string }): Promise<{ stream: string; percent: number }>;
     setRingerMode(opts: { mode: 'normal' | 'vibrate' | 'silent' }): Promise<{ mode: string; note?: string }>;
     dialNumber(opts: { phone: string }): Promise<{ opened: boolean; phone: string }>;
+    openUri(opts: { uri: string; packageName?: string }): Promise<{ opened: boolean; uri: string }>;
+    sendSms(opts: { phone: string; message?: string }): Promise<{ opened: boolean; phone: string }>;
     openApp(opts: { app: string; query?: string; videoId?: string }): Promise<{ opened: boolean; app: string; playing?: boolean; videoId?: string }>;
     getBatteryStatus(): Promise<{ percent: number; isCharging: boolean }>;
     setKeepScreenOn(opts: { enabled: boolean }): Promise<{ enabled: boolean }>;
@@ -144,7 +146,7 @@ export async function openTurnByTurnNavigation(destination: string, mode: 'drivi
     try {
         if (Capacitor.isNativePlatform()) {
             try {
-                await Browser.open({ url: navUrl });
+                await DeviceControlPlugin.openUri({ uri: navUrl, packageName: 'com.google.android.apps.maps' });
             } catch {
                 await Browser.open({ url: webMaps });
             }
@@ -248,7 +250,11 @@ export async function communicateWithContact(opts: {
     // SMS
     const smsUrl = `sms:${finalPhone}?body=${encodeURIComponent(text)}`;
     try {
-        window.open(smsUrl, '_system');
+        if (Capacitor.isNativePlatform()) {
+            await DeviceControlPlugin.sendSms({ phone: finalPhone, message: text });
+        } else {
+            window.open(smsUrl, '_self');
+        }
         return { success: true, channel: 'sms', recipient: resolvedName || finalPhone, phone: finalPhone, message: text };
     } catch (e: any) {
         return { error: e?.message || 'Kon SMS-app niet openen.' };

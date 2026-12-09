@@ -44,15 +44,18 @@ export async function fetchWithTimeout(
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       try { controller.abort() } catch { }
-      reject(new Error(`Timeout (${Math.round(timeoutMs / 1000)}s): Home Assistant reageert niet`))
+      const err = new Error(`Timeout (${Math.round(timeoutMs / 1000)}s): server reageert niet`)
+      err.name = 'AbortError'
+      reject(err)
     }, timeoutMs)
   })
 
+  const fetchPromise = fetch(url, { ...init, signal: controller.signal })
+  // Prevent unhandled rejection when timeoutPromise wins the race and aborts fetch
+  fetchPromise.catch(() => {})
+
   try {
-    return await Promise.race([
-      fetch(url, { ...init, signal: controller.signal }),
-      timeoutPromise
-    ])
+    return await Promise.race([fetchPromise, timeoutPromise])
   } finally {
     if (timer) clearTimeout(timer)
   }

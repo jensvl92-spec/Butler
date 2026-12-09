@@ -4,10 +4,8 @@
  * Syncs Home Assistant data to MCP Librarian using the authenticated user's Supabase JWT.
  */
 
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseUrl, supabaseAnonKey, isSupabaseConfigured } from '../lib/supabase';
 import { buildHAUrl, sanitizeHAToken, fetchWithTimeout } from './home-assistant';
-
-const SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || '';
 
 /**
  * Fetch HA services (available actions)
@@ -60,7 +58,7 @@ export async function syncBatchToLibrarian(
             return { success: false, processed: 0, error: 'Niet ingelogd (geen sessietoken).' };
         }
 
-        if (!SUPABASE_URL) {
+        if (!isSupabaseConfigured || !supabaseUrl) {
             const { data, error } = await supabase.functions.invoke('mcp-librarian/sync', {
                 body: {
                     connection_id: connectionId,
@@ -78,11 +76,12 @@ export async function syncBatchToLibrarian(
             };
         }
 
-        const response = await fetchWithTimeout(`${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/mcp-librarian/sync`, {
+        const response = await fetchWithTimeout(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/mcp-librarian/sync`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${accessToken}`
+                'Authorization': `Bearer ${accessToken}`,
+                ...(supabaseAnonKey ? { 'apikey': supabaseAnonKey } : {})
             },
             body: JSON.stringify({
                 connection_id: connectionId,

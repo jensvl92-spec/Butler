@@ -744,8 +744,9 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
         lastUtteranceEndRef.current = false;
 
         let fallbackTriggered = false;
-        const triggerFallbackIfNotReady = async (why: string) => {
-            if (fallbackTriggered || sessionIdRef.current !== currentSessionId || dgReadyRef.current) return;
+        const triggerFallback = async (why: string, allowWhenReady = false) => {
+            if (fallbackTriggered || sessionIdRef.current !== currentSessionId) return;
+            if (!allowWhenReady && dgReadyRef.current) return;
             fallbackTriggered = true;
             logger.warn(`🎤 [Deepgram] ${why} — switching seamlessly to device STT fallback`);
             if (connectTimeoutRef.current) {
@@ -764,6 +765,7 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
                 }
             }
         };
+        const triggerFallbackIfNotReady = (why: string) => triggerFallback(why, false);
 
         const handleAudioFrame = (
             pcmBytes: Uint8Array,
@@ -885,15 +887,15 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
 
                 if (msg.type === 'transcript') {
                     const words: DeepgramWord[] | undefined = Array.isArray(msg.words) ? msg.words : undefined;
+                    const fromFinalize = msg.from_finalize === true;
+                    const treatAsNearField = isNearFieldActiveRef.current || awaitingFinalResultsRef.current || fromFinalize;
                     const filtered = filterTranscriptByPrimarySpeaker(
                         words,
                         msg.transcript || '',
                         speakerLockRef.current,
-                        isNearFieldActiveRef.current,
+                        treatAsNearField,
                         bgFilterEnabledRef.current
                     );
-
-                    const fromFinalize = msg.from_finalize === true;
 
                     if (filtered.accepted && filtered.text) {
                         if (noSpeechTimerRef.current) {
@@ -973,10 +975,13 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
             const errListener = await NativeAudioCapturePlugin.addListener('audioError', (evt) => {
                 if (sessionIdRef.current !== currentSessionId || evt.sessionId !== captureSessionKey) return;
                 logger.error('🎤 [NativeAudioCapture] Error:', evt.message);
-                if (!dgReadyRef.current) {
-                    triggerFallbackIfNotReady(evt.message);
-                }
+                triggerFallback(evt.message, true);
             });
+            if (sessionIdRef.current !== currentSessionId) {
+                chunkListener.remove().catch(() => {});
+                errListener.remove().catch(() => {});
+                return true;
+            }
             nativeAudioListenersRef.current = [chunkListener, errListener];
 
             try {
@@ -985,11 +990,11 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
                     sampleRate: 16000,
                     nearFieldGate: backgroundFilter
                 });
+                nativeAudioActiveRef.current = true;
                 if (sessionIdRef.current !== currentSessionId) {
                     await stopAudioCaptureOnly();
                     return true;
                 }
-                nativeAudioActiveRef.current = true;
                 isConnectingRef.current = false;
                 isListeningRef.current = true;
                 setIsConnecting(false);
@@ -1000,7 +1005,7 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
                     agc: startRes.gainControl
                 });
             } catch (capErr: any) {
-                await triggerFallbackIfNotReady(`NativeAudioCapture failed: ${capErr?.message || capErr}`);
+                await triggerFallback(`NativeAudioCapture failed: ${capErr?.message || capErr}`, true);
             }
         } else {
             // Web browser PCM16 16kHz capture with adaptive near-field energy gate
@@ -1088,7 +1093,7 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
                 setIsConnecting(false);
                 setIsListening(true);
             } catch (webErr: any) {
-                await triggerFallbackIfNotReady(`Web getUserMedia failed: ${webErr?.message || webErr}`);
+                await triggerFallback(`Web getUserMedia failed: ${webErr?.message || webErr}`, true);
             }
         }
 

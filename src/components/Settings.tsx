@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { signOut, signInWithGoogle } from '../utils/auth';
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabase';
 import { useApp } from '../lib/AppContext';
 import {
     GEMINI_MODEL_PRESETS,
@@ -880,8 +880,8 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                                 setLinkingProvider('spotify');
                                 setAccountNotice(null);
                                 try {
-                                    const sbUrl = ((import.meta as any).env?.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
-                                    const sbAnon = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
+                                    const sbUrl = supabaseUrl.replace(/\/+$/, '');
+                                    const sbAnon = supabaseAnonKey;
                                     const { data: sessionData } = await supabase.auth.getSession();
                                     const jwt = sessionData?.session?.access_token;
                                     if (!sbUrl || !jwt) {
@@ -1592,7 +1592,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                                     }
 
                                     if (!blob && (ttsProvider === 'auto' || ttsProvider === 'deepgram')) {
-                                        const sbUrl = (import.meta as any).env?.VITE_SUPABASE_URL || '';
+                                        const sbUrl = supabaseUrl;
                                         const { data: sessionData } = await supabase.auth.getSession();
                                         const jwt = sessionData?.session?.access_token;
                                         if (sbUrl && jwt) {

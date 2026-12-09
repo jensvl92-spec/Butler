@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useApp } from '../AppContext';
 import { ChatMessage, LLMResponse } from '../../types';
 import { logger } from '../../utils/logger';
@@ -7,7 +7,7 @@ import { Geolocation } from '@capacitor/geolocation';
 import { Browser } from '@capacitor/browser';
 import { Capacitor } from '@capacitor/core';
 import { findContactByName } from '../../utils/contactsService';
-import { supabase } from '../supabase';
+import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 // @ts-ignore
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { runClientReActOrchestrator, resolveAIConfig } from '../services/clientOrchestrator';
@@ -18,8 +18,6 @@ import {
     selectBestNativeVoiceIndex,
     getTTSConfig
 } from '../../utils/speechUtils';
-
-const SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || '';
 
 // Module-level GPS cache so subsequent questions don't require GPS warm-up or server retry
 let lastKnownLocation: { lat: number; lon: number; timestamp: number } | null = null;
@@ -46,6 +44,7 @@ export function useAIChatLogic() {
     const isSendingRef = useRef(false);
     const activeAudioRef = useRef<HTMLAudioElement | null>(null);
     const activeAudioUrlRef = useRef<string | null>(null);
+    const activeAudioCancelRef = useRef<(() => void) | null>(null);
     const ttsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const speechSessionRef = useRef<number>(0);
 
@@ -244,14 +243,15 @@ export function useAIChatLogic() {
 
             // Standard Service Call (Non-delayed)
             if (action.entity_id) {
-                // Determine domain and service name
-                // FIX: Handle Array entity_ids (e.g. multiple devices)
                 const firstEntity = Array.isArray(action.entity_id) ? action.entity_id[0] : action.entity_id;
+                if (typeof firstEntity !== 'string' || !firstEntity.includes('.') || typeof action.service !== 'string' || !action.service.trim()) {
+                    logger.warn('⚠️ Skipping malformed HA action (missing entity_id/service):', action);
+                    continue;
+                }
 
                 let domain = firstEntity.split('.')[0];
-                let service = action.service;
+                let service = action.service.trim();
 
-                // If service contains a dot (e.g. "light.turn_on"), split it
                 if (service.includes('.')) {
                     const parts = service.split('.');
                     if (parts.length === 2) {
@@ -260,7 +260,7 @@ export function useAIChatLogic() {
                     }
                 } else {
                     domain = domain.toLowerCase();
-                    service = (service || "").toLowerCase();
+                    service = service.toLowerCase();
                 }
 
                 const serviceData = { ...action.data, entity_id: action.entity_id };
@@ -457,6 +457,10 @@ export function useAIChatLogic() {
             clearTimeout(ttsTimeoutRef.current);
             ttsTimeoutRef.current = null;
         }
+        if (activeAudioCancelRef.current) {
+            try { activeAudioCancelRef.current(); } catch { }
+            activeAudioCancelRef.current = null;
+        }
         if (activeAudioRef.current) {
             try {
                 activeAudioRef.current.pause();
@@ -503,26 +507,47 @@ export function useAIChatLogic() {
                 }
             };
 
+            let settled = false;
+            const settle = (ok: boolean) => {
+                if (settled) return;
+                settled = true;
+                if (activeAudioCancelRef.current === cancelCurrent) {
+                    activeAudioCancelRef.current = null;
+                }
+                resolve(ok);
+            };
+            const cancelCurrent = () => {
+                cleanupAudio();
+                settle(true);
+            };
+            activeAudioCancelRef.current = cancelCurrent;
+
             audioPlayer.onended = () => {
                 cleanupAudio();
                 if (autoListen && speechSessionRef.current === sessionId) {
                     window.dispatchEvent(new CustomEvent('butler-auto-listen'));
                 }
-                resolve(true);
+                settle(true);
             };
 
             audioPlayer.onerror = () => {
                 cleanupAudio();
-                resolve(false);
+                settle(false);
             };
 
             setIsSpeaking(true);
             audioPlayer.play().catch(() => {
                 cleanupAudio();
-                resolve(false);
+                settle(false);
             });
         });
     };
+
+    useEffect(() => {
+        return () => {
+            stopCurrentSpeech();
+        };
+    }, []);
 
     const playNativeTTS = async (rawText: string, language: string, autoListen: boolean, isWhisper?: boolean, existingSessionId?: number) => {
         const spokenText = sanitizeTextForSpeech(rawText, language);
@@ -651,13 +676,13 @@ export function useAIChatLogic() {
         };
 
         const tryDeepgram = async (): Promise<boolean> => {
-            if (!SUPABASE_URL) return false;
+            if (!isSupabaseConfigured || !supabaseUrl) return false;
             try {
                 const { data: sessionData } = await supabase.auth.getSession();
                 const jwt = sessionData?.session?.access_token;
                 if (!jwt) return false;
                 const voice = isDutch ? ttsConfig.deepgramVoiceNl : ttsConfig.deepgramVoiceEn;
-                const res = await synthesizeDeepgramTTS(cleanSpoken, SUPABASE_URL, jwt, language, voice);
+                const res = await synthesizeDeepgramTTS(cleanSpoken, supabaseUrl, jwt, language, voice);
                 if (!res || speechSessionRef.current !== sessionId) return false;
                 return playAudioBlob(res.blob, sessionId, autoListen, isWhisper);
             } catch {
@@ -697,7 +722,7 @@ export function useAIChatLogic() {
 
     const sendMessage = async (text: string, options?: { forcedLocation?: any; gpsUnavailable?: boolean; isWhisper?: boolean }) => {
         if (!activeConnection || !text.trim()) return;
-        if (isSendingRef.current && !options?.forcedLocation) {
+        if (isSendingRef.current && !options?.forcedLocation && !options?.gpsUnavailable) {
             logger.warn('⏳ Ignoring duplicate sendMessage while already processing');
             return;
         }
