@@ -58,6 +58,39 @@ jobs:
           echo "CLEAN_ACCESS_TOKEN=${CLEAN_TOKEN}" >> "$GITHUB_ENV"
           echo "CLEAN_PROJECT_REF=${CLEAN_REF}" >> "$GITHUB_ENV"
 
+          # Safe diagnostic check (never prints secret values)
+          echo "Token prefix check: starts_with_sbp=$([[ "$CLEAN_TOKEN" == sbp_* ]] && echo yes || echo no), len=${#CLEAN_TOKEN}"
+          PROJ_HTTP=$(curl -sS -o /tmp/sb_projects.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${CLEAN_TOKEN}" \
+            "https://api.supabase.com/v1/projects")
+          echo "GET /v1/projects HTTP=${PROJ_HTTP}"
+          if [ "$PROJ_HTTP" -eq 200 ]; then
+            python3 - "$CLEAN_REF" <<'PY'
+          import json, sys
+          target = sys.argv[1]
+          data = json.load(open("/tmp/sb_projects.json", "r", encoding="utf-8"))
+          ids = [p.get("id", "") for p in data]
+          names = [p.get("name", "") for p in data]
+          print(f"Accessible projects count={len(data)}, names={names}")
+          print(f"Target ref matched accessible project: {target in ids}")
+          if target not in ids:
+              print(f"Target starts with '{target[:3]}...' (len={len(target)}); accessible prefixes={[i[:3] + '...' for i in ids]}")
+          PY
+          else
+            cat /tmp/sb_projects.json
+            echo ""
+          fi
+
+          FN_HTTP=$(curl -sS -o /tmp/sb_fns.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${CLEAN_TOKEN}" \
+            "https://api.supabase.com/v1/projects/${CLEAN_REF}/functions")
+          echo "GET /v1/projects/<ref>/functions HTTP=${FN_HTTP}"
+          if [ "$FN_HTTP" -lt 200 ] || [ "$FN_HTTP" -ge 300 ]; then
+            cat /tmp/sb_fns.json
+            echo ""
+            exit 1
+          fi
+
       - name: Setup Supabase CLI
         uses: supabase/setup-cli@v3
         with:
