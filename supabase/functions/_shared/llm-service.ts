@@ -8,6 +8,7 @@ import {
 } from './model-registry.ts';
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
+const GOOGLE_GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 
 export interface LLMUsageEvent {
     model: string;
@@ -53,14 +54,33 @@ export async function chatCompletion(
     reasoning?: { effort?: 'low' | 'medium' | 'high'; max_tokens?: number },
     tier: BackendModelTier = 'fast_interactive'
 ): Promise<any> {
-    const apiKey = getOpenRouterApiKey();
-    if (!apiKey) throw new Error("LLM_API_KEY / OPENROUTER_API_KEY not configured");
+    const geminiApiKey = (Deno.env.get("GEMINI_API_KEY") || "").trim();
+    const openRouterApiKey = getOpenRouterApiKey();
+    if (!geminiApiKey && !openRouterApiKey) {
+        throw new Error("Neither GEMINI_API_KEY nor OPENROUTER_API_KEY / LLM_API_KEY is configured");
+    }
 
     const modelChain = getTierFallbackList(tier, model);
     let lastError = "No models available";
 
-    for (let i = 0; i < modelChain.length; i++) {
-        const candidateModel = modelChain[i];
+    // Build ordered attempts: try Google Gemini Direct FIRST for google/* models when GEMINI_API_KEY is set,
+    // then automatically fall back to OpenRouter ONLY if Gemini Direct is unavailable or fails.
+    const attempts: Array<{ provider: 'gemini' | 'openrouter'; model: string }> = [];
+    if (geminiApiKey) {
+        for (const m of modelChain) {
+            if (m.startsWith('google/') || m.startsWith('gemini-')) {
+                attempts.push({ provider: 'gemini', model: m.replace(/^google\//, '') });
+            }
+        }
+    }
+    if (openRouterApiKey) {
+        for (const m of modelChain) {
+            attempts.push({ provider: 'openrouter', model: m });
+        }
+    }
+
+    for (let i = 0; i < attempts.length; i++) {
+        const { provider, model: candidateModel } = attempts[i];
         const body: any = {
             model: candidateModel,
             messages: messages,
@@ -78,27 +98,41 @@ export async function chatCompletion(
         }
 
         if (reasoning) {
-            body.reasoning = reasoning;
+            if (provider === 'gemini') {
+                if (reasoning.effort) body.reasoning_effort = reasoning.effort;
+            } else {
+                body.reasoning = reasoning;
+            }
         }
 
+        const endpointUrl = provider === 'gemini' ? GOOGLE_GEMINI_OPENAI_URL : OPENROUTER_API_URL;
+        const headers: Record<string, string> = provider === 'gemini'
+            ? {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${geminiApiKey}`,
+                "x-goog-api-key": geminiApiKey
+            }
+            : {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${openRouterApiKey}`,
+                "HTTP-Referer": "https://aiha.app",
+                "X-Title": "Butler AI Home Assistant"
+            };
+
         try {
-            const response = await fetchWithTimeout(OPENROUTER_API_URL, {
+            const response = await fetchWithTimeout(endpointUrl, {
                 method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${apiKey}`,
-                    "HTTP-Referer": "https://aiha.app",
-                    "X-Title": "Butler AI Home Assistant"
-                },
+                headers,
                 body: JSON.stringify(body),
             }, 45000);
 
             if (!response.ok) {
                 const errText = await response.text().catch(() => "");
-                lastError = `LLM API error (${candidateModel}): ${response.status} - ${errText.slice(0, 300)}`;
-                const retryable = [404, 410, 429, 500, 502, 503, 504].includes(response.status);
-                if (retryable && i < modelChain.length - 1) {
-                    console.warn(`[LLM] ${candidateModel} returned ${response.status}, failing over to ${modelChain[i + 1]}`);
+                lastError = `LLM API error [${provider}] (${candidateModel}): ${response.status} - ${errText.slice(0, 300)}`;
+                // Always fail over from Gemini Direct to OpenRouter backup on any provider/auth/quota/model error
+                const retryable = provider === 'gemini' || [404, 410, 429, 500, 502, 503, 504].includes(response.status);
+                if (retryable && i < attempts.length - 1) {
+                    console.warn(`[LLM] ${provider}:${candidateModel} returned ${response.status}, failing over to ${attempts[i + 1].provider}:${attempts[i + 1].model}`);
                     continue;
                 }
                 const fatalErr: any = new Error(lastError);
@@ -109,15 +143,15 @@ export async function chatCompletion(
             const data = await response.json();
             const choice = data?.choices?.[0];
             if (!choice?.message) {
-                lastError = `LLM API returned empty choices for ${candidateModel}`;
-                if (i < modelChain.length - 1) {
-                    console.warn(`[LLM] Empty choices from ${candidateModel}, failing over to ${modelChain[i + 1]}`);
+                lastError = `LLM API returned empty choices for ${provider}:${candidateModel}`;
+                if (i < attempts.length - 1) {
+                    console.warn(`[LLM] Empty choices from ${provider}:${candidateModel}, failing over...`);
                     continue;
                 }
                 throw new Error(lastError);
             }
 
-            console.log(`[LLM] model=${candidateModel}, finish_reason=${choice.finish_reason}, usage=${JSON.stringify(data.usage || {})}`);
+            console.log(`[LLM] provider=${provider}, model=${candidateModel}, finish_reason=${choice.finish_reason}, usage=${JSON.stringify(data.usage || {})}`);
 
             if (activeUsageListener && data?.usage) {
                 try {
@@ -133,8 +167,8 @@ export async function chatCompletion(
             return choice.message.content ?? "";
         } catch (err: any) {
             lastError = err?.message || String(err);
-            if (!err?.nonRetryable && i < modelChain.length - 1) {
-                console.warn(`[LLM] ${candidateModel} failed (${lastError}), failing over to ${modelChain[i + 1]}`);
+            if (!err?.nonRetryable && i < attempts.length - 1) {
+                console.warn(`[LLM] ${provider}:${candidateModel} failed (${lastError}), failing over to ${attempts[i + 1].provider}:${attempts[i + 1].model}`);
                 continue;
             }
             throw new Error(lastError);
