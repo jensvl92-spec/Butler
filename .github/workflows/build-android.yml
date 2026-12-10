@@ -1,0 +1,82 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build variant (debug or release)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & build web bundle
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Restore optional google-services.json (if configured)
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android/app/google-services.json
+          fi
+
+      - name: Restore optional release keystore (if configured)
+        env:
+          BUTLER_KEYSTORE_B64: ${{ secrets.BUTLER_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$BUTLER_KEYSTORE_B64" ]; then
+            echo "$BUTLER_KEYSTORE_B64" | base64 -d > android/app/release.keystore
+          fi
+
+      - name: Build Android APK
+        working-directory: android
+        env:
+          BUTLER_KEYSTORE_PATH: ${{ secrets.BUTLER_KEYSTORE_B64 != '' && 'release.keystore' || '' }}
+          BUTLER_KEYSTORE_PASSWORD: ${{ secrets.BUTLER_KEYSTORE_PASSWORD }}
+          BUTLER_KEY_ALIAS: ${{ secrets.BUTLER_KEY_ALIAS }}
+          BUTLER_KEY_PASSWORD: ${{ secrets.BUTLER_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ "${{ inputs.build_type }}" = "release" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            ./gradlew assembleRelease --no-daemon
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: butler-android-apk
+          path: android/app/build/outputs/apk/**/*.apk
+          retention-days: 14

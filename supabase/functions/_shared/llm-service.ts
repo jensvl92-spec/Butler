@@ -9,6 +9,19 @@ import {
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 
+export interface LLMUsageEvent {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+}
+
+type UsageListener = (evt: LLMUsageEvent) => void;
+let activeUsageListener: UsageListener | null = null;
+
+export function setLLMUsageListener(listener: UsageListener | null): void {
+    activeUsageListener = listener;
+}
+
 export async function createEmbedding(text: string): Promise<number[] | null> {
     const apiKey = getOpenRouterApiKey();
     if (!apiKey || !text?.trim()) return null;
@@ -105,6 +118,16 @@ export async function chatCompletion(
             }
 
             console.log(`[LLM] model=${candidateModel}, finish_reason=${choice.finish_reason}, usage=${JSON.stringify(data.usage || {})}`);
+
+            if (activeUsageListener && data?.usage) {
+                try {
+                    activeUsageListener({
+                        model: candidateModel,
+                        promptTokens: Number(data.usage.prompt_tokens || 0),
+                        completionTokens: Number(data.usage.completion_tokens || 0)
+                    });
+                } catch { /* non-fatal */ }
+            }
 
             if (tools) return choice.message;
             return choice.message.content ?? "";

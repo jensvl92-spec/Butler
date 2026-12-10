@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyOAuthState } from "../_shared/auth.ts";
+import { encryptSecret } from "../_shared/crypto.ts";
 import { fetchWithTimeout } from "../_shared/model-registry.ts";
 
 const SPOTIFY_CLIENT_ID = Deno.env.get('SPOTIFY_CLIENT_ID') || '';
@@ -60,12 +61,12 @@ serve(async (req) => {
     const upsertPayload: Record<string, any> = {
       user_id: userId,
       provider: 'spotify',
-      access_token: tokens.access_token,
+      access_token: await encryptSecret(tokens.access_token),
       expires_at: expiresAt.toISOString(),
       updated_at: new Date().toISOString()
     };
     if (tokens.refresh_token) {
-      upsertPayload.refresh_token = tokens.refresh_token;
+      upsertPayload.refresh_token = await encryptSecret(tokens.refresh_token);
     }
 
     const { error: dbError } = await supabaseAdmin

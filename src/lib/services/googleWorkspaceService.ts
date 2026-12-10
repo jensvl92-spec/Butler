@@ -78,22 +78,38 @@ async function getValidProviderToken(provider: 'google' | 'spotify'): Promise<{ 
 
         const now = Date.now();
         if (tokenRow?.access_token) {
+            const isEncrypted = typeof tokenRow.access_token === 'string' && tokenRow.access_token.startsWith('enc:v1:');
             const expMs = tokenRow.expires_at ? new Date(tokenRow.expires_at).getTime() : 0;
-            if (!expMs || expMs > now + 2 * 60 * 1000) {
-                return { token: tokenRow.access_token };
-            }
 
-            // 2. Token expired -> attempt silent refresh via workspace-bridge Edge Function if deployed
-            if (tokenRow.refresh_token) {
+            if (isEncrypted) {
+                // Encrypted at rest (AES-256-GCM): fetch decrypted/auto-refreshed short-lived token via workspace-bridge
                 try {
-                    const { data: refreshed, error: fnErr } = await supabase.functions.invoke('workspace-bridge', {
-                        body: { action: 'refresh_token', provider }
+                    const { data: resolved, error: fnErr } = await supabase.functions.invoke('workspace-bridge', {
+                        body: { action: 'get_token', provider }
                     });
-                    if (!fnErr && refreshed?.access_token) {
-                        return { token: refreshed.access_token };
+                    if (!fnErr && resolved?.access_token) {
+                        return { token: resolved.access_token };
                     }
                 } catch (e) {
-                    logger.warn(`[Workspace] Silent ${provider} token refresh unavailable:`, e);
+                    logger.warn(`[Workspace] Encrypted ${provider} token retrieval via workspace-bridge failed:`, e);
+                }
+            } else {
+                if (!expMs || expMs > now + 2 * 60 * 1000) {
+                    return { token: tokenRow.access_token };
+                }
+
+                // 2. Token expired -> attempt silent refresh via workspace-bridge Edge Function if deployed
+                if (tokenRow.refresh_token) {
+                    try {
+                        const { data: refreshed, error: fnErr } = await supabase.functions.invoke('workspace-bridge', {
+                            body: { action: 'refresh_token', provider }
+                        });
+                        if (!fnErr && refreshed?.access_token) {
+                            return { token: refreshed.access_token };
+                        }
+                    } catch (e) {
+                        logger.warn(`[Workspace] Silent ${provider} token refresh unavailable:`, e);
+                    }
                 }
             }
         }

@@ -7,8 +7,10 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { chatCompletion } from "../_shared/llm-service.ts";
+import { chatCompletion, setLLMUsageListener } from "../_shared/llm-service.ts";
 import { verifyRequestAuth, verifyConnectionOwnership, CORS_HEADERS } from "../_shared/auth.ts";
+import { verifyAppCheck } from "../_shared/appCheck.ts";
+import { checkUserBudget, estimateTokenCostMicroUsd, recordUsage } from "../_shared/metering.ts";
 import {
     buildDynamicWorkingContext,
     formatWorkingMemoryPrompt,
@@ -231,6 +233,41 @@ serve(async (req: Request) => {
             });
         }
         const userId: string = ownership.connection?.user_id || auth.userId || '';
+
+        const appCheck = await verifyAppCheck(req);
+        if (!appCheck.valid) {
+            return new Response(JSON.stringify({ error: appCheck.error || 'App Check failed' }), {
+                status: 403,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+            });
+        }
+
+        const budget = await checkUserBudget(supabase, userId);
+        if (!budget.allowed) {
+            return jsonResponse({
+                text: language.startsWith('nl')
+                    ? `Je gebruiks- of budgetlimiet is bereikt (${budget.reason}). Pas je limiet aan of waardeer je tegoed op in Instellingen.`
+                    : `Usage or budget limit reached (${budget.reason}). Adjust your guardrail or top up credits in Settings.`,
+                actions: [],
+                language,
+                logs
+            });
+        }
+
+        setLLMUsageListener((evt) => {
+            const costMicroUsd = estimateTokenCostMicroUsd(evt.model, evt.promptTokens, evt.completionTokens);
+            recordUsage(supabase, {
+                userId,
+                connectionId: connection_id,
+                provider: 'openrouter',
+                model: evt.model,
+                feature: 'process-ai-command',
+                inputTokens: evt.promptTokens,
+                outputTokens: evt.completionTokens,
+                costMicroUsd,
+                isByok: budget.byokMode
+            });
+        });
 
         const workingContext = await buildDynamicWorkingContext(supabase, connection_id, {
             language,

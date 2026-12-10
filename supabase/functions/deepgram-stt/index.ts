@@ -5,6 +5,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { checkUserBudget, estimateAudioSttCostMicroUsd, recordUsage } from "../_shared/metering.ts";
 
 const DEEPGRAM_API_KEY = Deno.env.get('DEEPGRAM_API_KEY');
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -59,6 +60,31 @@ serve(async (req: Request) => {
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
     }
+
+    const sttUserId = userData.user.id;
+    const budget = await checkUserBudget(supabaseAdmin, sttUserId);
+    if (!budget.allowed) {
+        return new Response(JSON.stringify({ error: 'Usage budget limit reached', reason: budget.reason }), {
+            status: 402,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        });
+    }
+    const sttSessionStartedAt = Date.now();
+    let sttUsageRecorded = false;
+    const recordSttSessionUsage = () => {
+        if (sttUsageRecorded) return;
+        sttUsageRecorded = true;
+        const durationSec = Math.max(1, (Date.now() - sttSessionStartedAt) / 1000);
+        recordUsage(supabaseAdmin, {
+            userId: sttUserId,
+            provider: 'deepgram',
+            model: 'nova-3',
+            feature: 'stt',
+            audioSeconds: durationSec,
+            costMicroUsd: estimateAudioSttCostMicroUsd(durationSec),
+            isByok: budget.byokMode
+        });
+    };
 
     const language = url.searchParams.get('language') || 'nl';
     const sampleRate = url.searchParams.get('sample_rate');
@@ -165,6 +191,7 @@ serve(async (req: Request) => {
         };
 
         deepgramSocket.onclose = () => {
+            recordSttSessionUsage();
             if (!isClosing && clientSocket.readyState === WebSocket.OPEN) {
                 isClosing = true;
                 clientSocket.close();
@@ -203,6 +230,7 @@ serve(async (req: Request) => {
     };
 
     clientSocket.onclose = () => {
+        recordSttSessionUsage();
         isClosing = true;
         if (deepgramSocket?.readyState === WebSocket.OPEN) {
             deepgramSocket.close();

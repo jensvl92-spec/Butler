@@ -11,6 +11,7 @@ import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 // @ts-ignore
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { runClientReActOrchestrator, resolveAIConfig } from '../services/clientOrchestrator';
+import { tryLocalFastPath } from '../services/localFastPath';
 import {
     sanitizeTextForSpeech,
     synthesizeGeminiTTS,
@@ -866,47 +867,61 @@ export function useAIChatLogic() {
             ])).flat().filter(m => m.content && m.content.trim());
 
             let aiData: LLMResponse = {} as LLMResponse;
-            const aiConfig = resolveAIConfig();
 
-            if (aiConfig.apiKey) {
-                try {
-                    logger.info(`🧠 Running SOTA Unified ReAct [${aiConfig.provider.toUpperCase()} - ${aiConfig.model}] (${devices.length} entities)`);
-                    aiData = await runClientReActOrchestrator({
-                        apiKey: aiConfig.apiKey,
-                        model: aiConfig.model,
-                        provider: aiConfig.provider,
-                        userMessage: text,
-                        recentHistory,
-                        language: uiState.language || 'nl',
-                        devices,
-                        haUrl: activeConnection.api_url,
-                        haToken: activeConnection.api_token || activeConnection.token,
-                        haWebSocket,
-                        location: userLocation,
-                        connectionId: activeConnection.id
-                    });
-                } catch (clientErr: any) {
-                    logger.error('Client ReAct Orchestrator error:', clientErr);
+            // 1.5 SOTA Local Fast-Path (<150ms, 0 LLM tokens for unambiguous lights/switches/climate/timers)
+            const fastPathResult = await tryLocalFastPath({
+                text,
+                language: uiState.language || 'nl',
+                devices,
+                haWebSocket
+            });
+
+            if (fastPathResult) {
+                logger.info('⚡ Executed via Local Fast-Path (0 LLM tokens)');
+                aiData = fastPathResult;
+            } else {
+                const aiConfig = resolveAIConfig();
+
+                if (aiConfig.apiKey) {
+                    try {
+                        logger.info(`🧠 Running SOTA Unified ReAct [${aiConfig.provider.toUpperCase()} - ${aiConfig.model}] (${devices.length} entities)`);
+                        aiData = await runClientReActOrchestrator({
+                            apiKey: aiConfig.apiKey,
+                            model: aiConfig.model,
+                            provider: aiConfig.provider,
+                            userMessage: text,
+                            recentHistory,
+                            language: uiState.language || 'nl',
+                            devices,
+                            haUrl: activeConnection.api_url,
+                            haToken: activeConnection.api_token || activeConnection.token,
+                            haWebSocket,
+                            location: userLocation,
+                            connectionId: activeConnection.id
+                        });
+                    } catch (clientErr: any) {
+                        logger.error('Client ReAct Orchestrator error:', clientErr);
+                        aiData = {
+                            text: (uiState.language || 'nl').startsWith('nl')
+                                ? `Fout bij uitvoeren van AI: ${clientErr?.message || 'Onbekende fout'}. Controleer je Gemini / OpenRouter API-sleutel in Instellingen.`
+                                : `AI execution error: ${clientErr?.message || 'Unknown error'}. Please check your Gemini / OpenRouter API key in Settings.`,
+                            actions: [],
+                            language: uiState.language || 'nl',
+                            confidence: 0,
+                            logs: [`[Client] Error: ${clientErr?.message}`]
+                        };
+                    }
+                } else {
                     aiData = {
                         text: (uiState.language || 'nl').startsWith('nl')
-                            ? `Fout bij uitvoeren van AI: ${clientErr?.message || 'Onbekende fout'}. Controleer je Gemini / OpenRouter API-sleutel in Instellingen.`
-                            : `AI execution error: ${clientErr?.message || 'Unknown error'}. Please check your Gemini / OpenRouter API key in Settings.`,
+                            ? 'Vul eenmalig je Gemini (of OpenRouter) API-sleutel in via Instellingen (⚙️) om Butler AI te activeren.'
+                            : 'Please enter your Gemini (or OpenRouter) API key in Settings (⚙️) to activate Butler AI.',
                         actions: [],
                         language: uiState.language || 'nl',
-                        confidence: 0,
-                        logs: [`[Client] Error: ${clientErr?.message}`]
+                        confidence: 1.0,
+                        logs: ['[Client] No API key configured.']
                     };
                 }
-            } else {
-                aiData = {
-                    text: (uiState.language || 'nl').startsWith('nl')
-                        ? 'Vul eenmalig je Gemini (of OpenRouter) API-sleutel in via Instellingen (⚙️) om Butler AI te activeren.'
-                        : 'Please enter your Gemini (or OpenRouter) API key in Settings (⚙️) to activate Butler AI.',
-                    actions: [],
-                    language: uiState.language || 'nl',
-                    confidence: 1.0,
-                    logs: ['[Client] No API key configured.']
-                };
             }
 
             // Execute non-locally-executed client actions (timers, alarms, graphs, etc.)

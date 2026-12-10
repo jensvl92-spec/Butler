@@ -6,6 +6,7 @@ export interface HAConnection {
   api_token: string;
   token?: string;
   fcm_token?: string | null;
+  webhook_secret?: string | null;
   created_at: string;
   updated_at: string;
 }

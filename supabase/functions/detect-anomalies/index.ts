@@ -8,6 +8,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyRequestAuth, verifyConnectionOwnership, CORS_HEADERS } from '../_shared/auth.ts';
 import { fetchHAStates } from '../_shared/ha-api.ts';
 import { fetchWithTimeout } from '../_shared/model-registry.ts';
+import { sendFCM } from '../_shared/firebase.ts';
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -87,6 +88,45 @@ Deno.serve(async (req: Request) => {
             }
         }
         const connectionId = url.searchParams.get('connection_id') || body.connection_id;
+
+        // Multi-tenant cron mode: when invoked by service/cron without a specific connection_id,
+        // iterate across all active Home Assistant connections automatically!
+        if (!connectionId && auth.isServiceOrCron && (path === '/learn' || path === '/detect' || path === '/')) {
+            const { data: allConns, error: connsErr } = await supabase
+                .from('ha_connections')
+                .select('*')
+                .not('api_url', 'is', null)
+                .not('api_token', 'is', null);
+
+            if (connsErr) throw connsErr;
+            const results: any[] = [];
+            for (const c of (allConns || [])) {
+                try {
+                    const subReq = new Request(req.url, {
+                        method: 'POST',
+                        headers: req.headers,
+                        body: JSON.stringify({ ...body, connection_id: c.id })
+                    });
+                    // Re-invoke via internal helper logic by delegating to self HTTP is unnecessary;
+                    // compute directly using the same endpoint URL with x-cron-secret or inline:
+                    const subRes = await fetchWithTimeout(subReq.url, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(req.headers.get('x-cron-secret') ? { 'x-cron-secret': req.headers.get('x-cron-secret')! } : {}),
+                            ...(req.headers.get('Authorization') ? { 'Authorization': req.headers.get('Authorization')! } : {})
+                        },
+                        body: JSON.stringify({ ...body, connection_id: c.id })
+                    }, 30000);
+                    const subJson = await subRes.json().catch(() => ({ status: subRes.status }));
+                    results.push({ connection_id: c.id, name: c.name, ...subJson });
+                } catch (connLoopErr: any) {
+                    results.push({ connection_id: c.id, name: c.name, error: connLoopErr?.message || String(connLoopErr) });
+                }
+            }
+            return jsonResponse({ success: true, mode: 'batch_cron', processed: results.length, results });
+        }
+
         if (!connectionId) return jsonResponse({ error: 'connection_id required' }, 400);
 
         const ownership = await verifyConnectionOwnership(supabase, auth, connectionId);
@@ -248,6 +288,15 @@ Deno.serve(async (req: Request) => {
                             severity,
                             message
                         });
+                        if (severity === 'critical' && conn.fcm_token) {
+                            await sendFCM(
+                                conn.fcm_token,
+                                'Afwijking gedetecteerd in huis',
+                                message,
+                                'ANOMALY_ALERT',
+                                { type: 'anomaly', entity_id: baseline.entity_id, severity }
+                            );
+                        }
                         recentlyAlerted.add(baseline.entity_id);
                     }
                 }

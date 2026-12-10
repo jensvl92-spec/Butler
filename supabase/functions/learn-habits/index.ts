@@ -50,6 +50,35 @@ Deno.serve(async (req: Request) => {
             }
         }
         const connectionId = url.searchParams.get('connection_id') || body.connection_id;
+
+        // Multi-tenant cron mode: when invoked by service/cron without a specific connection_id,
+        // automatically process all active Home Assistant connections.
+        if (!connectionId && auth.isServiceOrCron && (path === '/learn' || path === '/')) {
+            const { data: allConns, error: connsErr } = await supabase
+                .from('ha_connections')
+                .select('id, name');
+            if (connsErr) throw connsErr;
+            const results: any[] = [];
+            for (const c of (allConns || [])) {
+                try {
+                    const subRes = await fetch(req.url, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(req.headers.get('x-cron-secret') ? { 'x-cron-secret': req.headers.get('x-cron-secret')! } : {}),
+                            ...(req.headers.get('Authorization') ? { 'Authorization': req.headers.get('Authorization')! } : {})
+                        },
+                        body: JSON.stringify({ ...body, connection_id: c.id })
+                    });
+                    const subJson = await subRes.json().catch(() => ({ status: subRes.status }));
+                    results.push({ connection_id: c.id, name: c.name, ...subJson });
+                } catch (errLoop: any) {
+                    results.push({ connection_id: c.id, name: c.name, error: errLoop?.message || String(errLoop) });
+                }
+            }
+            return jsonResponse({ success: true, mode: 'batch_cron', processed: results.length, results });
+        }
+
         if (!connectionId) return jsonResponse({ error: 'connection_id required' }, 400);
 
         const ownership = await verifyConnectionOwnership(supabase, auth, connectionId);

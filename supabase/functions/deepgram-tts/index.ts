@@ -6,6 +6,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyRequestAuth, CORS_HEADERS } from "../_shared/auth.ts";
+import { verifyAppCheck } from "../_shared/appCheck.ts";
+import { checkUserBudget, estimateTtsCostMicroUsd, recordUsage } from "../_shared/metering.ts";
 import { fetchWithTimeout } from "../_shared/model-registry.ts";
 
 const DEEPGRAM_API_KEY = Deno.env.get('DEEPGRAM_API_KEY');
@@ -39,11 +41,27 @@ serve(async (req: Request) => {
     }
 
     try {
+        const appCheck = await verifyAppCheck(req);
+        if (!appCheck.valid) {
+            return new Response(JSON.stringify({ error: appCheck.error || 'App Check failed' }), {
+                status: 403,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+            });
+        }
+
         const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
         const auth = await verifyRequestAuth(req, supabase);
         if (!auth.authorized) {
             return new Response(JSON.stringify({ error: auth.error }), {
                 status: auth.status || 401,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+            });
+        }
+
+        const budget = await checkUserBudget(supabase, auth.userId);
+        if (!budget.allowed) {
+            return new Response(JSON.stringify({ error: 'Usage budget limit reached', reason: budget.reason }), {
+                status: 402,
                 headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
             });
         }
@@ -96,6 +114,15 @@ serve(async (req: Request) => {
 
         const audioBuffer = await response.arrayBuffer();
         const base64Audio = uint8ToBase64(new Uint8Array(audioBuffer));
+
+        await recordUsage(supabase, {
+            userId: auth.userId,
+            provider: 'deepgram',
+            model: voice,
+            feature: 'tts',
+            costMicroUsd: estimateTtsCostMicroUsd(cleanText.length),
+            isByok: budget.byokMode
+        });
 
         return new Response(JSON.stringify({
             audio: base64Audio,

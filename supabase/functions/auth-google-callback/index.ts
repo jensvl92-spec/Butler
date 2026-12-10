@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyOAuthState } from "../_shared/auth.ts";
+import { encryptSecret } from "../_shared/crypto.ts";
 import { fetchWithTimeout } from "../_shared/model-registry.ts";
 
 const GOOGLE_CLIENT_ID = Deno.env.get('GOOGLE_CLIENT_ID') || '';
@@ -59,15 +60,16 @@ serve(async (req) => {
     const expiresAt = new Date(Date.now() + (Number(tokens.expires_in) || 3600) * 1000);
 
     // Preserve existing refresh_token if Google omits it on re-authorization
+    // Encrypt OAuth tokens at rest using AES-256-GCM (TOKEN_ENCRYPTION_KEY)
     const upsertPayload: Record<string, any> = {
       user_id: userId,
       provider: 'google',
-      access_token: tokens.access_token,
+      access_token: await encryptSecret(tokens.access_token),
       expires_at: expiresAt.toISOString(),
       updated_at: new Date().toISOString()
     };
     if (tokens.refresh_token) {
-      upsertPayload.refresh_token = tokens.refresh_token;
+      upsertPayload.refresh_token = await encryptSecret(tokens.refresh_token);
     }
 
     const { error: dbError } = await supabaseAdmin

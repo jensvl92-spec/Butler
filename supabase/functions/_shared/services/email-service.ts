@@ -1,3 +1,4 @@
+import { getValidOAuthToken } from "./oauth-token-helper.ts";
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
@@ -25,60 +26,7 @@ interface GoogleToken {
  * Get a valid access token for the user.
  */
 async function getAccessToken(userId: string): Promise<string> {
-    // Set RLS context for defense-in-depth
-    await setAppUserContext(userId);
-
-    const { data: tokenData, error } = await supabaseAdmin
-        .from('user_tokens')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('provider', 'google')
-        .single();
-
-    if (error || !tokenData) {
-        throw new Error('Google account not connected.');
-    }
-
-    const token = tokenData as GoogleToken;
-    const expiresAt = new Date(token.expires_at).getTime();
-    const now = Date.now();
-
-    if (expiresAt > now + 5 * 60 * 1000) {
-        return token.access_token;
-    }
-
-    // Refresh Token
-    console.log('[EmailService] Refreshing token...');
-    const refreshResponse = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            refresh_token: token.refresh_token,
-            client_id: GOOGLE_CLIENT_ID,
-            client_secret: GOOGLE_CLIENT_SECRET
-        })
-    });
-
-    const newData = await refreshResponse.json();
-
-    if (newData.error) {
-        throw new Error(`Failed to refresh Google token: ${newData.error_description || newData.error}`);
-    }
-
-    const newExpiresAt = new Date(Date.now() + newData.expires_in * 1000).toISOString();
-
-    await supabaseAdmin
-        .from('user_tokens')
-        .update({
-            access_token: newData.access_token,
-            expires_at: newExpiresAt,
-            updated_at: new Date().toISOString()
-        })
-        .eq('user_id', userId)
-        .eq('provider', 'google');
-
-    return newData.access_token;
+    return getValidOAuthToken(userId, 'google');
 }
 
 

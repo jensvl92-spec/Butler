@@ -1,3 +1,4 @@
+import { getValidOAuthToken } from "./oauth-token-helper.ts";
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
@@ -26,67 +27,7 @@ interface SpotifyToken {
  * Refreshes the token if it's expired.
  */
 async function getAccessToken(userId: string): Promise<string> {
-    // Set RLS context for defense-in-depth
-    await setAppUserContext(userId);
-
-    // 1. Fetch token from DB
-    const { data: tokenData, error } = await supabaseAdmin
-        .from('user_tokens')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('provider', 'spotify')
-        .single();
-
-    if (error || !tokenData) {
-        throw new Error('Spotify not connected. Please ask the user to log in.');
-    }
-
-    const token = tokenData as SpotifyToken;
-    const expiresAt = new Date(token.expires_at).getTime();
-    const now = Date.now();
-
-    // 2. Check partial expiry (refresh 5 minutes before actual expiry)
-    if (expiresAt > now + 5 * 60 * 1000) {
-        return token.access_token;
-    }
-
-    // 3. Refresh Token
-    console.log('[SpotifyService] Refreshing token...');
-    const refreshResponse = await fetch('https://accounts.spotify.com/api/token', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Authorization': `Basic ${btoa(`${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`)}`
-        },
-        body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            refresh_token: token.refresh_token
-        })
-    });
-
-    const newData = await refreshResponse.json();
-
-    if (newData.error) {
-        console.error('[SpotifyService] Refresh failed:', newData);
-        throw new Error(`Failed to refresh Spotify token: ${newData.error_description}`);
-    }
-
-    // 4. Update DB
-    const newExpiresAt = new Date(Date.now() + newData.expires_in * 1000).toISOString();
-
-    await supabaseAdmin
-        .from('user_tokens')
-        .update({
-            access_token: newData.access_token,
-            // Only update refresh token if a new one is returned (sometimes it isn't)
-            refresh_token: newData.refresh_token || token.refresh_token,
-            expires_at: newExpiresAt,
-            updated_at: new Date().toISOString()
-        })
-        .eq('user_id', userId)
-        .eq('provider', 'spotify');
-
-    return newData.access_token;
+    return getValidOAuthToken(userId, 'spotify');
 }
 
 /**

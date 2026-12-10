@@ -1,12 +1,16 @@
 /**
  * Workspace Bridge - Supabase Edge Function
- * Secure server-side OAuth token refresh for Google Workspace & Spotify.
- * Uses server-side GOOGLE_CLIENT_SECRET / SPOTIFY_CLIENT_SECRET so secrets never touch the client.
+ * Secure server-side OAuth token decryption & silent refresh for Google Workspace & Spotify.
+ * - Keeps GOOGLE_CLIENT_SECRET / SPOTIFY_CLIENT_SECRET / TOKEN_ENCRYPTION_KEY strictly server-side.
+ * - Supports `action: 'get_token'` (returns decrypted valid token, auto-refreshing if expired)
+ *   and `action: 'refresh_token'` (forces refresh).
  */
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyRequestAuth, CORS_HEADERS } from "../_shared/auth.ts";
+import { encryptSecret, decryptSecret } from "../_shared/crypto.ts";
+import { verifyAppCheck } from "../_shared/appCheck.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
@@ -25,6 +29,9 @@ function json(data: any, status = 200) {
 serve(async (req) => {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS_HEADERS });
 
+    const appCheck = await verifyAppCheck(req);
+    if (!appCheck.valid) return json({ error: appCheck.error || "App Check failed" }, 403);
+
     const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
     const auth = await verifyRequestAuth(req, supabaseAdmin, { allowServiceOrCron: false });
     if (!auth.authorized || !auth.userId) {
@@ -34,6 +41,7 @@ serve(async (req) => {
     try {
         const body = await req.json();
         const provider = body?.provider === "spotify" ? "spotify" : "google";
+        const action = body?.action === "get_token" ? "get_token" : "refresh_token";
 
         const { data: tokenRow, error } = await supabaseAdmin
             .from("user_tokens")
@@ -42,12 +50,27 @@ serve(async (req) => {
             .eq("provider", provider)
             .single();
 
-        if (error || !tokenRow?.refresh_token) {
+        if (error || !tokenRow) {
+            return json({ error: `Geen gekoppeld token gevonden voor ${provider}.` }, 404);
+        }
+
+        const currentAccessToken = await decryptSecret(tokenRow.access_token);
+        const currentRefreshToken = await decryptSecret(tokenRow.refresh_token);
+
+        // If `get_token` was requested and current token is still valid (>2 min remaining), return it directly
+        if (action === "get_token" && currentAccessToken) {
+            const expMs = tokenRow.expires_at ? new Date(tokenRow.expires_at).getTime() : 0;
+            if (!expMs || expMs > Date.now() + 2 * 60 * 1000) {
+                return json({ access_token: currentAccessToken, expires_at: tokenRow.expires_at });
+            }
+        }
+
+        if (!currentRefreshToken) {
             return json({ error: `Geen refresh token gevonden voor ${provider}.` }, 404);
         }
 
         let newAccessToken = "";
-        let newRefreshToken = tokenRow.refresh_token;
+        let newRefreshToken = currentRefreshToken;
         let expiresIn = 3500;
 
         if (provider === "google") {
@@ -59,7 +82,7 @@ serve(async (req) => {
                 headers: { "Content-Type": "application/x-www-form-urlencoded" },
                 body: new URLSearchParams({
                     grant_type: "refresh_token",
-                    refresh_token: tokenRow.refresh_token,
+                    refresh_token: currentRefreshToken,
                     client_id: GOOGLE_CLIENT_ID,
                     client_secret: GOOGLE_CLIENT_SECRET
                 })
@@ -69,6 +92,7 @@ serve(async (req) => {
                 return json({ error: data.error_description || data.error || "Google refresh failed" }, 400);
             }
             newAccessToken = data.access_token;
+            if (data.refresh_token) newRefreshToken = data.refresh_token;
             expiresIn = Number(data.expires_in) || 3500;
         } else {
             if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
@@ -82,7 +106,7 @@ serve(async (req) => {
                 },
                 body: new URLSearchParams({
                     grant_type: "refresh_token",
-                    refresh_token: tokenRow.refresh_token
+                    refresh_token: currentRefreshToken
                 })
             });
             const data = await res.json();
@@ -98,8 +122,8 @@ serve(async (req) => {
         await supabaseAdmin
             .from("user_tokens")
             .update({
-                access_token: newAccessToken,
-                refresh_token: newRefreshToken,
+                access_token: await encryptSecret(newAccessToken),
+                refresh_token: await encryptSecret(newRefreshToken),
                 expires_at: newExpiresAt,
                 updated_at: new Date().toISOString()
             })
