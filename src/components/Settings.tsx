@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
-import { signOut, signInWithGoogle } from '../utils/auth';
+import { signOut } from '../utils/auth';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabase';
 import { useApp } from '../lib/AppContext';
 import {
@@ -107,7 +108,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
     const [workerStatus, setWorkerStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
 
     // Connected Personal Assistant Accounts (Google Workspace & Spotify)
-    const emptyAccount: ConnectedAccountStatus = { connected: false, expired: false, hasRefreshToken: false, expiresAt: null };
+    const emptyAccount: ConnectedAccountStatus = { connected: false, expired: false, hasRefreshToken: false, needsReconnect: false, expiresAt: null };
     const [connectedAccounts, setConnectedAccounts] = useState<{ google: ConnectedAccountStatus; spotify: ConnectedAccountStatus }>({
         google: emptyAccount,
         spotify: emptyAccount
@@ -115,11 +116,101 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
     const [linkingProvider, setLinkingProvider] = useState<'google' | 'spotify' | null>(null);
     const [accountNotice, setAccountNotice] = useState<string | null>(null);
 
-    const refreshConnectedAccounts = async () => {
+    const refreshConnectedAccounts = async (autoRefresh = true) => {
         try {
-            const status = await getConnectedAccountsStatus();
+            const status = await getConnectedAccountsStatus({ autoRefresh });
             setConnectedAccounts(status);
         } catch { }
+    };
+
+    const startProviderOAuthLink = async (provider: 'google' | 'spotify') => {
+        setLinkingProvider(provider);
+        setAccountNotice(null);
+        const label = provider === 'google' ? 'Google Workspace' : 'Spotify';
+        const expectedHost = provider === 'google' ? 'https://accounts.google.com/' : 'https://accounts.spotify.com/';
+        const fnSlug = provider === 'google' ? 'auth-google-init' : 'auth-spotify-init';
+
+        try {
+            const sbUrl = supabaseUrl.replace(/\/+$/, '');
+            const sbAnon = supabaseAnonKey;
+            const { data: sessionData } = await supabase.auth.getSession();
+            const jwt = sessionData?.session?.access_token;
+            if (!sbUrl || !jwt) {
+                setAccountNotice(`⚠️ Log eerst in met je account om ${label} te koppelen.`);
+                return;
+            }
+
+            const initEndpoint = `${sbUrl}/functions/v1/${fnSlug}`;
+            const authHeaders: Record<string, string> = {
+                Authorization: `Bearer ${jwt}`,
+                ...(sbAnon ? { apikey: sbAnon } : {})
+            };
+
+            let authUrl = '';
+
+            if (Capacitor.isNativePlatform()) {
+                const res = await CapacitorHttp.get({
+                    url: `${initEndpoint}?format=json`,
+                    headers: authHeaders,
+                    disableRedirects: true,
+                    connectTimeout: 10000,
+                    readTimeout: 10000
+                });
+
+                const hdrs = res.headers || {};
+                const locHeader = hdrs.Location || hdrs.location || Object.entries(hdrs).find(([k]) => k.toLowerCase() === 'location')?.[1] || '';
+                const jsonUrl = typeof res.data === 'object' && res.data?.url ? String(res.data.url) : '';
+                const finalUrl = typeof res.url === 'string' && res.url.startsWith(expectedHost) ? res.url : '';
+                authUrl = String(jsonUrl || locHeader || finalUrl || '').trim();
+
+                if (!authUrl) {
+                    const errDetail = typeof res.data === 'object'
+                        ? (res.data?.error || res.data?.message || JSON.stringify(res.data))
+                        : String(res.data || `HTTP ${res.status}`);
+                    throw new Error(`Kon ${label}-login niet starten (${res.status}): ${errDetail}`);
+                }
+            } else {
+                const res = await fetch(`${initEndpoint}?format=json`, {
+                    method: 'GET',
+                    headers: authHeaders,
+                    redirect: 'manual'
+                });
+                const locHeader = res.headers.get('location') || '';
+                if (locHeader) {
+                    authUrl = locHeader;
+                } else if (res.ok) {
+                    const body = await res.json().catch(() => null);
+                    authUrl = body?.url || '';
+                } else {
+                    const txt = await res.text().catch(() => '');
+                    throw new Error(`HTTP ${res.status}: ${txt}`);
+                }
+            }
+
+            if (!authUrl.startsWith(expectedHost)) {
+                throw new Error(`Ongeldige ${label} URL ontvangen: ${authUrl.slice(0, 80)}`);
+            }
+
+            const parsed = new URL(authUrl);
+            if (!parsed.searchParams.get('client_id')) {
+                throw new Error(`${provider === 'google' ? 'GOOGLE_CLIENT_ID' : 'SPOTIFY_CLIENT_ID'} ontbreekt in je Supabase Edge Function secrets.`);
+            }
+
+            if (Capacitor.isNativePlatform()) {
+                const finishListener = await Browser.addListener('browserFinished', () => {
+                    refreshConnectedAccounts(true);
+                    finishListener.remove().catch(() => {});
+                });
+                await Browser.open({ url: authUrl });
+            } else {
+                window.open(authUrl, '_blank', 'noopener,noreferrer');
+            }
+            setAccountNotice(`✅ ${label}-inlogscherm geopend. Na éénmalige toestemming blijft je account permanent gekoppeld (ook na herstart of app-update).`);
+        } catch (e: any) {
+            setAccountNotice(`❌ Fout bij ${label} koppelen: ${e?.message || e}`);
+        } finally {
+            setLinkingProvider(null);
+        }
     };
 
     useEffect(() => {
@@ -167,17 +258,37 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
         const onVisChange = () => {
             if (document.visibilityState === 'visible') {
                 checkPermission();
-                refreshConnectedAccounts();
+                refreshConnectedAccounts(true);
             }
         };
         document.addEventListener('visibilitychange', onVisChange);
+
+        const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+            if (session?.user?.id) {
+                refreshConnectedAccounts(true);
+            }
+        });
+
+        let appStateHandle: { remove: () => Promise<void> } | null = null;
+        if (Capacitor.isNativePlatform()) {
+            CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+                if (isActive) {
+                    checkPermission();
+                    refreshConnectedAccounts(true);
+                }
+            }).then((h) => { appStateHandle = h; }).catch(() => {});
+        }
 
         const savedVoiceAlerts = localStorage.getItem('settings.voiceAlerts');
         if (savedVoiceAlerts !== null) {
             setVoiceAlertsEnabled(savedVoiceAlerts === 'true');
         }
 
-        return () => document.removeEventListener('visibilitychange', onVisChange);
+        return () => {
+            document.removeEventListener('visibilitychange', onVisChange);
+            authSub?.subscription?.unsubscribe();
+            appStateHandle?.remove().catch(() => {});
+        };
     }, []);
 
     const checkPermission = async () => {
@@ -744,7 +855,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                     </h3>
                     <button
                         type="button"
-                        onClick={refreshConnectedAccounts}
+                        onClick={() => refreshConnectedAccounts(true)}
                         style={{
                             background: 'none',
                             border: 'none',
@@ -758,7 +869,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                     </button>
                 </div>
                 <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: '1.4' }}>
-                    Koppel Google voor Agenda, Docs, Sheets, Tasks, Gmail en YouTube — en Spotify voor directe muziekbediening.
+                    Koppel Google voor Agenda, Docs, Sheets, Tasks, Gmail en YouTube — en Spotify voor directe muziekbediening. Eenmalig koppelen is voldoende; tokens worden server-side versleuteld bewaard en automatisch vernieuwd.
                 </p>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -788,36 +899,23 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                                 padding: '2px 7px',
                                 borderRadius: '999px',
                                 background: connectedAccounts.google.connected
-                                    ? (connectedAccounts.google.expired ? 'rgba(245, 158, 11, 0.2)' : 'rgba(16, 185, 129, 0.2)')
+                                    ? (connectedAccounts.google.needsReconnect ? 'rgba(245, 158, 11, 0.2)' : 'rgba(16, 185, 129, 0.2)')
                                     : 'rgba(148, 163, 184, 0.16)',
                                 color: connectedAccounts.google.connected
-                                    ? (connectedAccounts.google.expired ? '#fbbf24' : '#34d399')
+                                    ? (connectedAccounts.google.needsReconnect ? '#fbbf24' : '#34d399')
                                     : '#cbd5e1'
                             }}>
                                 {connectedAccounts.google.connected
-                                    ? (connectedAccounts.google.expired ? '🟡 Verlopen — tik om te vernieuwen' : '🟢 Verbonden')
+                                    ? (connectedAccounts.google.needsReconnect
+                                        ? '🟡 Opnieuw koppelen vereist'
+                                        : (connectedAccounts.google.hasRefreshToken ? '🟢 Permanent verbonden (auto-refresh)' : '🟢 Verbonden'))
                                     : '⚪ Niet gekoppeld'}
                             </span>
                         </div>
                         <button
                             type="button"
                             disabled={linkingProvider !== null}
-                            onClick={async () => {
-                                setLinkingProvider('google');
-                                setAccountNotice(null);
-                                try {
-                                    const { error } = await signInWithGoogle();
-                                    if (error) {
-                                        setAccountNotice(`❌ Google koppelen mislukt: ${error.message}`);
-                                    } else {
-                                        setAccountNotice('✅ Google-inlogscherm geopend. Na toestemming wordt de koppeling automatisch actief.');
-                                    }
-                                } catch (e: any) {
-                                    setAccountNotice(`❌ Fout bij Google koppelen: ${e?.message || e}`);
-                                } finally {
-                                    setLinkingProvider(null);
-                                }
-                            }}
+                            onClick={() => startProviderOAuthLink('google')}
                             style={{
                                 padding: '8px 12px',
                                 borderRadius: '8px',
@@ -832,7 +930,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                         >
                             {linkingProvider === 'google'
                                 ? '⏳ ...'
-                                : (connectedAccounts.google.connected ? '↻ Vernieuw Google' : '🔗 Koppel Google')}
+                                : (connectedAccounts.google.connected && !connectedAccounts.google.needsReconnect ? '↻ Herkoppel Google' : '🔗 Koppel Google')}
                         </button>
                     </div>
 
@@ -862,107 +960,23 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                                 padding: '2px 7px',
                                 borderRadius: '999px',
                                 background: connectedAccounts.spotify.connected
-                                    ? (connectedAccounts.spotify.expired ? 'rgba(245, 158, 11, 0.2)' : 'rgba(16, 185, 129, 0.2)')
+                                    ? (connectedAccounts.spotify.needsReconnect ? 'rgba(245, 158, 11, 0.2)' : 'rgba(16, 185, 129, 0.2)')
                                     : 'rgba(148, 163, 184, 0.16)',
                                 color: connectedAccounts.spotify.connected
-                                    ? (connectedAccounts.spotify.expired ? '#fbbf24' : '#34d399')
+                                    ? (connectedAccounts.spotify.needsReconnect ? '#fbbf24' : '#34d399')
                                     : '#cbd5e1'
                             }}>
                                 {connectedAccounts.spotify.connected
-                                    ? (connectedAccounts.spotify.expired ? '🟡 Verlopen — tik om te vernieuwen' : '🟢 Verbonden')
+                                    ? (connectedAccounts.spotify.needsReconnect
+                                        ? '🟡 Opnieuw koppelen vereist'
+                                        : (connectedAccounts.spotify.hasRefreshToken ? '🟢 Permanent verbonden (auto-refresh)' : '🟢 Verbonden'))
                                     : '⚪ Niet gekoppeld (app-fallback actief)'}
                             </span>
                         </div>
                         <button
                             type="button"
                             disabled={linkingProvider !== null}
-                            onClick={async () => {
-                                setLinkingProvider('spotify');
-                                setAccountNotice(null);
-                                try {
-                                    const sbUrl = supabaseUrl.replace(/\/+$/, '');
-                                    const sbAnon = supabaseAnonKey;
-                                    const { data: sessionData } = await supabase.auth.getSession();
-                                    const jwt = sessionData?.session?.access_token;
-                                    if (!sbUrl || !jwt) {
-                                        setAccountNotice('⚠️ Log eerst in met je account om Spotify te koppelen.');
-                                        return;
-                                    }
-
-                                    const initEndpoint = `${sbUrl}/functions/v1/auth-spotify-init`;
-                                    const authHeaders: Record<string, string> = {
-                                        Authorization: `Bearer ${jwt}`,
-                                        ...(sbAnon ? { apikey: sbAnon } : {})
-                                    };
-
-                                    let spotifyAuthUrl = '';
-
-                                    if (Capacitor.isNativePlatform()) {
-                                        // Call auth-spotify-init with Bearer JWT header (passes Supabase verify_jwt=true gateway!)
-                                        // and capture the 302 Location redirect directly without opening an unauthenticated URL in Chrome.
-                                        const res = await CapacitorHttp.get({
-                                            url: initEndpoint,
-                                            headers: authHeaders,
-                                            disableRedirects: true,
-                                            connectTimeout: 10000,
-                                            readTimeout: 10000
-                                        });
-
-                                        const hdrs = res.headers || {};
-                                        const locHeader = hdrs.Location || hdrs.location || Object.entries(hdrs).find(([k]) => k.toLowerCase() === 'location')?.[1] || '';
-                                        const jsonUrl = typeof res.data === 'object' && res.data?.url ? String(res.data.url) : '';
-                                        const finalUrl = typeof res.url === 'string' && res.url.startsWith('https://accounts.spotify.com/') ? res.url : '';
-                                        spotifyAuthUrl = String(locHeader || jsonUrl || finalUrl || '').trim();
-
-                                        if (!spotifyAuthUrl) {
-                                            const errDetail = typeof res.data === 'object'
-                                                ? (res.data?.error || res.data?.message || JSON.stringify(res.data))
-                                                : String(res.data || `HTTP ${res.status}`);
-                                            throw new Error(`Kon Spotify-login niet starten (${res.status}): ${errDetail}`);
-                                        }
-                                    } else {
-                                        const res = await fetch(`${initEndpoint}?format=json`, {
-                                            method: 'GET',
-                                            headers: authHeaders,
-                                            redirect: 'manual'
-                                        });
-                                        const locHeader = res.headers.get('location') || '';
-                                        if (locHeader) {
-                                            spotifyAuthUrl = locHeader;
-                                        } else if (res.ok) {
-                                            const body = await res.json().catch(() => null);
-                                            spotifyAuthUrl = body?.url || '';
-                                        } else {
-                                            const txt = await res.text().catch(() => '');
-                                            throw new Error(`HTTP ${res.status}: ${txt}`);
-                                        }
-                                    }
-
-                                    if (!spotifyAuthUrl.startsWith('https://accounts.spotify.com/')) {
-                                        throw new Error(`Ongeldige Spotify URL ontvangen: ${spotifyAuthUrl.slice(0, 80)}`);
-                                    }
-
-                                    const parsedSpotify = new URL(spotifyAuthUrl);
-                                    if (!parsedSpotify.searchParams.get('client_id')) {
-                                        throw new Error('SPOTIFY_CLIENT_ID ontbreekt in je Supabase Edge Function secrets.');
-                                    }
-
-                                    if (Capacitor.isNativePlatform()) {
-                                        const finishListener = await Browser.addListener('browserFinished', () => {
-                                            refreshConnectedAccounts();
-                                            finishListener.remove().catch(() => {});
-                                        });
-                                        await Browser.open({ url: spotifyAuthUrl });
-                                    } else {
-                                        window.open(spotifyAuthUrl, '_blank', 'noopener,noreferrer');
-                                    }
-                                    setAccountNotice('✅ Spotify-inlogscherm geopend. Sluit na akkoord het venster om terug te keren naar Butler.');
-                                } catch (e: any) {
-                                    setAccountNotice(`❌ Fout bij Spotify koppelen: ${e?.message || e}`);
-                                } finally {
-                                    setLinkingProvider(null);
-                                }
-                            }}
+                            onClick={() => startProviderOAuthLink('spotify')}
                             style={{
                                 padding: '8px 12px',
                                 borderRadius: '8px',
@@ -977,7 +991,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                         >
                             {linkingProvider === 'spotify'
                                 ? '⏳ ...'
-                                : (connectedAccounts.spotify.connected ? '↻ Vernieuw Spotify' : '🎵 Koppel Spotify')}
+                                : (connectedAccounts.spotify.connected && !connectedAccounts.spotify.needsReconnect ? '↻ Herkoppel Spotify' : '🎵 Koppel Spotify')}
                         </button>
                     </div>
                 </div>

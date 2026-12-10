@@ -183,8 +183,9 @@
     text-overflow: ellipsis;
 }
 
-/* Controls */
-.toggle-switch {
+/* Controls (scoped to div/button toggles so Settings <label class="toggle-switch"> never gets a double pill) */
+div.toggle-switch,
+button.toggle-switch {
     width: 44px;
     height: 24px;
     background: rgba(255, 255, 255, 0.1);
@@ -195,7 +196,8 @@
     transition: background 0.2s;
 }
 
-.toggle-switch::after {
+div.toggle-switch::after,
+button.toggle-switch::after {
     content: '';
     position: absolute;
     top: 2px;
@@ -208,12 +210,14 @@
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
 }
 
-.toggle-switch.on {
+div.toggle-switch.on,
+button.toggle-switch.on {
     background: var(--accent);
     /* Default accent */
 }
 
-.toggle-switch.on::after {
+div.toggle-switch.on::after,
+button.toggle-switch.on::after {
     transform: translateX(20px);
 }
 

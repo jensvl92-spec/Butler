@@ -7,6 +7,7 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 
 const SCOPES = [
+  'https://www.googleapis.com/auth/calendar',
   'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/calendar.events',
   'https://www.googleapis.com/auth/gmail.readonly',
@@ -61,6 +62,7 @@ serve(async (req) => {
     state,
     access_type: 'offline',
     prompt: 'consent',
+    include_granted_scopes: 'true',
   });
 
   const authorizeUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;

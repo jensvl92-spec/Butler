@@ -14,14 +14,21 @@ export interface ConnectedAccountStatus {
     connected: boolean;
     expired: boolean;
     hasRefreshToken: boolean;
+    needsReconnect: boolean;
     expiresAt: string | null;
 }
 
-export async function getConnectedAccountsStatus(): Promise<{
+export async function getConnectedAccountsStatus(options?: { autoRefresh?: boolean }): Promise<{
     google: ConnectedAccountStatus;
     spotify: ConnectedAccountStatus;
 }> {
-    const empty: ConnectedAccountStatus = { connected: false, expired: false, hasRefreshToken: false, expiresAt: null };
+    const empty: ConnectedAccountStatus = {
+        connected: false,
+        expired: false,
+        hasRefreshToken: false,
+        needsReconnect: false,
+        expiresAt: null
+    };
     try {
         const { data: sessionData } = await supabase.auth.getSession();
         const userId = sessionData?.session?.user?.id;
@@ -33,25 +40,79 @@ export async function getConnectedAccountsStatus(): Promise<{
             .eq('user_id', userId);
 
         const now = Date.now();
-        const toStatus = (provider: 'google' | 'spotify'): ConnectedAccountStatus => {
+        const resolveProvider = async (provider: 'google' | 'spotify'): Promise<ConnectedAccountStatus> => {
             const row = (rows || []).find((r: any) => r.provider === provider);
-            if (!row?.access_token) {
+            if (!row?.access_token && !row?.refresh_token) {
                 if (provider === 'google' && sessionData?.session?.provider_token) {
-                    return { connected: true, expired: false, hasRefreshToken: !!sessionData.session.provider_refresh_token, expiresAt: null };
+                    return {
+                        connected: true,
+                        expired: false,
+                        hasRefreshToken: !!sessionData.session.provider_refresh_token,
+                        needsReconnect: false,
+                        expiresAt: null
+                    };
                 }
                 return empty;
             }
+
+            const hasRefresh = Boolean(row.refresh_token);
             const expMs = row.expires_at ? new Date(row.expires_at).getTime() : 0;
-            const expired = expMs > 0 ? expMs <= now + 60_000 : false;
+            const accessTokenExpired = expMs > 0 ? expMs <= now + 60_000 : false;
+
+            // A 1-hour OAuth access_token expiring is completely normal when a permanent refresh_token exists!
+            // Silently refresh via workspace-bridge in the background; only flag `needsReconnect` if revoked.
+            if (accessTokenExpired && hasRefresh) {
+                if (options?.autoRefresh !== false) {
+                    try {
+                        const { data: refreshed, error: fnErr } = await supabase.functions.invoke('workspace-bridge', {
+                            body: { action: 'get_token', provider }
+                        });
+                        if (!fnErr && refreshed?.access_token) {
+                            return {
+                                connected: true,
+                                expired: false,
+                                hasRefreshToken: true,
+                                needsReconnect: false,
+                                expiresAt: refreshed.expires_at || row.expires_at || null
+                            };
+                        }
+                        const errStr = String(fnErr?.message || refreshed?.error || '').toLowerCase();
+                        if (errStr.includes('invalid_grant') || errStr.includes('revoked')) {
+                            return {
+                                connected: true,
+                                expired: true,
+                                hasRefreshToken: true,
+                                needsReconnect: true,
+                                expiresAt: row.expires_at || null
+                            };
+                        }
+                    } catch {
+                        // Transient network error: keep showing connected because permanent refresh_token exists
+                    }
+                }
+                return {
+                    connected: true,
+                    expired: false,
+                    hasRefreshToken: true,
+                    needsReconnect: false,
+                    expiresAt: row.expires_at || null
+                };
+            }
+
             return {
                 connected: true,
-                expired,
-                hasRefreshToken: !!row.refresh_token,
+                expired: accessTokenExpired && !hasRefresh,
+                hasRefreshToken: hasRefresh,
+                needsReconnect: accessTokenExpired && !hasRefresh,
                 expiresAt: row.expires_at || null
             };
         };
 
-        return { google: toStatus('google'), spotify: toStatus('spotify') };
+        const [google, spotify] = await Promise.all([
+            resolveProvider('google'),
+            resolveProvider('spotify')
+        ]);
+        return { google, spotify };
     } catch {
         return { google: empty, spotify: empty };
     }
