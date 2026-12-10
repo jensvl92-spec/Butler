@@ -48,6 +48,7 @@ serve(async (req) => {
     scope: SCOPES,
     redirect_uri: REDIRECT_URI,
     state,
+    show_dialog: 'true',
   });
 
   const authorizeUrl = `https://accounts.spotify.com/authorize?${params.toString()}`;

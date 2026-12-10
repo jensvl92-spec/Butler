@@ -1,12 +1,14 @@
 # Supabase Edge Function Gateway Configuration
-# Note: All cron/webhook/OAuth-callback/WS functions enforce strict in-code auth
-# (`verifyRequestAuth` / `verifyOAuthState` / `supabaseAdmin.auth.getUser`) so
-# `verify_jwt = false` allows `x-cron-secret`, OAuth callbacks, and WS query JWTs
-# to pass the gateway without 401 rejection.
+# Note: Modern Supabase projects sign user JWTs with asymmetric ES256 keys (JWKS),
+# which the legacy HS256 gateway `verify_jwt = true` rejects with 401 Invalid JWT.
+# Every function below enforces strict cryptographic in-code authentication
+# (`verifyRequestAuth`, `supabaseAdmin.auth.getUser`, `verifyOAuthState`, or
+# `x-cron-secret` / webhook secret), so `verify_jwt = false` delegates auth cleanly
+# to the in-code ES256-capable verifier.
 
 [functions.auth-spotify-init]
 enabled = true
-verify_jwt = true
+verify_jwt = false
 import_map = "./functions/auth-spotify-init/deno.json"
 entrypoint = "./functions/auth-spotify-init/index.ts"
 
@@ -18,7 +20,7 @@ entrypoint = "./functions/auth-spotify-callback/index.ts"
 
 [functions.auth-google-init]
 enabled = true
-verify_jwt = true
+verify_jwt = false
 import_map = "./functions/auth-google-init/deno.json"
 entrypoint = "./functions/auth-google-init/index.ts"
 
@@ -30,8 +32,33 @@ entrypoint = "./functions/auth-google-callback/index.ts"
 
 [functions.mcp-proxy]
 enabled = true
-verify_jwt = true
+verify_jwt = false
 entrypoint = "./functions/mcp-proxy/index.ts"
+
+[functions.mcp-librarian]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/mcp-librarian/index.ts"
+
+[functions.process-ai-command]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/process-ai-command/index.ts"
+
+[functions.recipe-assistant]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/recipe-assistant/index.ts"
+
+[functions.workspace-bridge]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/workspace-bridge/index.ts"
+
+[functions.deepgram-tts]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/deepgram-tts/index.ts"
 
 [functions.deepgram-stt]
 enabled = true
