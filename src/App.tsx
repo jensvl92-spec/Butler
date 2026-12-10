@@ -11,6 +11,8 @@ import { ButlerSuggestions } from './components/ButlerSuggestions'
 import { SuggestionPopup } from './components/SuggestionPopup'
 import { Settings } from './components/Settings'
 import { Graphs } from './components/Graphs'
+import { ButlerOnboardingWizard } from './components/ButlerOnboardingWizard'
+import { SecureSetupTarget } from './lib/services/settingsCatalog'
 import { registerPushNotifications, setActionListener, setSuggestionsListener } from './utils/pushNotifications'
 import { setGraphCreateCallback } from './lib/hooks/useAIChatLogic'
 import { supabase } from './lib/supabase'
@@ -30,10 +32,12 @@ export let sharedTextForTranslation: string | null = null
 export const clearSharedText = () => { sharedTextForTranslation = null }
 
 function App() {
-  const { user, loading, connections, activeConnection, haSyncSource, haLastError, resolvedApiUrl, setActiveConnection, deleteConnection, setShouldTriggerVoice } = useApp()
+  const { user, loading, connections, activeConnection, haSyncSource, haLastError, resolvedApiUrl, setActiveConnection, deleteConnection, setShouldTriggerVoice, updateUIState } = useApp()
   const [showConnectionModal, setShowConnectionModal] = useState(false)
   const [showConnectionDropdown, setShowConnectionDropdown] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [settingsFocusSection, setSettingsFocusSection] = useState<SecureSetupTarget | null>(null)
+  const [showOnboarding, setShowOnboarding] = useState(false)
   const [showGraphs, setShowGraphs] = useState(false)
   const dashboardRef = useRef<DashboardRef>(null)
   const [pendingSuggestions, setPendingSuggestions] = useState<any[]>([])
@@ -99,6 +103,88 @@ function App() {
     if (theme !== 'dark') document.body.classList.add(`theme-${theme}`)
     try { localStorage.setItem('app-theme', theme) } catch { }
   }, [theme])
+
+  // Live sync theme/language + handle Secure Setup, Onboarding & Conversational Settings Help events
+  useEffect(() => {
+    const onSettingsUpdated = () => {
+      try {
+        const nextTheme = localStorage.getItem('app-theme') || 'dark'
+        setTheme(nextTheme)
+        const nextLang = localStorage.getItem('butler.language')
+        if (nextLang) updateUIState({ language: nextLang })
+      } catch { }
+    }
+
+    const onOpenSecureSetup = (ev: Event) => {
+      const target = (ev as CustomEvent)?.detail?.target as SecureSetupTarget | undefined
+      if (!target) return
+      if (target === 'home_assistant_setup') {
+        setShowConnectionModal(true)
+      } else {
+        setSettingsFocusSection(target)
+        setShowSettings(true)
+      }
+    }
+
+    const onOpenOnboarding = () => {
+      setShowSettings(false)
+      setSettingsFocusSection(null)
+      setShowOnboarding(true)
+    }
+
+    const onAskSettingsHelp = () => {
+      setShowSettings(false)
+      setSettingsFocusSection(null)
+      if (typeof window !== 'undefined') {
+        setAiSectionHeight(prev => Math.max(prev, Math.floor(window.innerHeight * 0.52)))
+      }
+    }
+
+    window.addEventListener('butler-settings-updated', onSettingsUpdated)
+    window.addEventListener('butler-open-secure-setup', onOpenSecureSetup)
+    window.addEventListener('butler-open-onboarding', onOpenOnboarding)
+    window.addEventListener('butler-ask-settings-help', onAskSettingsHelp)
+    return () => {
+      window.removeEventListener('butler-settings-updated', onSettingsUpdated)
+      window.removeEventListener('butler-open-secure-setup', onOpenSecureSetup)
+      window.removeEventListener('butler-open-onboarding', onOpenOnboarding)
+      window.removeEventListener('butler-ask-settings-help', onAskSettingsHelp)
+    }
+  }, [updateUIState])
+
+  // Auto-launch Guided Onboarding ONCE for brand-new unconfigured users (never nags configured users!)
+  useEffect(() => {
+    if (loading || !user?.id) return
+    let cancelled = false
+    const checkFirstRunOnboarding = async () => {
+      try {
+        if (localStorage.getItem('butler.onboarding_completed') === 'true') return
+        const hasLocalKey = Boolean(
+          (localStorage.getItem('butler.gemini_api_key') || localStorage.getItem('butler.openrouter_api_key') || '').trim()
+        )
+        const { data } = await supabase
+          .from('user_settings')
+          .select('onboarding_completed')
+          .eq('user_id', user.id)
+          .maybeSingle()
+
+        if (cancelled) return
+        if (data?.onboarding_completed) {
+          localStorage.setItem('butler.onboarding_completed', 'true')
+          return
+        }
+        // Only auto-open for brand-new users with no HA connection and no API key configured yet
+        if (connections.length === 0 && !hasLocalKey) {
+          setShowOnboarding(true)
+        }
+      } catch { }
+    }
+    const timer = setTimeout(checkFirstRunOnboarding, 900)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [loading, user?.id, connections.length])
 
   // Deep Link Listener (Widget Support & Auth Callback — redacts OAuth tokens from logs & supports PKCE + Implicit)
   useEffect(() => {
@@ -595,7 +681,7 @@ function App() {
       </div>
 
       {showConnectionModal && (
-        <div className="modal-overlay" onClick={() => setShowConnectionModal(false)}>
+        <div className="modal-overlay" style={{ zIndex: 7000 }} onClick={() => setShowConnectionModal(false)}>
           <div className="modal-content" onClick={e => e.stopPropagation()}>
             <h2>Home Assistant Koppelen</h2>
             <ConnectionSetup onConnectionAdded={() => { userDisconnectedRef.current = false; setShowConnectionModal(false); }} />
@@ -604,11 +690,22 @@ function App() {
       )}
 
       {showSettings && (
-        <div className="modal-overlay" onClick={() => setShowSettings(false)}>
+        <div className="modal-overlay" style={{ zIndex: 7000 }} onClick={() => { setShowSettings(false); setSettingsFocusSection(null); }}>
           <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '460px' }}>
-            <Settings onClose={() => setShowSettings(false)} />
+            <Settings
+              focusSection={settingsFocusSection}
+              onClose={() => { setShowSettings(false); setSettingsFocusSection(null); }}
+              onOpenOnboarding={() => { setShowSettings(false); setSettingsFocusSection(null); setShowOnboarding(true); }}
+            />
           </div>
         </div>
+      )}
+
+      {showOnboarding && (
+        <ButlerOnboardingWizard
+          connectionId={activeConnection?.id}
+          onClose={() => setShowOnboarding(false)}
+        />
       )}
 
       {showGraphs && (

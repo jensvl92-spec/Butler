@@ -93,12 +93,101 @@ Deno.serve(async (req: Request) => {
 
             const { data: chats, error: chatError } = await supabase
                 .from('chat_history')
-                .select('actions_taken, created_at')
+                .select('user_message, actions_taken, created_at')
                 .eq('connection_id', connectionId)
-                .gte('created_at', thirtyDaysAgo)
-                .not('actions_taken', 'is', null);
+                .gte('created_at', thirtyDaysAgo);
 
             if (chatError) throw chatError;
+
+            // === 0. SOTA Habit-Based Proactive Setup Suggestions (opt-in, zero LLM cost) ===
+            let setupSuggestionsCreated = 0;
+            try {
+                const userId = conn?.user_id;
+                if (userId && Array.isArray(chats) && chats.length >= 3) {
+                    const [{ data: us }, { data: pref }, { data: tokens }] = await Promise.all([
+                        supabase.from('user_settings').select('proactive_suggestions_opt_in').eq('user_id', userId).maybeSingle(),
+                        supabase.from('user_preferences').select('briefing_enabled, briefing_include_energy').eq('connection_id', connectionId).maybeSingle(),
+                        supabase.from('user_tokens').select('provider').eq('user_id', userId)
+                    ]);
+
+                    if (us?.proactive_suggestions_opt_in !== false) {
+                        const morningDays = new Set<string>();
+                        const morningMinutes: number[] = [];
+                        let weatherHits = 0, calendarHits = 0, energyHits = 0, totalEnergyHits = 0;
+
+                        for (const c of chats) {
+                            const msg = String(c.user_message || '').toLowerCase();
+                            const dt = new Date(c.created_at);
+                            const h = dt.getUTCHours(); // approximate local Europe/Brussels (+1/+2)
+                            const localH = (h + 1) % 24;
+                            const localMins = localH * 60 + dt.getUTCMinutes();
+                            const dayStr = dt.toISOString().slice(0, 10);
+
+                            const isW = /\b(weer|regen|temperatuur|voorspelling|weather)\b/i.test(msg);
+                            const isC = /\b(agenda|afspraken|kalender|calendar)\b/i.test(msg);
+                            const isE = /\b(stroomprijs|stroomprijzen|energieprijs|epex|kwh|dynamisch)\b/i.test(msg);
+                            if (isE) totalEnergyHits++;
+                            if (localH >= 5 && localH <= 10 && (isW || isC || isE)) {
+                                morningDays.add(dayStr);
+                                morningMinutes.push(localMins);
+                                if (isW) weatherHits++;
+                                if (isC) calendarHits++;
+                                if (isE) energyHits++;
+                            }
+                        }
+
+                        const hasGoogle = Array.isArray(tokens) && tokens.some((t: any) => t.provider === 'google');
+
+                        if (!pref?.briefing_enabled && morningDays.size >= 3) {
+                            morningMinutes.sort((a, b) => a - b);
+                            const med = morningMinutes[Math.floor(morningMinutes.length / 2)];
+                            const adj = Math.max(300, Math.min(660, med - 5));
+                            const suggestedTime = `${String(Math.floor(adj / 60)).padStart(2, '0')}:${String(Math.floor((adj % 60) / 5) * 5).padStart(2, '0')}`;
+                            const topics = [
+                                weatherHits > 0 ? 'het weer' : null,
+                                calendarHits > 0 ? 'je agenda' : null,
+                                energyHits > 0 ? 'de stroomprijzen' : null
+                            ].filter(Boolean).join(', ') || 'je dagoverzicht';
+
+                            const { error: sugErr } = await supabase.from('setup_suggestions').upsert({
+                                user_id: userId,
+                                connection_id: connectionId,
+                                suggestion_key: 'morning_briefing_habit',
+                                title: `Automatische ochtendbriefing om ${suggestedTime}?`,
+                                rationale: `Ik merk dat je de afgelopen ${morningDays.size} ochtenden rond dit tijdstip naar ${topics} vroeg. Zal ik voortaan om ${suggestedTime} automatisch een korte ochtendbriefing voor je klaarzetten?`,
+                                evidence_count: morningDays.size,
+                                proposed_changes: [
+                                    { setting_id: 'briefing_enabled', value: true },
+                                    { setting_id: 'briefing_time', value: suggestedTime },
+                                    { setting_id: 'briefing_include_weather', value: true },
+                                    { setting_id: 'briefing_include_energy', value: energyHits > 0 || totalEnergyHits >= 2 },
+                                    { setting_id: 'briefing_include_calendar', value: hasGoogle }
+                                ],
+                                estimated_cost_note: '~€0,01–€0,03 per ochtend',
+                                status: 'pending',
+                                updated_at: new Date().toISOString()
+                            }, { onConflict: 'user_id,suggestion_key', ignoreDuplicates: true });
+                            if (!sugErr) setupSuggestionsCreated++;
+                        } else if (pref?.briefing_enabled && !pref?.briefing_include_energy && totalEnergyHits >= 3) {
+                            const { error: sugErr } = await supabase.from('setup_suggestions').upsert({
+                                user_id: userId,
+                                connection_id: connectionId,
+                                suggestion_key: 'briefing_add_energy_habit',
+                                title: 'Stroomprijzen toevoegen aan je ochtendbriefing?',
+                                rationale: `Je vroeg de afgelopen maand ${totalEnergyHits} keer naar de stroomprijzen. Zal ik de goedkoopste en duurste uren voortaan automatisch meenemen in je ochtendbriefing?`,
+                                evidence_count: totalEnergyHits,
+                                proposed_changes: [{ setting_id: 'briefing_include_energy', value: true }],
+                                estimated_cost_note: '€0 extra — zit al in je briefing',
+                                status: 'pending',
+                                updated_at: new Date().toISOString()
+                            }, { onConflict: 'user_id,suggestion_key', ignoreDuplicates: true });
+                            if (!sugErr) setupSuggestionsCreated++;
+                        }
+                    }
+                }
+            } catch (sugLoopErr) {
+                console.warn('[Habits] Setup suggestion scan warning:', sugLoopErr);
+            }
 
             // === 1. Extract Chat Patterns (Time-based routines) ===
             const patternMap = new Map<string, ActionPattern>();
@@ -236,7 +325,8 @@ If no reliable pattern is found, return { "correlations": [] }.`;
                 analyzed_chats: (chats || []).length,
                 patterns_found: significantPatterns.length,
                 correlations_found: correlationsFound,
-                message: `Analyse voltooid: ${significantPatterns.length} tijdpatronen en ${correlationsFound} correlaties ontdekt.`,
+                setup_suggestions_created: setupSuggestionsCreated,
+                message: `Analyse voltooid: ${significantPatterns.length} tijdpatronen, ${correlationsFound} correlaties en ${setupSuggestionsCreated} setup-suggesties ontdekt.`,
                 patterns: significantPatterns.slice(0, 10).map(p => ({
                     entity: p.entity_id,
                     action: p.service,

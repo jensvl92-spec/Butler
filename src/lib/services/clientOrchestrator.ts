@@ -68,6 +68,19 @@ import {
     controlSpotify,
     searchYouTubeVideos
 } from './googleWorkspaceService';
+import {
+    shouldLoadSettingsTools,
+    getCatalogSummaryForLLM,
+    SITUATION_PROFILES,
+    SECURE_SETUP_TARGETS,
+    SecureSetupTarget,
+    SituationProfileId
+} from './settingsCatalog';
+import {
+    readAllSettingsSnapshot,
+    buildValidatedSettingsProposal
+} from './settingsBridge';
+import { refreshAndFetchPendingSetupSuggestions } from './setupSuggestionEngine';
 
 export {
     GOOGLE_GEMINI_API_URL,
@@ -92,7 +105,99 @@ export interface ClientOrchestratorOptions {
     haWebSocket?: any;
     location?: { lat: number; lon: number } | null;
     connectionId?: string;
+    settingsAssistantMode?: boolean;
 }
+
+// -------------------------------------------------------------
+// 0. On-Demand Butler Conversational Settings Tools (0 tokens when inactive!)
+// -------------------------------------------------------------
+const BUTLER_SETTINGS_TOOLS = [
+    {
+        type: 'function',
+        function: {
+            name: 'get_butler_settings_and_diagnostics',
+            description: 'Leest de actuele Butler app-instellingen, gekoppelde accounts (alleen ja/nee, NOOIT geheimen), budget/verbruik, automatische zelfdiagnose ("waarom praat hij niet?") en de volledige uitlegcatalogus + situatieprofielen (zuinig, gebalanceerd, proactief, vakantie, stil).',
+            parameters: {
+                type: 'object',
+                properties: {
+                    category: {
+                        type: 'string',
+                        enum: ['all', 'ai_brain', 'budget', 'voice_tts', 'speech_stt', 'proactive', 'interface'],
+                        description: 'Optionele categorie om op te filteren (standaard "all").'
+                    },
+                    query: {
+                        type: 'string',
+                        description: 'Optioneel zoekwoord (bv. "briefing", "stem", "budget", "zwevende knop").'
+                    }
+                }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'propose_butler_settings_change',
+            description: 'Stelt één of meer wijzigingen aan Butler-instellingen of een situatieprofiel (eco, balanced, proactive, vacation, quiet) voor via een veilige interactieve bevestigingskaart (Oud -> Nieuw + kostenimpact + Toepassen/Annuleren + Ongedaan maken). Past NOOIT stilzwijgend aan en accepteert NOOIT API-keys of wachtwoorden.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    profile_id: {
+                        type: 'string',
+                        enum: ['eco', 'balanced', 'proactive', 'vacation', 'quiet'],
+                        description: 'Optioneel kant-en-klaar situatieprofiel (bv. "eco" voor zuinig, "vacation" voor vakantiemodus, "quiet" voor stille modus).'
+                    },
+                    changes: {
+                        type: 'array',
+                        description: 'Lijst van concrete instellingen die je wilt voorstellen (mag gecombineerd worden met profile_id).',
+                        items: {
+                            type: 'object',
+                            properties: {
+                                setting_id: { type: 'string', description: 'Exacte setting_id uit get_butler_settings_and_diagnostics (bv. "briefing_enabled", "briefing_time", "tts_enabled", "monthly_budget_usd").' },
+                                value: { description: 'Nieuwe waarde (boolean, string, tijd "HH:MM", of getal).' }
+                            },
+                            required: ['setting_id', 'value']
+                        }
+                    },
+                    title: { type: 'string', description: 'Korte heldere kaarttitel in het Nederlands (bv. "Ochtendbriefing instellen").' },
+                    summary: { type: 'string', description: 'Korte, menselijke samenvatting van wat deze wijzigingen opleveren.' }
+                }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'open_secure_setup_card',
+            description: 'Toont een veilig in-app koppelkaartje voor gevoelige koppelingen of geheimen (Google Workspace, Spotify, Home Assistant, of BYOK API-sleutel) zodat tokens en API-sleutels NOOIT in de chat of naar een LLM gaan.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    target: {
+                        type: 'string',
+                        enum: ['google_oauth', 'spotify_oauth', 'home_assistant_setup', 'byok_api_keys'],
+                        description: 'Welk veilig koppel- of invoerscherm geopend moet worden.'
+                    },
+                    reason: {
+                        type: 'string',
+                        description: 'Korte uitleg aan de gebruiker waarom deze veilige koppeling handig is.'
+                    }
+                },
+                required: ['target']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'get_habit_setup_suggestions',
+            description: 'Haalt proactieve setup-suggesties op die Butler heeft herkend uit terugkerende gewoontes (bv. elke ochtend vragen naar weer/agenda -> voorstel voor ochtendbriefing).',
+            parameters: {
+                type: 'object',
+                properties: {}
+            }
+        }
+    }
+];
 
 // -------------------------------------------------------------
 // 1. Unified Tool Schemas (OpenAI / Gemini / OpenRouter Compatible)
@@ -1862,7 +1967,7 @@ function selectInitialContextEntities(
 // -------------------------------------------------------------
 // 9. Clean LLM-First System Prompt
 // -------------------------------------------------------------
-function buildSystemPrompt(options: ClientOrchestratorOptions): string {
+function buildSystemPrompt(options: ClientOrchestratorOptions, includeSettingsTools = false): string {
     const { language, location, devices, userMessage, connectionId } = options;
     const now = new Date();
     const timeStr = now.toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
@@ -1946,7 +2051,15 @@ Geef altijd een natuurlijk, vlot antwoord zonder stijf taalgebruik. Gebruik daar
      </card>
      \`\`\`
    - Geldige \`tone\`-waarden: \`"good"\` (groen), \`"active"\` (blauw/paars), \`"warn"\` (oranje), \`"alert"\` (rood), \`"neutral"\` (neutraal).
-   - Buiten \`<spoken>\` en \`<card>\` mag je kort en helder een 1-zins toelichting in de chat zetten (of leeg laten als \`<spoken>\` + \`<card>\` al alles dekken; herhaal nooit dezelfde tabel of cijfers dubbel als platte tekst).`;
+   - Buiten \`<spoken>\` en \`<card>\` mag je kort en helder een 1-zins toelichting in de chat zetten (of leeg laten als \`<spoken>\` + \`<card>\` al alles dekken; herhaal nooit dezelfde tabel of cijfers dubbel als platte tekst).${includeSettingsTools ? `
+
+=== BUTLER INSTELLINGEN & SETUP-GIDS (ON-DEMAND ACTIEF) ===
+De gebruiker stelt vragen over Butler-instellingen, onboarding, voorkeuren, kosten of uitleg van functies:
+1. Roep EERST \`get_butler_settings_and_diagnostics\` aan zodat je de ECHTE huidige waardes, gekoppelde accounts, budgetverbruik, zelfdiagnose en kostenimpact kent (raad nooit!).
+2. Leg elke instelling uit in eenvoudige, warme, niet-technische mensentaal én wees altijd eerlijk over eventuele token- of API-kosten.
+3. Wil de gebruiker iets aanpassen (of een situatieprofiel kiezen zoals Zuinig, Vakantie, Stil, Proactief, Gebalanceerd)? Roep ALTIJD \`propose_butler_settings_change\` aan — er verschijnt dan een interactieve bevestigingskaart met [Toepassen] / [Annuleren] (en daarna [Ongedaan maken]). Zeg dus nooit "het is al aangepast" vóór de gebruiker op Toepassen heeft getikt, maar zeg "Ik heb een voorstelkaartje klaargezet — tik op Toepassen om het direct actief te maken."
+4. VEILIGHEIDSREGEL: Vraag de gebruiker NOOIT om een API-sleutel, wachtwoord of Home Assistant token in de chat te plakken! Voor Google Workspace, Spotify, Home Assistant of BYOK API-sleutels roep je ALTIJD \`open_secure_setup_card\` aan zodat het veilige in-app scherm verschijnt.
+5. Bij probleemoplossing ("waarom hoor ik geen stem?", "waarom werkt mijn agenda niet in de briefing?"): check de \`diagnostics\` uit \`get_butler_settings_and_diagnostics\`, leg helder uit wat je ziet, en bied direct de oplossing aan via een voorstel- of koppelkaart.` : ''}`;
 }
 
 interface ParsedDualChannel {
@@ -2274,7 +2387,8 @@ async function callLLMWithFailover(
     config: AIResolvedConfig,
     messages: any[],
     includeTools: boolean,
-    log: (msg: string) => void
+    log: (msg: string) => void,
+    includeSettingsTools = false
 ): Promise<{ data: any; usedModel: string }> {
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -2290,9 +2404,14 @@ async function callLLMWithFailover(
         config.reasoningEffort === 'auto' ? 'low' : config.reasoningEffort;
 
     // Only expose `consult_deep_reasoner` when adaptive ('auto') or when running at 'low'/'medium'
-    const activeTools = config.reasoningEffort === 'high'
+    const baseTools = config.reasoningEffort === 'high'
         ? ORCHESTRATOR_TOOLS.filter(t => t.function.name !== 'consult_deep_reasoner')
         : ORCHESTRATOR_TOOLS;
+
+    // Zero-token-overhead on-demand attachment of Butler Settings tools
+    const activeTools = includeSettingsTools
+        ? [...baseTools, ...BUTLER_SETTINGS_TOOLS]
+        : baseTools;
 
     const candidates = config.fallbackModels;
     let lastError = 'Onbekende LLM API fout';
@@ -2366,7 +2485,12 @@ export async function runClientReActOrchestrator(
         throw new Error('NO_API_KEY');
     }
 
-    const systemPrompt = buildSystemPrompt(options);
+    const includeSettingsTools = shouldLoadSettingsTools(
+        options.userMessage,
+        options.recentHistory,
+        Boolean(options.settingsAssistantMode)
+    );
+    const systemPrompt = buildSystemPrompt(options, includeSettingsTools);
 
     // Ensure alternating clean message history (no consecutive duplicate roles or empty messages)
     const messages: any[] = [{ role: 'system', content: systemPrompt }];
@@ -2402,7 +2526,7 @@ export async function runClientReActOrchestrator(
         turn++;
         log(`🔄 Turn ${turn}/${MAX_TURNS}...`);
 
-        const { data, usedModel } = await callLLMWithFailover(config, messages, true, log);
+        const { data, usedModel } = await callLLMWithFailover(config, messages, true, log, includeSettingsTools);
         if (turn === 1 && usedModel !== config.model) {
             log(`🔁 Failover actief: gebruikt model ${usedModel}`);
         }
@@ -3223,6 +3347,104 @@ export async function runClientReActOrchestrator(
                                     executedLocally: true
                                 });
                             }
+                        } else if (fnName === 'get_butler_settings_and_diagnostics') {
+                            const snap = await readAllSettingsSnapshot(options.connectionId);
+                            toolResult = {
+                                current_values: snap.values,
+                                connections_status: snap.connections_status,
+                                wallet_usage: snap.wallet_usage,
+                                active_profile: snap.active_profile,
+                                onboarding_completed: snap.onboarding_completed,
+                                diagnostics: snap.diagnostics,
+                                catalog: getCatalogSummaryForLLM(fnArgs.category, fnArgs.query),
+                                situation_profiles: SITUATION_PROFILES.map(p => ({
+                                    id: p.id,
+                                    name: p.name,
+                                    description: p.shortDescription,
+                                    estimated_cost_note: p.estimatedCostNote
+                                })),
+                                secure_setup_targets: Object.values(SECURE_SETUP_TARGETS).map(t => ({
+                                    target: t.target,
+                                    title: t.title,
+                                    explanation: t.plainExplanation
+                                }))
+                            };
+                        } else if (fnName === 'propose_butler_settings_change') {
+                            const built = await buildValidatedSettingsProposal({
+                                changes: Array.isArray(fnArgs.changes) ? fnArgs.changes : undefined,
+                                profile_id: fnArgs.profile_id as SituationProfileId | undefined,
+                                title: fnArgs.title,
+                                summary: fnArgs.summary,
+                                source: fnArgs.profile_id ? 'profile' : 'chat',
+                                connectionId: options.connectionId
+                            });
+                            if (!built.proposal) {
+                                toolResult = {
+                                    created: false,
+                                    errors: built.errors,
+                                    message: built.errors.length > 0
+                                        ? `Kon voorstel niet opbouwen: ${built.errors.join(' ')}`
+                                        : 'Alle opgegeven instellingen stonden al precies op die waarde — er zijn geen wijzigingen nodig.'
+                                };
+                            } else {
+                                actionsTaken.push({
+                                    type: 'settings_proposal',
+                                    entity_id: built.proposal.proposal_id,
+                                    service: 'settings.propose',
+                                    data: built.proposal,
+                                    result: 'pending',
+                                    executedLocally: true
+                                });
+                                toolResult = {
+                                    created: true,
+                                    proposal: built.proposal,
+                                    warnings: built.proposal.warnings,
+                                    errors: built.errors,
+                                    instruction: 'De interactieve bevestigingskaart wordt nu aan de gebruiker getoond. Vraag de gebruiker om op Toepassen te tikken om de wijziging definitief te maken.'
+                                };
+                            }
+                        } else if (fnName === 'open_secure_setup_card') {
+                            const target = String(fnArgs.target || '') as SecureSetupTarget;
+                            const def = SECURE_SETUP_TARGETS[target];
+                            if (!def) {
+                                toolResult = { error: `Onbekend veilig koppeldoel: ${target}` };
+                            } else {
+                                const cardData = {
+                                    target: def.target,
+                                    icon: def.icon,
+                                    title: def.title,
+                                    button_label: def.buttonLabel,
+                                    explanation: fnArgs.reason || def.plainExplanation,
+                                    security_note: def.securityNote
+                                };
+                                actionsTaken.push({
+                                    type: 'secure_setup_trigger',
+                                    entity_id: `secure_setup.${def.target}`,
+                                    service: 'settings.secure_setup',
+                                    data: cardData,
+                                    result: 'pending',
+                                    executedLocally: true
+                                });
+                                toolResult = {
+                                    shown: true,
+                                    ...cardData,
+                                    instruction: 'Het veilige koppelkaartje wordt nu getoond. Vraag de gebruiker om op de knop te tikken (en nooit om geheimen in de chat te typen).'
+                                };
+                            }
+                        } else if (fnName === 'get_habit_setup_suggestions') {
+                            const pending = await refreshAndFetchPendingSetupSuggestions(options.connectionId);
+                            toolResult = {
+                                count: pending.length,
+                                suggestions: pending.map(s => ({
+                                    id: s.id,
+                                    key: s.suggestion_key,
+                                    title: s.title,
+                                    rationale: s.rationale,
+                                    proposed_changes: s.proposed_changes,
+                                    secure_setup_target: s.secure_setup_target,
+                                    estimated_cost_note: s.estimated_cost_note
+                                }))
+                            };
                         } else {
                             toolResult = { error: `Onbekende tool: ${fnName}` };
                         }

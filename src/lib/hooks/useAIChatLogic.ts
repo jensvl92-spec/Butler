@@ -230,7 +230,8 @@ export function useAIChatLogic() {
                     'weather', 'navigation', 'energy', 'info', 'query', 'history', 'logbook',
                     'camera', 'camera_live', 'todo', 'calendar', 'automation', 'search', 'visual_card',
                     'deep_reasoning', 'proactive_worker', 'phone_control', 'cooking',
-                    'google_docs', 'google_sheets', 'gmail', 'spotify', 'youtube', 'communicate'
+                    'google_docs', 'google_sheets', 'gmail', 'spotify', 'youtube', 'communicate',
+                    'settings_proposal', 'secure_setup_trigger'
                 ].includes(action.type) ||
                 (typeof action.entity_id === 'string' && (
                     action.entity_id.startsWith('weather.open_meteo') ||
@@ -721,8 +722,9 @@ export function useAIChatLogic() {
         await playNativeTTS(cleanSpoken, language, autoListen, isWhisper, sessionId);
     };
 
-    const sendMessage = async (text: string, options?: { forcedLocation?: any; gpsUnavailable?: boolean; isWhisper?: boolean }) => {
-        if (!activeConnection || !text.trim()) return;
+    const sendMessage = async (text: string, options?: { forcedLocation?: any; gpsUnavailable?: boolean; isWhisper?: boolean; settingsAssistantMode?: boolean }) => {
+        if ((!activeConnection && !options?.settingsAssistantMode) || !text.trim()) return;
+        const effectiveConnectionId = activeConnection?.id || 'setup_assistant';
         if (isSendingRef.current && !options?.forcedLocation && !options?.gpsUnavailable) {
             logger.warn('⏳ Ignoring duplicate sendMessage while already processing');
             return;
@@ -734,11 +736,11 @@ export function useAIChatLogic() {
         const tempId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
         try {
-            logger.info('Sending message', { textLength: text.length, connectionId: activeConnection.id });
+            logger.info('Sending message', { textLength: text.length, connectionId: effectiveConnectionId });
 
             const optimisticMsg: ChatMessage = {
                 id: tempId,
-                connection_id: activeConnection.id,
+                connection_id: effectiveConnectionId,
                 user_message: text,
                 ai_response: '',
                 language: uiState.language || 'nl',
@@ -869,7 +871,7 @@ export function useAIChatLogic() {
             let aiData: LLMResponse = {} as LLMResponse;
 
             // 1.5 SOTA Local Fast-Path (<150ms, 0 LLM tokens for unambiguous lights/switches/climate/timers)
-            const fastPathResult = await tryLocalFastPath({
+            const fastPathResult = options?.settingsAssistantMode ? null : await tryLocalFastPath({
                 text,
                 language: uiState.language || 'nl',
                 devices,
@@ -893,11 +895,12 @@ export function useAIChatLogic() {
                             recentHistory,
                             language: uiState.language || 'nl',
                             devices,
-                            haUrl: activeConnection.api_url,
-                            haToken: activeConnection.api_token || activeConnection.token,
+                            haUrl: activeConnection?.api_url,
+                            haToken: activeConnection?.api_token || activeConnection?.token,
                             haWebSocket,
                             location: userLocation,
-                            connectionId: activeConnection.id
+                            connectionId: activeConnection?.id,
+                            settingsAssistantMode: options?.settingsAssistantMode
                         });
                     } catch (clientErr: any) {
                         logger.error('Client ReAct Orchestrator error:', clientErr);
@@ -969,15 +972,17 @@ export function useAIChatLogic() {
                     return a;
                 });
 
-                const { error: insertErr } = await supabase.from('chat_history').insert({
-                    connection_id: activeConnection.id,
-                    user_message: text,
-                    ai_response: { text: responseText, actions: sanitizedActions },
-                    actions_taken: sanitizedActions,
-                    metadata: { language: responseLanguage }
-                });
-                if (insertErr) {
-                    logger.warn('⚠️ chat_history insert error:', insertErr.message);
+                if (activeConnection?.id) {
+                    const { error: insertErr } = await supabase.from('chat_history').insert({
+                        connection_id: activeConnection.id,
+                        user_message: text,
+                        ai_response: { text: responseText, actions: sanitizedActions },
+                        actions_taken: sanitizedActions,
+                        metadata: { language: responseLanguage }
+                    });
+                    if (insertErr) {
+                        logger.warn('⚠️ chat_history insert error:', insertErr.message);
+                    }
                 }
             } catch (persistErr) {
                 logger.warn('⚠️ Failed to persist chat history to Supabase:', persistErr);
@@ -997,7 +1002,7 @@ export function useAIChatLogic() {
             logger.error('AI Logic Exception', e);
             const errorMsg: ChatMessage = {
                 id: tempId,
-                connection_id: activeConnection.id,
+                connection_id: activeConnection?.id || 'setup_assistant',
                 user_message: text,
                 ai_response: `⚠️ Fout: ${e?.message || 'Netwerkfout'}`,
                 language: uiState.language || 'nl',

@@ -7,6 +7,8 @@ import { supabase } from '../lib/supabase'
 import { saveHAAutomation, manageHATodoItem } from '../utils/ha-api'
 import { startNativeTimer, openExternalUrl, openTurnByTurnNavigation } from '../lib/services/deviceControlService'
 import { LiveCameraPlayer } from './LiveCameraPlayer'
+import { SettingsProposalCard, SecureSetupCard } from './SettingsProposalCard'
+import { SetupSuggestionBanner } from './SetupSuggestionBanner'
 
 // @ts-ignore
 import { logger } from '../utils/logger'
@@ -336,6 +338,23 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
     window.addEventListener('butler-auto-listen', handleAutoListen);
     return () => window.removeEventListener('butler-auto-listen', handleAutoListen);
   }, [disableGlobalVoiceListeners, isListening, loading, startListening]);
+
+  // Conversational Settings Help Trigger (from Settings `?` buttons, Setup Suggestion Banner, or Onboarding)
+  useEffect(() => {
+    if (disableGlobalVoiceListeners) return;
+    const handleSettingsHelp = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      const prompt = String(detail?.prompt || '').trim();
+      if (!prompt) return;
+      if (detail?.autoSend !== false) {
+        sendMessage(prompt, { settingsAssistantMode: true });
+      } else {
+        setInputText(prompt);
+      }
+    };
+    window.addEventListener('butler-ask-settings-help', handleSettingsHelp);
+    return () => window.removeEventListener('butler-ask-settings-help', handleSettingsHelp);
+  }, [disableGlobalVoiceListeners, sendMessage]);
 
   // Load History with cancellation guard
   useEffect(() => {
@@ -1288,6 +1307,23 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                           );
                         }
 
+                        // G5. Interactive Conversational Settings Proposal Card (Confirm / Cancel / Undo)
+                        if (a.type === 'settings_proposal' && a.data?.changes) {
+                          return (
+                            <SettingsProposalCard
+                              key={a.data.proposal_id || i}
+                              proposal={a.data}
+                              connectionId={activeConnection?.id}
+                              onAskMore={(q) => sendMessage(q, { settingsAssistantMode: true })}
+                            />
+                          );
+                        }
+
+                        // G6. Secure Setup Card (Google OAuth / Spotify OAuth / HA / BYOK — never exposes secrets to LLM!)
+                        if (a.type === 'secure_setup_trigger' && a.data?.target) {
+                          return <SecureSetupCard key={i} data={a.data} />;
+                        }
+
                         // H. Fallback for device actions / proactive workers / generic actions
                         const isError = a.result === 'error';
                         return (
@@ -1318,6 +1354,11 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
         ))}
         <div ref={chatEndRef} />
       </div>
+
+      {/* Habit-Based Proactive Setup Suggestion Banner (opt-in, deduplicated) */}
+      {!disableGlobalVoiceListeners && (
+        <SetupSuggestionBanner connectionId={activeConnection?.id} />
+      )}
 
       {/* Voice Error Banner */}
       {voiceError && (

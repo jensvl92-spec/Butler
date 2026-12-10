@@ -35,6 +35,18 @@ import {
     getSTTConfig,
     saveSTTConfig
 } from '../utils/turnDetector';
+import {
+    SITUATION_PROFILES,
+    SituationProfileId,
+    SecureSetupTarget
+} from '../lib/services/settingsCatalog';
+import {
+    AppliedUndoRecord,
+    readAllSettingsSnapshot,
+    applyConfirmedSettingsChanges,
+    undoSettingsChange,
+    triggerAskButlerAboutSetting
+} from '../lib/services/settingsBridge';
 import { logger } from '../utils/logger';
 
 interface FloatingButtonPlugin {
@@ -52,9 +64,11 @@ export const OPENROUTER_MODELS = OPENROUTER_MODEL_PRESETS;
 
 interface SettingsProps {
     onClose?: () => void;
+    focusSection?: SecureSetupTarget | null;
+    onOpenOnboarding?: () => void;
 }
 
-export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
+export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpenOnboarding }) => {
     const {
         activeConnection,
         entityStates,
@@ -115,6 +129,92 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
     });
     const [linkingProvider, setLinkingProvider] = useState<'google' | 'spotify' | null>(null);
     const [accountNotice, setAccountNotice] = useState<string | null>(null);
+
+    // SOTA Conversational Settings, Situation Profiles & Budget Guardrails state
+    const [activeProfile, setActiveProfile] = useState<string>(() => localStorage.getItem('butler.active_profile') || 'balanced');
+    const [profileUndo, setProfileUndo] = useState<AppliedUndoRecord | null>(null);
+    const [profileBusy, setProfileBusy] = useState<string | null>(null);
+    const [dailyBudgetInput, setDailyBudgetInput] = useState<number>(5);
+    const [monthlyBudgetInput, setMonthlyBudgetInput] = useState<number>(25);
+    const [byokModeInput, setByokModeInput] = useState<boolean>(true);
+    const [dailySpentUsd, setDailySpentUsd] = useState<number>(0);
+    const [monthlySpentUsd, setMonthlySpentUsd] = useState<number>(0);
+    const [savingBudget, setSavingBudget] = useState<boolean>(false);
+    const [budgetNotice, setBudgetNotice] = useState<string | null>(null);
+    const [habitTipsOptIn, setHabitTipsOptIn] = useState<boolean>(() => localStorage.getItem('butler.proactive_suggestions_opt_in') !== 'false');
+
+    const loadBudgetAndMeta = async () => {
+        try {
+            const snap = await readAllSettingsSnapshot(activeConnection?.id);
+            setActiveProfile(snap.active_profile || 'balanced');
+            setDailyBudgetInput(snap.wallet_usage.daily_limit_usd);
+            setMonthlyBudgetInput(snap.wallet_usage.monthly_limit_usd);
+            setByokModeInput(snap.wallet_usage.byok_mode);
+            setDailySpentUsd(snap.wallet_usage.daily_spent_usd);
+            setMonthlySpentUsd(snap.wallet_usage.monthly_spent_usd);
+            setHabitTipsOptIn(snap.values.proactive_suggestions_opt_in !== false);
+            setTtsEnabled(Boolean(snap.values.tts_enabled));
+            setTtsProvider(snap.values.tts_provider as TTSProviderPreference);
+            setTtsGeminiVoice(String(snap.values.tts_gemini_voice || 'Orus'));
+            setTtsDeepgramVoiceNl(String(snap.values.tts_deepgram_voice_nl || 'aura-2-sander-nl'));
+            setSttProvider(snap.values.stt_provider as STTProviderPreference);
+            setSttBackgroundFilter(Boolean(snap.values.stt_background_filter));
+            setVoiceAlertsEnabled(Boolean(snap.values.voice_alerts_enabled));
+            setFloatingEnabled(Boolean(snap.values.floating_button_enabled));
+        } catch { }
+    };
+
+    const askButlerAboutSection = (topicPrompt: string) => {
+        onClose?.();
+        setTimeout(() => triggerAskButlerAboutSetting(topicPrompt, true), 120);
+    };
+
+    const handleApplySituationProfile = async (profileId: SituationProfileId) => {
+        const prof = SITUATION_PROFILES.find(p => p.id === profileId);
+        if (!prof || profileBusy) return;
+        setProfileBusy(profileId);
+        const res = await applyConfirmedSettingsChanges(prof.changes, {
+            source: 'profile',
+            summary: `Situatieprofiel: ${prof.name}`,
+            profileId,
+            connectionId: activeConnection?.id
+        });
+        setProfileBusy(null);
+        if (res.success && res.undoRecord) {
+            setActiveProfile(profileId);
+            setProfileUndo(res.undoRecord);
+            loadBudgetAndMeta();
+        }
+    };
+
+    const handleUndoProfile = async () => {
+        if (!profileUndo) return;
+        setProfileBusy('undo');
+        await undoSettingsChange(profileUndo);
+        setProfileBusy(null);
+        setProfileUndo(null);
+        loadBudgetAndMeta();
+    };
+
+    const handleSaveBudgetGuardrails = async () => {
+        setSavingBudget(true);
+        setBudgetNotice(null);
+        const res = await applyConfirmedSettingsChanges(
+            [
+                { setting_id: 'daily_budget_usd', value: Math.max(0, Number(dailyBudgetInput) || 0) },
+                { setting_id: 'monthly_budget_usd', value: Math.max(0, Number(monthlyBudgetInput) || 0) },
+                { setting_id: 'byok_mode', value: byokModeInput }
+            ],
+            {
+                source: 'manual',
+                summary: 'Budget & guardrails bijgewerkt',
+                connectionId: activeConnection?.id
+            }
+        );
+        setSavingBudget(false);
+        setBudgetNotice(res.success ? '✅ Budget & guardrails opgeslagen' : `❌ ${res.error}`);
+        if (res.success) setTimeout(() => setBudgetNotice(null), 3500);
+    };
 
     const refreshConnectedAccounts = async (autoRefresh = true) => {
         try {
@@ -284,12 +384,37 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
             setVoiceAlertsEnabled(savedVoiceAlerts === 'true');
         }
 
+        loadBudgetAndMeta();
+        const onSettingsSynced = () => loadBudgetAndMeta();
+        window.addEventListener('butler-settings-updated', onSettingsSynced);
+
         return () => {
             document.removeEventListener('visibilitychange', onVisChange);
+            window.removeEventListener('butler-settings-updated', onSettingsSynced);
             authSub?.subscription?.unsubscribe();
             appStateHandle?.remove().catch(() => {});
         };
     }, []);
+
+    useEffect(() => {
+        if (!focusSection) return;
+        const targetId =
+            focusSection === 'byok_api_keys'
+                ? 'settings-section-ai-brain'
+                : focusSection === 'google_oauth' || focusSection === 'spotify_oauth'
+                    ? 'settings-section-accounts'
+                    : focusSection === 'home_assistant_setup'
+                        ? 'settings-section-ha'
+                        : null;
+        if (!targetId) return;
+        const timer = setTimeout(() => {
+            const el = document.getElementById(targetId);
+            if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }, 180);
+        return () => clearTimeout(timer);
+    }, [focusSection]);
 
     const checkPermission = async () => {
         try {
@@ -372,33 +497,178 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
             maxHeight: '80vh',
             overflowY: 'auto'
         }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
 
-            {/* AI Brain Section (Google Gemini & OpenRouter) */}
+            {/* SOTA Conversational Setup Assistant & Situation Profiles */}
             <div style={{
+                marginBottom: '20px',
+                padding: '15px',
+                background: 'linear-gradient(145deg, rgba(99, 102, 241, 0.16), rgba(16, 185, 129, 0.08))',
+                borderRadius: '14px',
+                border: '1px solid rgba(129, 140, 248, 0.38)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px'
+            }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <h3 style={{ margin: 0, fontSize: '0.96rem', color: '#e0e7ff' }}>✨ Stel Butler in met AI</h3>
+                    <span style={{ fontSize: '0.7rem', color: '#a5b4fc', fontWeight: 700 }}>Veilig met bevestiging</span>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                    Laat Butler elke instelling in gewone mensentaal uitleggen of direct voor je klaarzetten — inclusief kostenindicatie en 1-tik <em>Ongedaan maken</em>.
+                </p>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                        type="button"
+                        onClick={() =>
+                            askButlerAboutSection(
+                                'Help me mijn Butler-instellingen te bekijken en optimaal in te stellen. Leg kort uit hoe ik er nu voor sta (incl. eventuele verbeterpunten) en vraag wat ik wil aanpassen.'
+                            )
+                        }
+                        style={{
+                            flex: 1,
+                            minWidth: '150px',
+                            padding: '9px 12px',
+                            borderRadius: '10px',
+                            border: 'none',
+                            background: 'linear-gradient(135deg, #6366f1, #4f46e5)',
+                            color: '#ffffff',
+                            fontSize: '0.8rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                        }}
+                    >
+                        💬 Stel in via Chat
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            if (onOpenOnboarding) {
+                                onOpenOnboarding();
+                            } else {
+                                onClose?.();
+                                window.dispatchEvent(new CustomEvent('butler-open-onboarding'));
+                            }
+                        }}
+                        style={{
+                            flex: 1,
+                            minWidth: '140px',
+                            padding: '9px 12px',
+                            borderRadius: '10px',
+                            border: '1px solid rgba(165, 180, 252, 0.4)',
+                            background: 'rgba(99, 102, 241, 0.14)',
+                            color: '#e0e7ff',
+                            fontSize: '0.8rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                        }}
+                    >
+                        🧭 Setup-Gids (4 stappen)
+                    </button>
+                </div>
+
+                {/* Situation Profiles Quick Switcher */}
+                <div style={{ paddingTop: '6px', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                    <div style={{ fontSize: '0.73rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '6px' }}>
+                        ⚡ Situatieprofielen (1 tik → bundel instellingen)
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {SITUATION_PROFILES.map(p => {
+                            const isActive = activeProfile === p.id;
+                            return (
+                                <button
+                                    key={p.id}
+                                    type="button"
+                                    disabled={profileBusy !== null}
+                                    onClick={() => handleApplySituationProfile(p.id)}
+                                    title={`${p.plainExplanation} (${p.estimatedCostNote})`}
+                                    style={{
+                                        padding: '6px 10px',
+                                        borderRadius: '999px',
+                                        border: isActive ? '1.5px solid #818cf8' : '1px solid rgba(255,255,255,0.14)',
+                                        background: isActive ? 'rgba(99, 102, 241, 0.28)' : 'rgba(255,255,255,0.04)',
+                                        color: isActive ? '#ffffff' : '#cbd5e1',
+                                        fontSize: '0.74rem',
+                                        fontWeight: isActive ? 700 : 600,
+                                        cursor: 'pointer'
+                                    }}
+                                >
+                                    {profileBusy === p.id ? '⏳' : p.icon} {p.name.split(' (')[0]}
+                                </button>
+                            );
+                        })}
+                    </div>
+                    {profileUndo && (
+                        <div style={{
+                            marginTop: '8px',
+                            padding: '7px 10px',
+                            borderRadius: '9px',
+                            background: 'rgba(16, 185, 129, 0.14)',
+                            border: '1px solid rgba(16, 185, 129, 0.35)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '8px',
+                            fontSize: '0.75rem',
+                            color: '#6ee7b7'
+                        }}>
+                            <span>✅ {profileUndo.summary} toegepast</span>
+                            <button
+                                type="button"
+                                onClick={handleUndoProfile}
+                                style={{
+                                    padding: '4px 9px',
+                                    borderRadius: '7px',
+                                    border: '1px solid rgba(251, 191, 36, 0.45)',
+                                    background: 'rgba(245, 158, 11, 0.16)',
+                                    color: '#fde68a',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                ↩️ Ongedaan maken
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            {/* AI Brain Section (Google Gemini & OpenRouter) */}
+            <div id="settings-section-ai-brain" style={{
                 marginBottom: '24px',
                 padding: '16px',
                 background: 'rgba(99, 102, 241, 0.08)',
                 borderRadius: '12px',
-                border: '1px solid rgba(99, 102, 241, 0.25)'
+                border: focusSection === 'byok_api_keys' ? '2px solid #6366f1' : '1px solid rgba(99, 102, 241, 0.25)'
             }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
                     <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                         🧠 AI Brain (Client-Side ReAct)
                     </h3>
-                    <span style={{
-                        fontSize: '0.75rem',
-                        fontWeight: 600,
-                        padding: '2px 8px',
-                        borderRadius: '999px',
-                        background: apiKeyInput ? '#dcfce7' : '#fef9c3',
-                        color: apiKeyInput ? '#15803d' : '#854d0e'
-                    }}>
-                        {apiKeyInput ? (aiProvider === 'gemini' ? '🟢 Gemini Direct' : '🟢 OpenRouter') : '🟡 Sleutel Vereist'}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <button
+                            type="button"
+                            onClick={() => askButlerAboutSection('Leg me in eenvoudige taal het verschil uit tussen de AI-modellen (Flash-Lite, 3.8 Flash, Hydrogen, Argon) en de denkdiepte (reasoning effort), inclusief wat het ongeveer kost en wat bij mij past.')}
+                            title="Vraag Butler uitleg over AI Brain"
+                            style={{ background: 'rgba(99,102,241,0.18)', border: '1px solid rgba(129,140,248,0.4)', color: '#c7d2fe', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                            ? Uitleg
+                        </button>
+                        <span style={{
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            background: apiKeyInput ? '#dcfce7' : '#fef9c3',
+                            color: apiKeyInput ? '#15803d' : '#854d0e'
+                        }}>
+                            {apiKeyInput ? (aiProvider === 'gemini' ? '🟢 Gemini Direct' : '🟢 OpenRouter') : '🟡 Sleutel Vereist'}
+                        </span>
+                    </div>
                 </div>
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '14px', lineHeight: '1.4' }}>
                     Butler draait direct op jouw toestel via een Single ReAct Orchestrator met live tools voor weer (dauwpunt & windstoten), Home Assistant besturing en geheugen.
@@ -841,32 +1111,125 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                 )}
             </div>
 
-            {/* Connected Accounts Section (Google Workspace & Spotify) */}
+            {/* Budget & Spend-Cap Guardrails Section */}
             <div style={{
+                marginBottom: '24px',
+                padding: '16px',
+                background: 'rgba(245, 158, 11, 0.07)',
+                borderRadius: '12px',
+                border: '1px solid rgba(245, 158, 11, 0.26)'
+            }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
+                    <h3 style={{ margin: 0 }}>💰 Budget & Guardrails</h3>
+                    <button
+                        type="button"
+                        onClick={() => askButlerAboutSection('Leg me uit hoe de dag- en maandlimieten (guardrails) en BYOK werken, hoeveel ik deze maand heb verbruikt, en welk budget realistisch is voor mij.')}
+                        style={{ background: 'rgba(245,158,11,0.18)', border: '1px solid rgba(251,191,36,0.4)', color: '#fde68a', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                        ? Uitleg
+                    </button>
+                </div>
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '10px', lineHeight: 1.4 }}>
+                    Stel een harde dag- en maandlimiet in zodat je AI-verbruik nooit onverwacht oploopt. Serververbruik: <strong>€{dailySpentUsd.toFixed(3)}</strong> vandaag · <strong>€{monthlySpentUsd.toFixed(3)}</strong> deze maand.
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
+                    <div>
+                        <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, marginBottom: '4px' }}>Daglimiet (€)</label>
+                        <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={0.5}
+                            value={dailyBudgetInput}
+                            onChange={e => setDailyBudgetInput(Number(e.target.value))}
+                            style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border, #3a3a4a)', background: 'var(--bg-elevated, #252532)', color: 'var(--text-primary, #fff)', fontSize: '0.84rem' }}
+                        />
+                    </div>
+                    <div>
+                        <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, marginBottom: '4px' }}>Maandlimiet (€)</label>
+                        <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            step={1}
+                            value={monthlyBudgetInput}
+                            onChange={e => setMonthlyBudgetInput(Number(e.target.value))}
+                            style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border, #3a3a4a)', background: 'var(--bg-elevated, #252532)', color: 'var(--text-primary, #fff)', fontSize: '0.84rem' }}
+                        />
+                    </div>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+                    <span style={{ fontSize: '0.8rem' }}>🔑 BYOK (eigen API-sleutels gebruiken)</span>
+                    <label className="toggle-switch">
+                        <input type="checkbox" checked={byokModeInput} onChange={e => setByokModeInput(e.target.checked)} />
+                        <span className="toggle-slider" />
+                    </label>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+                    <span style={{ fontSize: '0.8rem' }}>💡 Slimme gewoonte-suggesties (opt-in)</span>
+                    <label className="toggle-switch">
+                        <input
+                            type="checkbox"
+                            checked={habitTipsOptIn}
+                            onChange={async (e) => {
+                                const next = e.target.checked;
+                                setHabitTipsOptIn(next);
+                                await applyConfirmedSettingsChanges([{ setting_id: 'proactive_suggestions_opt_in', value: next }], {
+                                    source: 'manual',
+                                    summary: `Gewoonte-suggesties ${next ? 'aan' : 'uit'}`,
+                                    connectionId: activeConnection?.id
+                                });
+                            }}
+                        />
+                        <span className="toggle-slider" />
+                    </label>
+                </div>
+                <button
+                    type="button"
+                    disabled={savingBudget}
+                    onClick={handleSaveBudgetGuardrails}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '9px', border: 'none', background: 'linear-gradient(135deg, #f59e0b, #d97706)', color: '#0f172a', fontWeight: 700, fontSize: '0.82rem', cursor: 'pointer' }}
+                >
+                    {savingBudget ? '⏳ Opslaan...' : '💾 Budget & Guardrails Opslaan'}
+                </button>
+                {budgetNotice && <div style={{ marginTop: '6px', fontSize: '0.76rem', color: budgetNotice.startsWith('✅') ? '#6ee7b7' : '#f87171' }}>{budgetNotice}</div>}
+            </div>
+
+            {/* Connected Accounts Section (Google Workspace & Spotify) */}
+            <div id="settings-section-accounts" style={{
                 marginBottom: '24px',
                 padding: '16px',
                 background: 'rgba(16, 185, 129, 0.07)',
                 borderRadius: '12px',
-                border: '1px solid rgba(16, 185, 129, 0.25)'
+                border: (focusSection === 'google_oauth' || focusSection === 'spotify_oauth') ? '2px solid #10b981' : '1px solid rgba(16, 185, 129, 0.25)'
             }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
                     <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                         🔗 Gekoppelde Accounts
                     </h3>
-                    <button
-                        type="button"
-                        onClick={() => refreshConnectedAccounts(true)}
-                        style={{
-                            background: 'none',
-                            border: 'none',
-                            color: '#6ee7b7',
-                            fontSize: '0.75rem',
-                            cursor: 'pointer',
-                            textDecoration: 'underline'
-                        }}
-                    >
-                        ↻ Vernieuw status
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <button
+                            type="button"
+                            onClick={() => askButlerAboutSection('Leg me uit wat ik allemaal met Butler kan doen als ik Google Workspace en Spotify koppel, en of mijn tokens veilig blijven.')}
+                            style={{ background: 'rgba(16,185,129,0.18)', border: '1px solid rgba(52,211,153,0.4)', color: '#6ee7b7', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                            ? Uitleg
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => refreshConnectedAccounts(true)}
+                            style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#6ee7b7',
+                                fontSize: '0.75rem',
+                                cursor: 'pointer',
+                                textDecoration: 'underline'
+                            }}
+                        >
+                            ↻ Vernieuw status
+                        </button>
+                    </div>
                 </div>
                 <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: '1.4' }}>
                     Koppel Google voor Agenda, Docs, Sheets, Tasks, Gmail en YouTube — en Spotify voor directe muziekbediening. Eenmalig koppelen is voldoende; tokens worden server-side versleuteld bewaard en automatisch vernieuwd.
@@ -1199,7 +1562,16 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                 borderRadius: '12px',
                 border: '1px solid rgba(16, 185, 129, 0.22)'
             }}>
-                <h3 style={{ margin: '0 0 6px 0' }}>🤖 Proactieve Butler Workers</h3>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', gap: '8px' }}>
+                    <h3 style={{ margin: 0 }}>🤖 Proactieve Butler Workers</h3>
+                    <button
+                        type="button"
+                        onClick={() => askButlerAboutSection('Leg me in eenvoudige taal uit wat de proactieve Butler Workers (ochtendbriefing, energie-scheduler, anomalie-detectie, gewoontes leren) doen, wat ze ongeveer kosten, en welke bij mij aan staan.')}
+                        style={{ background: 'rgba(16,185,129,0.18)', border: '1px solid rgba(52,211,153,0.4)', color: '#6ee7b7', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                        ? Uitleg
+                    </button>
+                </div>
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: '1.4' }}>
                     Alle proactieve achtergrondwerkers blijven automatisch draaien via de backend, en je kan elke worker hier (of via spraak/chat) direct handmatig starten.
                 </p>
@@ -1399,7 +1771,16 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                 borderRadius: '12px',
                 border: '1px solid rgba(239, 68, 68, 0.25)'
             }}>
-                <h3 style={{ margin: '0 0 8px 0' }}>🎙️ Spraakherkenning (SOTA STT)</h3>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
+                    <h3 style={{ margin: 0 }}>🎙️ Spraakherkenning (SOTA STT)</h3>
+                    <button
+                        type="button"
+                        onClick={() => askButlerAboutSection('Leg me uit wat het verschil is tussen Deepgram Nova-3 en apparaat-spraakherkenning, en wat de achtergrondspraak/TV-filter precies doet.')}
+                        style={{ background: 'rgba(239,68,68,0.16)', border: '1px solid rgba(248,113,113,0.38)', color: '#fca5a5', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                        ? Uitleg
+                    </button>
+                </div>
                 <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: 1.4 }}>
                     Onbeperkte spreekduur met slimme pauzedetectie (stopt vlot na een afgeronde zin, wacht automatisch als je midden in een zin nadenkt). Tip: houd de microfoon ingedrukt voor Push-to-Talk.
                 </p>
@@ -1468,8 +1849,17 @@ export const Settings: React.FC<SettingsProps> = ({ onClose }) => {
                 borderRadius: '12px',
                 border: '1px solid rgba(16, 185, 129, 0.25)'
             }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
-                    <h3 style={{ margin: 0 }}>🗣️ Stem & Spraak (Neural TTS)</h3>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px', gap: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <h3 style={{ margin: 0 }}>🗣️ Stem & Spraak (Neural TTS)</h3>
+                        <button
+                            type="button"
+                            onClick={() => askButlerAboutSection('Leg me uit welke stemmen en TTS-opties ik kan kiezen, hoe mijn stem nu staat ingesteld, en wat het kost.')}
+                            style={{ background: 'rgba(16,185,129,0.18)', border: '1px solid rgba(52,211,153,0.4)', color: '#6ee7b7', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                            ? Uitleg
+                        </button>
+                    </div>
                     <label className="toggle-switch">
                         <input
                             type="checkbox"
