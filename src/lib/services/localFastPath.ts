@@ -11,6 +11,16 @@
 
 import { LLMResponse } from '../../types';
 import { logger } from '../../utils/logger';
+import {
+    setPhoneFlashlight,
+    setPhoneVolume,
+    setPhoneRingerMode,
+    setPhoneDoNotDisturb,
+    setPhoneScreenBrightness,
+    controlLocalMediaPlayback,
+    getPhoneBatteryStatus,
+    openPhoneApp
+} from './deviceControlService';
 
 export interface FastPathParams {
     text: string;
@@ -142,6 +152,159 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
                 confidence: 1.0,
                 logs: [`[FastPath] Local timer matched in ${elapsed}ms (0 tokens)`]
             };
+        }
+    }
+
+    // 1B. NATIVE SMARTPHONE FAST-PATH (<80ms, 0 LLM tokens, works even without Home Assistant!)
+    const isSimpleSingleCommand = !/\b(en\s+(dan|zet|doe|maak|start|stuur|schakel)|daarna|maar|als|wanneer|indien)\b/i.test(raw);
+    if (isSimpleSingleCommand) {
+        const cleanLower = normalize(raw);
+
+        // Universal Media Control (Spotify Free/Premium, YouTube Music, podcasts, radio)
+        let mediaCmd: 'pause' | 'play' | 'next' | 'previous' | null = null;
+        if (/^(pauzeer|pauze|stop)(\s+de)?(\s+(muziek|nummer|liedje|audio|podcast|spotify))?$/i.test(cleanLower)) mediaCmd = 'pause';
+        else if (/^(hervat|speel\s+verder|ga\s+verder)(\s+met)?(\s+de)?(\s+(muziek|audio|podcast))?$/i.test(cleanLower)) mediaCmd = 'play';
+        else if (/^(volgend|volgende|skip)(\s+(nummer|liedje|track))?$/i.test(cleanLower)) mediaCmd = 'next';
+        else if (/^(vorig|vorige)(\s+(nummer|liedje|track))?$/i.test(cleanLower)) mediaCmd = 'previous';
+        if (mediaCmd) {
+            const mRes: any = await controlLocalMediaPlayback(mediaCmd);
+            if (!mRes?.error) {
+                const labels: Record<string, string> = { pause: 'Muziek gepauzeerd.', play: 'Muziek hervat.', next: 'Volgend nummer.', previous: 'Vorig nummer.' };
+                return {
+                    text: labels[mediaCmd],
+                    spoken_text: labels[mediaCmd],
+                    actions: [{ type: 'phone_control', entity_id: 'phone.media_control', service: 'phone.media_control', data: mRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Phone media ${mediaCmd} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Flashlight
+        const flashMatch = cleanLower.match(/^(?:zet\s+|doe\s+|schakel\s+)?(?:de\s+|mijn\s+)?(?:zaklamp|flitser|flashlight)\s+(aan|uit|on|off)$/);
+        if (flashMatch) {
+            const mode = (flashMatch[1] === 'aan' || flashMatch[1] === 'on') ? 'on' : 'off';
+            const fRes: any = await setPhoneFlashlight(mode);
+            if (!fRes?.error) {
+                const txt = mode === 'on' ? 'Zaklamp staat aan.' : 'Zaklamp staat uit.';
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.flashlight', service: 'phone.flashlight', data: fRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Flashlight ${mode} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Screen Brightness
+        const brMatch = cleanLower.match(/^(?:zet\s+|stel\s+)?(?:mijn\s+|de\s+|het\s+)?(?:scherm|schermhelderheid|helderheid)\s+(?:op\s+|naar\s+)?(\d{1,3}|automatisch|auto)(?:\s*(?:procent|%))?$/);
+        if (brMatch) {
+            const isAuto = brMatch[1] === 'automatisch' || brMatch[1] === 'auto';
+            const pct = isAuto ? undefined : Math.max(1, Math.min(100, Number(brMatch[1])));
+            const bRes: any = await setPhoneScreenBrightness(isAuto ? { auto: true } : { percent: pct });
+            if (bRes?.success) {
+                const txt = isAuto ? 'Schermhelderheid staat op automatisch.' : `Schermhelderheid staat op ${pct}%.`;
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.brightness', service: 'phone.brightness', data: bRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Brightness in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Do Not Disturb
+        const dndMatch = cleanLower.match(/^(?:zet\s+|schakel\s+)?(?:mijn\s+telefoon\s+(?:op\s+)?)?(?:niet\s+storen|dnd|do\s+not\s+disturb)\s+(aan|uit|on|off)$/);
+        if (dndMatch) {
+            const mode = (dndMatch[1] === 'aan' || dndMatch[1] === 'on') ? 'on' : 'off';
+            const dRes: any = await setPhoneDoNotDisturb(mode);
+            if (dRes?.success) {
+                const txt = mode === 'on' ? 'Niet Storen staat aan.' : 'Niet Storen staat uit.';
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.do_not_disturb', service: 'phone.do_not_disturb', data: dRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] DND ${mode} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Volume
+        const volMatch = cleanLower.match(/^(?:zet\s+)?(?:het\s+|mijn\s+)?(?:media\s*)?volume\s+(harder|zachter|hoger|lager|uit|stil|mute|(?:op\s+|naar\s+)?(\d{1,3})(?:\s*(?:procent|%))?)$/);
+        if (volMatch) {
+            const pct = volMatch[2] ? Math.max(0, Math.min(100, Number(volMatch[2]))) : undefined;
+            const dir = pct !== undefined ? undefined : (volMatch[1] === 'harder' || volMatch[1] === 'hoger' ? 'up' : (volMatch[1] === 'zachter' || volMatch[1] === 'lager' ? 'down' : 'mute'));
+            const vRes: any = await setPhoneVolume({ stream: 'media', percent: pct, direction: dir });
+            if (!vRes?.error) {
+                const txt = `Mediavolume staat nu op ${vRes.percent}%.`;
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.volume', service: 'phone.volume', data: vRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Volume in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Ringer mode
+        const ringerMatch = cleanLower.match(/^(?:zet\s+)?(?:mijn\s+|de\s+)?telefoon\s+op\s+(trillen|normaal|geluid)$/);
+        if (ringerMatch) {
+            const mode = ringerMatch[1] === 'trillen' ? 'vibrate' : 'normal';
+            const rRes: any = await setPhoneRingerMode(mode);
+            if (!rRes?.error) {
+                const txt = mode === 'vibrate' ? 'Telefoon staat op trillen.' : 'Geluid staat weer op normaal.';
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.ringer_mode', service: 'phone.ringer_mode', data: rRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Ringer ${mode} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Battery
+        if (/^(?:hoeveel\s+|wat\s+is\s+(?:de\s+|mijn\s+)?)?batterij(?:\s+(?:heb\s+ik\s+nog|status|percentage))?$/i.test(cleanLower)) {
+            const bRes: any = await getPhoneBatteryStatus();
+            if (!bRes?.error && typeof bRes?.percent === 'number' && bRes.percent >= 0) {
+                const txt = `Je batterij is ${bRes.percent}%${bRes.isCharging ? ' en hangt aan de lader' : ''}.`;
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.battery', service: 'phone.battery', data: bRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Battery in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+
+        // Open installed app directly ("open spotify", "open buienradar", "open whatsapp")
+        const openAppMatch = raw.match(/^open\s+(?:de\s+app\s+)?([a-zA-Z0-9À-ÿ][a-zA-Z0-9À-ÿ\s.-]{1,28})$/i);
+        if (openAppMatch && !/\b(deur|raam|rolluik|gordijn|poort|garage|babyfoon|camera|slot|vergrendel)\b/i.test(openAppMatch[1])) {
+            const appName = openAppMatch[1].trim();
+            const oRes = await openPhoneApp(appName);
+            if (oRes?.success) {
+                const txt = `${oRes.app || appName} geopend.`;
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: [{ type: 'phone_control', entity_id: 'phone.open_app', service: 'phone.open_app', data: oRes, result: 'success', executedLocally: true }],
+                    language: params.language,
+                    confidence: 1.0,
+                    logs: [`[FastPath] Open app ${appName} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
         }
     }
 

@@ -93,9 +93,11 @@ export const OPENROUTER_MODEL_PRESETS: ModelPreset[] = [
  * Automatic failover chains so Butler never breaks when a model retires or is rate-limited.
  */
 export function getFailoverModels(primaryModel: string, provider: AIProvider): string[] {
+    // Always fail over immediately to ultra-fast, high-availability Flash-Lite / Flash models
+    // instead of chaining one overloaded heavy model into another slow heavy model!
     const baseChain = provider === 'gemini'
-        ? ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
-        : ['google/gemini-3.8-flash', 'google/gemini-4-hydrogen', 'google/gemini-3.5-flash-lite'];
+        ? ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest', 'gemini-3.8-flash', 'gemini-4-hydrogen']
+        : ['google/gemini-3.5-flash-lite', 'google/gemini-3.8-flash', 'google/gemini-4-hydrogen'];
 
     const ordered = [primaryModel, ...baseChain.filter(m => m !== primaryModel)];
     return Array.from(new Set(ordered));
@@ -158,13 +160,9 @@ export function sanitizeModelId(raw: string | undefined | null, provider: AIProv
         'gemini-2.0-flash-lite': 'gemini-3.5-flash-lite',
         'gemini-2.5-flash': 'gemini-3.8-flash',
         'gemini-2.5-pro': 'gemini-3.8-flash',
-        'gemini-3.0-flash': 'gemini-3.8-flash',
-        'gemini-3-flash': 'gemini-3.8-flash',
-        'gemini-3-flash-preview': 'gemini-3.8-flash',
+        'gemini-3.0-flash': 'gemini-3-flash-preview',
+        'gemini-3-flash': 'gemini-3-flash-preview',
         'gemini-3-flash-lite': 'gemini-3.5-flash-lite',
-        'gemini-3.5-flash': 'gemini-3.8-flash',
-        'gemini-3.6-flash': 'gemini-3.8-flash',
-        'gemini-3.7-flash': 'gemini-3.8-flash',
         'gemini-3.1-pro': 'gemini-4-argon',
         'gemini-3.1-pro-preview': 'gemini-4-argon'
     };

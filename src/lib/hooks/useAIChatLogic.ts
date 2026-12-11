@@ -856,7 +856,8 @@ export function useAIChatLogic() {
                 }
             }
 
-            // 2. Acquire GPS / home coordinates
+            // 2. Acquire GPS / home coordinates (NON-BLOCKING unless query actually needs live location!)
+            const needsLiveGps = /\b(weer|regen|buien|temperatuur|voorspelling|route|navigeer|navigatie|rijtijd|file|afstand|dichtstbij|in\s+de\s+buurt|waar\s+ben\s+ik|weather|traffic|directions|nearby)\b/i.test(effectiveText);
             let userLocation: { lat: number; lon: number } | null = null;
             if (options?.forcedLocation) {
                 userLocation = options.forcedLocation;
@@ -864,13 +865,24 @@ export function useAIChatLogic() {
             } else if (lastKnownLocation && (Date.now() - lastKnownLocation.timestamp < 30 * 60 * 1000)) {
                 userLocation = { lat: lastKnownLocation.lat, lon: lastKnownLocation.lon };
             } else if (!options?.gpsUnavailable) {
-                try {
-                    const getLocationPromise = Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 1500 });
-                    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject('Timeout'), 1200));
-                    const position: any = await Promise.race([getLocationPromise, timeoutPromise]);
-                    userLocation = { lat: position.coords.latitude, lon: position.coords.longitude };
-                    lastKnownLocation = { ...userLocation, timestamp: Date.now() };
-                } catch { }
+                if (needsLiveGps) {
+                    try {
+                        const getLocationPromise = Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 1200 });
+                        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject('Timeout'), 900));
+                        const position: any = await Promise.race([getLocationPromise, timeoutPromise]);
+                        userLocation = { lat: position.coords.latitude, lon: position.coords.longitude };
+                        lastKnownLocation = { ...userLocation, timestamp: Date.now() };
+                    } catch { }
+                } else {
+                    // Warm GPS cache silently in background (0ms latency impact!)
+                    Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 3000 })
+                        .then((pos: any) => {
+                            if (pos?.coords) {
+                                lastKnownLocation = { lat: pos.coords.latitude, lon: pos.coords.longitude, timestamp: Date.now() };
+                            }
+                        })
+                        .catch(() => {});
+                }
             }
 
             if (!userLocation) {
