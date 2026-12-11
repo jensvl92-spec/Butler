@@ -9,6 +9,13 @@
 export type AIProvider = 'gemini' | 'openrouter';
 export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
 export type ModelTier = 'fast_interactive' | 'high_accuracy' | 'lite_fast' | 'deep_reasoning';
+export type QueryComplexityTier = 'fast' | 'smart' | 'deep';
+
+export interface QueryComplexityClassification {
+    tier: QueryComplexityTier;
+    suggestedEffort: 'low' | 'medium' | 'high';
+    reason: string;
+}
 
 export const GOOGLE_GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 export const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
@@ -25,28 +32,34 @@ export interface ModelPreset {
 
 export const GEMINI_MODEL_PRESETS: ModelPreset[] = [
     {
-        id: 'gemini-3.8-flash',
-        label: 'Gemini 3.8 Flash (Aanbevolen — Snel & Betrouwbaar)',
+        id: 'gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash-Lite (Aanbevolen — Adaptief & Ultrasnel)',
+        tier: 'lite_fast',
+        description: 'Sub-seconde spraak & basisacties; schakelt in Auto-modus zelf op naar Flash / Gemini 4 Hydrogen bij complexe vragen.'
+    },
+    {
+        id: 'gemini-3.5-flash',
+        label: 'Gemini 3.5 Flash (Snel & Extra Slim)',
         tier: 'fast_interactive',
-        description: 'Beste balans tussen snelheid, slimme tool-calling en kosten ($0.75/$3.75 per 1M).'
+        description: 'Sterke balans tussen ~1,2s reactietijd, slimme tool-calling en goede schrijfkwaliteit.'
+    },
+    {
+        id: 'gemini-3.6-flash',
+        label: 'Gemini 3.6 Flash (Hoogwaardige Allrounder)',
+        tier: 'fast_interactive',
+        description: 'Slimme allround Flash-versie voor rijke samenvattingen, grafieken en meerdere tools.'
     },
     {
         id: 'gemini-4-hydrogen',
         label: 'Gemini 4 Hydrogen (Hoogste Precisie & Logica)',
         tier: 'high_accuracy',
-        description: '5x minder hallucinaties, ideaal voor complexe taken en dagelijkse assistentie.'
+        description: 'Frontier nauwkeurigheid (~2s op medium), ideaal voor complexe automatiseringen en analyses.'
     },
     {
-        id: 'gemini-3.5-flash-lite',
-        label: 'Gemini 3.5 Flash-Lite (Ultrasnel & Goedkoopst)',
-        tier: 'lite_fast',
-        description: 'Laagste latency voor snelle spraakcommando\'s en basisbediening.'
-    },
-    {
-        id: 'gemini-4-argon',
-        label: 'Gemini 4 Argon (Diepe Redenering)',
-        tier: 'deep_reasoning',
-        description: 'Sterk reasoning-model voor complexe automatiseringen en analyses.'
+        id: 'gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash (Alternatief)',
+        tier: 'fast_interactive',
+        description: 'Nieuwere Flash-variant met automatische failover wanneer Google-servers druk zijn.'
     },
     {
         id: 'gemini-flash-latest',
@@ -58,10 +71,16 @@ export const GEMINI_MODEL_PRESETS: ModelPreset[] = [
 
 export const OPENROUTER_MODEL_PRESETS: ModelPreset[] = [
     {
-        id: 'google/gemini-3.8-flash',
-        label: 'Gemini 3.8 Flash (Aanbevolen — Snel & Betrouwbaar)',
+        id: 'google/gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash-Lite (Aanbevolen — Adaptief & Ultrasnel)',
+        tier: 'lite_fast',
+        description: 'Minimale latency en kosten; escaleert in Auto-modus naar Flash / Gemini 4 Hydrogen bij complexe taken.'
+    },
+    {
+        id: 'google/gemini-3.5-flash',
+        label: 'Gemini 3.5 Flash (Snel & Extra Slim)',
         tier: 'fast_interactive',
-        description: 'Snel, betrouwbaar agent-model via OpenRouter met Auto Exacto tool routing.'
+        description: 'Snel, betrouwbaar agent-model via OpenRouter met sterke tool-calling.'
     },
     {
         id: 'google/gemini-4-hydrogen',
@@ -70,16 +89,10 @@ export const OPENROUTER_MODEL_PRESETS: ModelPreset[] = [
         description: 'Hoogste tool-call betrouwbaarheid en sterkste dagelijkse logica.'
     },
     {
-        id: 'google/gemini-3.5-flash-lite',
-        label: 'Gemini 3.5 Flash-Lite (Ultrasnel & Goedkoopst)',
-        tier: 'lite_fast',
-        description: 'Minimale latency en kosten via OpenRouter.'
-    },
-    {
-        id: 'google/gemini-4-argon',
-        label: 'Gemini 4 Argon (Diepe Redenering)',
-        tier: 'deep_reasoning',
-        description: 'Frontier reasoning-model voor complexe analyses en automatiseringen.'
+        id: 'google/gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash (Alternatief)',
+        tier: 'fast_interactive',
+        description: 'Snel agent-model via OpenRouter met Auto Exacto tool routing.'
     },
     {
         id: 'anthropic/claude-sonnet-4.6',
@@ -90,32 +103,300 @@ export const OPENROUTER_MODEL_PRESETS: ModelPreset[] = [
 ];
 
 /**
+ * Identifies heavy frontier/reasoning models that legitimately need generous thinking time.
+ */
+export function isHeavyReasoningModel(model: string): boolean {
+    const lower = (model || '').toLowerCase();
+    return (
+        lower.includes('hydrogen') ||
+        lower.includes('argon') ||
+        lower.includes('carbon') ||
+        lower.includes('neon') ||
+        lower.includes('-pro') ||
+        lower.includes('claude') ||
+        lower.includes('opus') ||
+        lower.includes('sonnet') ||
+        /\b(o1|o3|o4|r1|reasoning|thinking)\b/.test(lower)
+    );
+}
+
+/**
+ * Identifies ultra-fast Flash-Lite models.
+ */
+export function isFlashLiteModel(model: string): boolean {
+    return (model || '').toLowerCase().includes('flash-lite');
+}
+
+/**
+ * SOTA Zero-Latency Local Complexity Classifier (<1ms, 0 extra tokens).
+ * Classifies each request into:
+ * - 'fast'  -> everyday single-step smart-home / phone / lookup commands (Flash-Lite, <1s)
+ * - 'smart' -> vision/attachments, emails/docs/sheets, graphs, recipes, multi-domain workflows (Full Flash, ~1.3s)
+ * - 'deep'  -> complex HA YAML automations, energy/math optimization, coding, deep multi-factor analysis (Gemini 4 Hydrogen, ~2-8s)
+ */
+export function classifyQueryComplexity(params: {
+    userMessage: string;
+    recentHistory?: Array<{ role: string; content: string }>;
+    hasAttachments?: boolean;
+    settingsAssistantMode?: boolean;
+}): QueryComplexityClassification {
+    const rawMsg = (params.userMessage || '').trim();
+    const lower = rawMsg.toLowerCase();
+    const hasAttachments = Boolean(params.hasAttachments);
+
+    // 1. DEEP tier — explicit heavy reasoning, automation authoring, optimization, math/coding, deep analysis
+    const deepPatterns: Array<{ re: RegExp; reason: string; high?: boolean }> = [
+        {
+            re: /\b(maak|bouw|schrijf|ontwerp|genereer|verbeter)\b.{0,45}\b(automatisering|automation|yaml|script|blueprint)\b/i,
+            reason: 'Home Assistant automatisering/YAML',
+            high: true
+        },
+        {
+            re: /\b(optimaliseer|optimalisatie|laadschema|energiecontract|terugverdientijd|simulatie|algoritme|strategie|kosten-?baten)\b/i,
+            reason: 'complexe optimalisatie of berekening',
+            high: true
+        },
+        {
+            re: /\b(diepgaand|grondig|uitgebreide\s+analyse|stap\s+voor\s+stap\s+analyseren|analyseer\s+alle|voor-?\s*en\s+nadelen)\b/i,
+            reason: 'diepgaande analyse gevraagd',
+            high: true
+        },
+        {
+            re: /\b(programme?er|codeer|debug|refactor|typescript|python|javascript|sql|regex|jinja2?|template\s+sensor)\b/i,
+            reason: 'code of technische logica',
+            high: false
+        },
+        {
+            re: /\b(bereken|vergelijk)\b.{0,60}\b(en|met|tegenover|verschil|bespaar|besparing|kwh|euro|procent|%)\b/i,
+            reason: 'berekening of vergelijking',
+            high: false
+        }
+    ];
+
+    for (const p of deepPatterns) {
+        if (p.re.test(lower)) {
+            return {
+                tier: 'deep',
+                suggestedEffort: p.high ? 'high' : 'medium',
+                reason: p.reason
+            };
+        }
+    }
+
+    // Long multi-clause analytical request
+    if (rawMsg.length >= 210 && /\b(waarom|hoezo|advies|analyseer|vergelijk|plan|schema|verband|correlatie|conclusie)\b/i.test(lower)) {
+        return {
+            tier: 'deep',
+            suggestedEffort: 'medium',
+            reason: 'lange analytische meerstaps-vraag'
+        };
+    }
+
+    // 2. SMART tier — multimodal vision/PDF, drafting emails/docs/sheets, graphs, recipes, settings coaching, or 2+ combined domains
+    if (hasAttachments) {
+        return {
+            tier: 'smart',
+            suggestedEffort: 'medium',
+            reason: 'foto/document-analyse (multimodaal)'
+        };
+    }
+
+    if (params.settingsAssistantMode) {
+        return {
+            tier: 'smart',
+            suggestedEffort: 'low',
+            reason: 'Butler instellingen-coach'
+        };
+    }
+
+    const smartPatterns: Array<{ re: RegExp; reason: string; effort?: 'low' | 'medium' }> = [
+        {
+            re: /\b(schrijf|stel\s+op|opstellen|beantwoord|verstuur|formuleer)\b.{0,40}\b(mail|e-?mail|bericht|whatsapp|brief|document|doc|tekst|samenvatting)\b/i,
+            reason: 'tekst of e-mail opstellen',
+            effort: 'medium'
+        },
+        {
+            re: /\b(grafiek|chart|plot|curve|spreadsheet|google\s+sheets?|google\s+docs?|formule|statistiek|anomalie|gewoonte)\b/i,
+            reason: 'grafiek, document of data-analyse',
+            effort: 'low'
+        },
+        {
+            re: /\b(recept|kook|koken|weekmenu|maaltijdplan|boodschappenlijst\s+voor)\b/i,
+            reason: 'recept of maaltijdplanning',
+            effort: 'low'
+        },
+        {
+            re: /\b(vat\s+samen|samenvatten|samenvatting|overzicht\s+van\s+(mijn|alle)|briefing|ochtendbriefing|avondbriefing)\b/i,
+            reason: 'samenvatting of briefing',
+            effort: 'low'
+        }
+    ];
+
+    for (const p of smartPatterns) {
+        if (p.re.test(lower)) {
+            return {
+                tier: 'smart',
+                suggestedEffort: p.effort || 'low',
+                reason: p.reason
+            };
+        }
+    }
+
+    // Multi-domain detection (combining 2+ distinct areas in one prompt -> upgrade to full Flash!)
+    const domainHits = [
+        /\b(licht|lamp|thermostaat|verwarm|rolluik|wasmachine|droogkast|camera|sensor|home\s+assistant)\b/i,
+        /\b(stroom|stroomprijs|energie|epex|zonnepanelen|batterij|laadpaal|gas)\b/i,
+        /\b(agenda|afspraak|kalender|meeting|planning|morgen|deze\s+week)\b/i,
+        /\b(mail|gmail|e-?mail|inbox|melding|notificatie|whatsapp)\b/i,
+        /\b(weer|regen|temperatuur|wind|zon|voorspelling)\b/i,
+        /\b(route|navigatie|rijtijd|file|verkeer|vertrekken)\b/i,
+        /\b(boodschappen|todo|lijstje|doc|sheet|factuur)\b/i
+    ].reduce((acc, re) => acc + (re.test(lower) ? 1 : 0), 0);
+
+    if (domainHits >= 2) {
+        return {
+            tier: 'smart',
+            suggestedEffort: 'low',
+            reason: `combinatie van ${domainHits} domeinen`
+        };
+    }
+
+    if (rawMsg.length >= 110 && /\b(en\s+daarna|rekening\s+houdend|op\s+basis\s+van|vergelijk|uitleg|waarom|advies)\b/i.test(lower)) {
+        return {
+            tier: 'smart',
+            suggestedEffort: 'low',
+            reason: 'genuanceerde meervoudige instructie'
+        };
+    }
+
+    // 3. FAST tier — default snappy everyday assistant experience (<1s)
+    return {
+        tier: 'fast',
+        suggestedEffort: 'low',
+        reason: 'snelle dagelijkse interactie'
+    };
+}
+
+/**
  * Automatic failover chains so Butler never breaks when a model retires or is rate-limited.
+ * Ordered using live latency & availability benchmarks.
  */
 export function getFailoverModels(primaryModel: string, provider: AIProvider): string[] {
-    // Prioritize live sub-second Gemini Flash-Lite / Flash models with instant failover
     const baseChain = provider === 'gemini'
-        ? ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-4-hydrogen']
-        : ['google/gemini-3.5-flash-lite', 'google/gemini-3.8-flash', 'google/gemini-4-hydrogen'];
+        ? ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-4-hydrogen']
+        : ['google/gemini-3.5-flash-lite', 'google/gemini-3.5-flash', 'google/gemini-4-hydrogen', 'google/gemini-3.8-flash'];
 
     const ordered = [primaryModel, ...baseChain.filter(m => m !== primaryModel)];
     return Array.from(new Set(ordered));
 }
 
 /**
+ * SOTA Adaptive 2/3-Tier Model Chain selector.
+ * - If user explicitly chose a non-auto effort OR pinned a heavy frontier model (Hydrogen/Claude/Pro),
+ *   respect their explicit primary model first.
+ * - In 'auto' mode on a fast default model, automatically routes:
+ *   - 'fast'  -> sub-second Flash-Lite
+ *   - 'smart' -> full-intelligence Flash (~1.2-1.5s)
+ *   - 'deep'  -> Gemini 4 Hydrogen frontier precision (~2-8s) with Flash failover
+ */
+export function getAdaptiveModelChain(
+    primaryModel: string,
+    provider: AIProvider,
+    tier: QueryComplexityTier,
+    reasoningEffort: ReasoningEffort
+): string[] {
+    // Respect explicit heavy model or explicit manual effort override
+    if (reasoningEffort !== 'auto' || isHeavyReasoningModel(primaryModel)) {
+        return getFailoverModels(primaryModel, provider);
+    }
+
+    if (provider === 'gemini') {
+        if (tier === 'deep') {
+            return Array.from(new Set([
+                'gemini-4-hydrogen',
+                'gemini-3.6-flash',
+                'gemini-3.5-flash',
+                'gemini-3-flash-preview',
+                primaryModel,
+                'gemini-3.5-flash-lite'
+            ]));
+        }
+        if (tier === 'smart') {
+            return Array.from(new Set([
+                'gemini-3.5-flash',
+                'gemini-3.6-flash',
+                'gemini-3-flash-preview',
+                'gemini-4-hydrogen',
+                primaryModel,
+                'gemini-3.5-flash-lite'
+            ]));
+        }
+        return getFailoverModels(primaryModel, provider);
+    }
+
+    // OpenRouter adaptive chains
+    if (tier === 'deep') {
+        return Array.from(new Set([
+            'google/gemini-4-hydrogen',
+            'google/gemini-3.5-flash',
+            'google/gemini-3.8-flash',
+            primaryModel,
+            'google/gemini-3.5-flash-lite'
+        ]));
+    }
+    if (tier === 'smart') {
+        return Array.from(new Set([
+            'google/gemini-3.5-flash',
+            'google/gemini-4-hydrogen',
+            'google/gemini-3.8-flash',
+            primaryModel,
+            'google/gemini-3.5-flash-lite'
+        ]));
+    }
+    return getFailoverModels(primaryModel, provider);
+}
+
+/**
+ * Adaptive socket read timeout so fast turns fail over quickly (~8s),
+ * while complex/multimodal/deep reasoning turns NEVER get prematurely killed!
+ */
+export function getAdaptiveTimeoutMs(params: {
+    model: string;
+    effort: 'low' | 'medium' | 'high';
+    tier: QueryComplexityTier;
+    hasAttachments: boolean;
+    isLastCandidate: boolean;
+}): number {
+    const heavy = isHeavyReasoningModel(params.model);
+    const lite = isFlashLiteModel(params.model);
+
+    // Deep reasoning or explicit high effort -> generous thinking window (45s primary / 60s last)
+    if (params.effort === 'high' || params.tier === 'deep' || heavy) {
+        return params.isLastCandidate ? 60000 : 45000;
+    }
+
+    // Smart interactive, medium effort, multimodal vision/PDF, or full Flash -> balanced 18s / 30s
+    if (params.effort === 'medium' || params.tier === 'smart' || params.hasAttachments || !lite) {
+        return params.isLastCandidate ? 30000 : 18000;
+    }
+
+    // Fast interactive Flash-Lite turn -> snappy 8s failover / 20s final backup
+    return params.isLastCandidate ? 20000 : 8000;
+}
+
+/**
  * Escalation model chains for Self-Escalating Adaptive Reasoning (`consult_deep_reasoner`).
- * - 'medium' -> Gemini 4 Hydrogen (high accuracy, 5x fewer hallucinations, balanced latency)
- * - 'high'   -> Gemini 4 Argon (frontier deep reasoning for complex logic, YAML, planning, coding)
+ * Prioritizes verified live frontier models (`gemini-4-hydrogen` first; `gemini-4-argon` only as late fallback).
  */
 export function getEscalationModels(depth: 'medium' | 'high', provider: AIProvider): string[] {
     if (depth === 'high') {
         return provider === 'gemini'
-            ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.8-flash']
-            : ['google/gemini-4-argon', 'google/gemini-4-hydrogen', 'google/gemini-3.8-flash'];
+            ? ['gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-4-argon']
+            : ['google/gemini-4-hydrogen', 'google/gemini-3.5-flash', 'google/gemini-4-argon', 'google/gemini-3.8-flash'];
     }
     return provider === 'gemini'
-        ? ['gemini-4-hydrogen', 'gemini-4-argon', 'gemini-3.8-flash']
-        : ['google/gemini-4-hydrogen', 'google/gemini-4-argon', 'google/gemini-3.8-flash'];
+        ? ['gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview']
+        : ['google/gemini-4-hydrogen', 'google/gemini-3.5-flash', 'google/gemini-3.8-flash'];
 }
 
 /**
@@ -154,16 +435,16 @@ export function sanitizeModelId(raw: string | undefined | null, provider: AIProv
     // 7. Auto-migrate known retired/broken legacy slugs seamlessly
     const bareLower = clean.replace(/^google\//i, '').toLowerCase();
     const retiredMigrations: Record<string, string> = {
-        'gemini-2.0-flash': 'gemini-3.8-flash',
-        'gemini-2.0-flash-exp': 'gemini-3.8-flash',
+        'gemini-2.0-flash': 'gemini-3.5-flash',
+        'gemini-2.0-flash-exp': 'gemini-3.5-flash',
         'gemini-2.0-flash-lite': 'gemini-3.5-flash-lite',
-        'gemini-2.5-flash': 'gemini-3.8-flash',
-        'gemini-2.5-pro': 'gemini-3.8-flash',
-        'gemini-3.0-flash': 'gemini-3-flash-preview',
+        'gemini-2.5-flash': 'gemini-3.5-flash',
+        'gemini-2.5-pro': 'gemini-4-hydrogen',
+        'gemini-3.0-flash': 'gemini-3.5-flash',
         'gemini-3-flash': 'gemini-3-flash-preview',
         'gemini-3-flash-lite': 'gemini-3.5-flash-lite',
-        'gemini-3.1-pro': 'gemini-4-argon',
-        'gemini-3.1-pro-preview': 'gemini-4-argon'
+        'gemini-3.1-pro': 'gemini-4-hydrogen',
+        'gemini-3.1-pro-preview': 'gemini-4-hydrogen'
     };
 
     if (retiredMigrations[bareLower]) {

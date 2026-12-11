@@ -525,7 +525,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.12.2</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.12.3</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
@@ -905,21 +905,21 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                             }}
                         >
                             <option value="auto" style={{ background: '#1a1a24', color: '#ffffff' }}>
-                                ✨ Automatisch / Adaptief (Aanbevolen — snel op Flash, escaleert zelf naar Hydrogen/Argon)
+                                ✨ Automatisch / Adaptief (Aanbevolen — 3-laags: Lokaal → Flash-Lite → Flash / Hydrogen)
                             </option>
                             <option value="low" style={{ background: '#1a1a24', color: '#ffffff' }}>
                                 ⚡ Altijd Laag (Snelste spraak & smart home acties)
                             </option>
                             <option value="medium" style={{ background: '#1a1a24', color: '#ffffff' }}>
-                                ⚖️ Altijd Gemiddeld (Extra nauwkeurig voor analyses & planning)
+                                ⚖️ Altijd Gemiddeld (Extra nauwkeurig met ruimere denktijd)
                             </option>
                             <option value="high" style={{ background: '#1a1a24', color: '#ffffff' }}>
-                                🧠 Altijd Hoog (Maximaal redeneren bij elke vraag)
+                                🧠 Altijd Hoog (Maximaal redeneren, tot 60s denktijd)
                             </option>
                         </select>
                         {reasoningEffort === 'auto' && (
                             <p style={{ margin: '5px 0 0 0', fontSize: '0.72rem', color: 'var(--text-secondary, #9ca3af)', lineHeight: '1.35' }}>
-                                Butler beantwoordt dagelijkse commando&apos;s razendsnel op <strong>low</strong> en schakelt bij complexe vragen, planning of automatiseringen zelf op naar <strong>Gemini 4 Hydrogen (medium)</strong> of <strong>Gemini 4 Argon (high)</strong>.
+                                <strong>3-laags SOTA routing:</strong> snelle vragen gaan via <strong>Flash-Lite (&lt;1s)</strong>, foto&apos;s/mails/grafieken/meerdere domeinen schakelen zelf op naar <strong>Gemini 3.5/3.6 Flash (~1,3s)</strong> en complexe automatiseringen of berekeningen naar <strong>Gemini 4 Hydrogen</strong> met adaptieve denktijd (tot 60s).
                             </p>
                         )}
                     </div>

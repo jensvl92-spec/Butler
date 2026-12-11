@@ -36,9 +36,15 @@ import {
     DEFAULT_OPENROUTER_MODEL,
     GOOGLE_GEMINI_API_URL,
     OPENROUTER_API_URL,
+    QueryComplexityTier,
     sanitizeModelId,
     resolveAIConfig,
     getEscalationModels,
+    classifyQueryComplexity,
+    getAdaptiveModelChain,
+    getAdaptiveTimeoutMs,
+    isHeavyReasoningModel,
+    isFlashLiteModel,
     supportsTemperatureParam,
     supportsReasoningEffort
 } from './modelRegistry';
@@ -2383,7 +2389,12 @@ async function executeDeepReasonerTool(
     const task = (args.task || '').trim();
     if (!task) return { error: 'Geen taak opgegeven voor deep reasoner.' };
 
-    const candidates = getEscalationModels(depth, config.provider);
+    const rawCandidates = getEscalationModels(depth, config.provider);
+    // Prioritize healthy models while never dropping fallbacks completely
+    const candidates = [
+        ...rawCandidates.filter(m => !isModelDegraded(m)),
+        ...rawCandidates.filter(m => isModelDegraded(m))
+    ];
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${config.apiKey}`
@@ -2428,15 +2439,41 @@ Lever een foutloos, grondig doordacht en direct bruikbaar resultaat in taal: ${l
         }
 
         try {
-            log(`🧠 Escalating to ${candidateModel} (depth: ${depth})...`);
-            const res = await fetchWithTimeout(config.endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(body)
-            }, 60000);
+            log(`🧠 Escalating to ${candidateModel} (depth: ${depth}, timeout: 60s)...`);
+            let httpStatus = 0;
+            let data: any = null;
+            let errText = '';
 
-            if (res.ok) {
-                const data = await res.json();
+            if (Capacitor.isNativePlatform()) {
+                const capRes = await CapacitorHttp.post({
+                    url: config.endpoint,
+                    headers,
+                    data: body,
+                    connectTimeout: 8000,
+                    readTimeout: 60000
+                });
+                httpStatus = capRes.status;
+                if (httpStatus >= 200 && httpStatus < 300) {
+                    data = typeof capRes.data === 'string' ? JSON.parse(capRes.data) : capRes.data;
+                } else {
+                    errText = typeof capRes.data === 'string' ? capRes.data : JSON.stringify(capRes.data || '');
+                }
+            } else {
+                const res = await fetchWithTimeout(config.endpoint, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify(body)
+                }, 60000);
+                httpStatus = res.status;
+                if (res.ok) {
+                    data = await res.json();
+                } else {
+                    errText = await res.text().catch(() => '');
+                }
+            }
+
+            if (httpStatus >= 200 && httpStatus < 300) {
+                clearModelDegraded(candidateModel);
                 const answer = data?.choices?.[0]?.message?.content?.trim();
                 if (answer) {
                     const elapsed = Date.now() - started;
@@ -2445,21 +2482,32 @@ Lever een foutloos, grondig doordacht en direct bruikbaar resultaat in taal: ${l
                 }
                 lastError = `Leeg antwoord van ${candidateModel}`;
             } else {
-                const errText = await res.text().catch(() => '');
-                lastError = `${candidateModel} (${res.status}): ${errText.slice(0, 200)}`;
-                if (res.status === 401 || res.status === 403) break;
+                lastError = `${candidateModel} (${httpStatus}): ${errText.slice(0, 200)}`;
+                if (httpStatus === 401 || httpStatus === 403) break;
+                // Only blacklist hard endpoint/server errors — NEVER slow reasoning!
+                if (httpStatus === 404) {
+                    markModelDegraded(candidateModel, MODEL_404_COOLDOWN_MS);
+                } else if (httpStatus === 429 || httpStatus >= 500) {
+                    markModelDegraded(candidateModel, MODEL_COOLDOWN_MS);
+                }
             }
         } catch (err: any) {
-            lastError = err?.name === 'AbortError' ? `Timeout (60s) op ${candidateModel}` : (err?.message || String(err));
+            const rawMsg = String(err?.message || err || '');
+            const isTimeout = err?.name === 'AbortError' || /timeout|timed out/i.test(rawMsg);
+            lastError = isTimeout ? `Timeout (60s) op ${candidateModel}` : rawMsg;
+            // Do NOT trip circuit breaker on a deep-thinking read timeout!
         }
     }
 
     return { error: `Deep Reasoner escalatie mislukt: ${lastError}` };
 }
 
-// In-memory Model Health Circuit Breaker (avoids repeating 10-35s timeouts on an overloaded model across turns!)
+// Smart Context-Aware Model Health Circuit Breaker:
+// - Trips on hard HTTP errors (404 -> 30m, 429/5xx -> 5m) and fast-turn / TCP connect timeouts.
+// - NEVER falsely trips when a model legitimately thinks longer on medium/high effort, deep/smart turns, or vision/PDF!
 const DEGRADED_MODEL_UNTIL = new Map<string, number>();
 const MODEL_COOLDOWN_MS = 5 * 60 * 1000;
+const MODEL_404_COOLDOWN_MS = 30 * 60 * 1000;
 
 function isModelDegraded(modelId: string): boolean {
     const until = DEGRADED_MODEL_UNTIL.get(modelId);
@@ -2471,8 +2519,12 @@ function isModelDegraded(modelId: string): boolean {
     return true;
 }
 
-function markModelDegraded(modelId: string) {
-    DEGRADED_MODEL_UNTIL.set(modelId, Date.now() + MODEL_COOLDOWN_MS);
+function markModelDegraded(modelId: string, cooldownMs: number = MODEL_COOLDOWN_MS) {
+    DEGRADED_MODEL_UNTIL.set(modelId, Date.now() + cooldownMs);
+}
+
+function clearModelDegraded(modelId: string) {
+    DEGRADED_MODEL_UNTIL.delete(modelId);
 }
 
 /**
@@ -2543,10 +2595,10 @@ function selectRelevantTools(
         selectedNames.add('set_timer_or_alarm');
     }
 
-    // 6. Adaptive Deep Reasoner (only on complex analytical/planning/automation/coding queries)
+    // 6. Adaptive Deep Reasoner (available on smart/deep turns or analytical queries unless already running high effort)
     if (
         reasoningEffort !== 'high' &&
-        (combined.length > 90 || /\b(analyseer|vergelijk|bereken|plan|optimaliseer|automatisering|yaml|waarom|uitleg|code|advies|strategie|schema)\b/i.test(combined))
+        (hasAttachments || combined.length > 90 || /\b(analyseer|vergelijk|bereken|plan|optimaliseer|automatisering|yaml|waarom|uitleg|code|advies|strategie|schema)\b/i.test(combined))
     ) {
         selectedNames.add('consult_deep_reasoner');
     }
@@ -2555,12 +2607,20 @@ function selectRelevantTools(
     return includeSettingsTools ? [...filtered, ...BUTLER_SETTINGS_TOOLS] : filtered;
 }
 
+interface LLMCallContext {
+    tier: QueryComplexityTier;
+    effectiveEffort: 'low' | 'medium' | 'high';
+    candidateModels: string[];
+    hasVisionContent: boolean;
+}
+
 async function callLLMWithFailover(
     config: AIResolvedConfig,
     messages: any[],
     includeTools: boolean,
     log: (msg: string) => void,
-    activeToolsOverride?: any[]
+    activeToolsOverride?: any[],
+    callContext?: LLMCallContext
 ): Promise<{ data: any; usedModel: string }> {
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -2571,25 +2631,31 @@ async function callLLMWithFailover(
         headers['X-Title'] = 'Butler AI App';
     }
 
-    // In 'auto' adaptive mode, fast turns run at 'low' effort and only escalate via `consult_deep_reasoner`.
+    const tier: QueryComplexityTier = callContext?.tier || 'fast';
     const effectiveEffort: 'low' | 'medium' | 'high' =
-        config.reasoningEffort === 'auto' ? 'low' : config.reasoningEffort;
+        callContext?.effectiveEffort || (config.reasoningEffort === 'auto' ? 'low' : config.reasoningEffort);
+    const hasVisionContent = Boolean(callContext?.hasVisionContent);
 
     const activeTools = activeToolsOverride || ORCHESTRATOR_TOOLS;
+    const baseCandidates = (callContext?.candidateModels && callContext.candidateModels.length > 0)
+        ? callContext.candidateModels
+        : config.fallbackModels;
 
-    // Order healthy models FIRST; recently timed-out / 503 models move to the back for 5 minutes!
-    const healthy = config.fallbackModels.filter(m => !isModelDegraded(m));
-    const degraded = config.fallbackModels.filter(m => isModelDegraded(m));
+    // Order healthy models FIRST; hard-degraded models (404/429/5xx/fast-timeout) move to the back temporarily!
+    const healthy = baseCandidates.filter(m => !isModelDegraded(m));
+    const degraded = baseCandidates.filter(m => isModelDegraded(m));
     const candidates = [...healthy, ...degraded];
     let lastError = 'Onbekende LLM API fout';
 
     for (let i = 0; i < candidates.length; i++) {
         const candidateModel = candidates[i];
         const isLastCandidate = i === candidates.length - 1;
+        const isDeepTurn = tier === 'deep' || effectiveEffort === 'high' || isHeavyReasoningModel(candidateModel);
         const body: Record<string, any> = {
             model: candidateModel,
             messages,
-            max_tokens: 4096
+            // Give deep/high reasoning models ample token headroom so hidden thinking tokens never starve visible output!
+            max_tokens: isDeepTurn ? 8192 : 4096
         };
 
         if (includeTools && activeTools.length > 0) {
@@ -2597,13 +2663,13 @@ async function callLLMWithFailover(
             body.tool_choice = 'auto';
         }
 
-        // Gemini 3.6+/3.8/4.x deprecate temperature and use reasoning_effort instead!
+        // Gemini 3.5+/3.6+/3.8/4.x deprecate temperature and use reasoning_effort instead!
         if (supportsTemperatureParam(candidateModel)) {
             body.temperature = 0.3;
         }
-        // Omit reasoning_effort on ultra-fast flash-lite in auto/low mode -> cuts ~400ms latency!
-        const isFlashLite = candidateModel.toLowerCase().includes('flash-lite');
-        if (supportsReasoningEffort(candidateModel) && !(isFlashLite && effectiveEffort === 'low')) {
+        // Omit reasoning_effort on ultra-fast flash-lite in low mode -> cuts ~400ms latency!
+        const isLite = isFlashLiteModel(candidateModel);
+        if (supportsReasoningEffort(candidateModel) && !(isLite && effectiveEffort === 'low')) {
             body.reasoning_effort = effectiveEffort;
         }
 
@@ -2612,8 +2678,14 @@ async function callLLMWithFailover(
             body.models = candidates;
         }
 
-        // Fast interactive failover timeout (7.5s on primary when backups exist, 20s on final backup)
-        const timeoutMs = isLastCandidate ? 20000 : 7500;
+        // SOTA Adaptive Timeout: snappy 8s for fast Flash-Lite, 18-30s for smart/vision/Flash, 45-60s for deep/high/Hydrogen!
+        const timeoutMs = getAdaptiveTimeoutMs({
+            model: candidateModel,
+            effort: effectiveEffort,
+            tier,
+            hasAttachments: hasVisionContent,
+            isLastCandidate
+        });
 
         try {
             const startedMs = Date.now();
@@ -2627,7 +2699,7 @@ async function callLLMWithFailover(
                     url: config.endpoint,
                     headers,
                     data: body,
-                    connectTimeout: 5000,
+                    connectTimeout: 6000,
                     readTimeout: timeoutMs
                 });
                 httpStatus = capRes.status;
@@ -2651,8 +2723,9 @@ async function callLLMWithFailover(
             }
 
             if (httpStatus >= 200 && httpStatus < 300) {
+                clearModelDegraded(candidateModel);
                 if (data?.choices?.[0]?.message) {
-                    log(`⚡ ${candidateModel} antwoordde in ${Date.now() - startedMs}ms`);
+                    log(`⚡ ${candidateModel} [${tier}/${effectiveEffort}] antwoordde in ${Date.now() - startedMs}ms`);
                     return { data, usedModel: candidateModel };
                 }
                 lastError = `Leeg of ongeldig API-antwoord van ${candidateModel}: ${JSON.stringify(data).slice(0, 200)}`;
@@ -2663,22 +2736,35 @@ async function callLLMWithFailover(
                 if (httpStatus === 401 || httpStatus === 403) {
                     throw new Error(lastError);
                 }
-                if (httpStatus === 429 || httpStatus >= 500 || httpStatus === 404) {
-                    markModelDegraded(candidateModel);
+                if (httpStatus === 404) {
+                    markModelDegraded(candidateModel, MODEL_404_COOLDOWN_MS);
+                } else if (httpStatus === 429 || httpStatus >= 500) {
+                    markModelDegraded(candidateModel, MODEL_COOLDOWN_MS);
                 }
             }
         } catch (err: any) {
             const rawMsg = String(err?.message || err || '');
             const isTimeout = err?.name === 'AbortError' || /timeout|timed out/i.test(rawMsg);
+            const isConnectTimeout = /connect\s*timed?\s*out|failed\s+to\s+connect|unable\s+to\s+resolve/i.test(rawMsg);
             const msg = isTimeout ? `Timeout (${Math.round(timeoutMs / 1000)}s) bij ${candidateModel}` : rawMsg;
             lastError = msg;
             if (msg.includes('(401)') || msg.includes('(403)')) {
                 throw err;
             }
-            if (isTimeout) {
-                markModelDegraded(candidateModel);
+            // Context-aware circuit breaker: ONLY blacklist on connect failures or fast-interactive timeouts.
+            // NEVER penalize a model for taking longer during legitimate deep/smart/medium/high/vision thinking!
+            const isFastSimpleTurn =
+                tier === 'fast' &&
+                effectiveEffort === 'low' &&
+                !hasVisionContent &&
+                !isHeavyReasoningModel(candidateModel);
+
+            if (isConnectTimeout || (isTimeout && isFastSimpleTurn)) {
+                markModelDegraded(candidateModel, MODEL_COOLDOWN_MS);
+                log(`⚠️ Failover + circuit breaker (5m) voor ${candidateModel}: ${msg}`);
+            } else {
+                log(`⚠️ Eenmalige failover zonder circuit breaker voor ${candidateModel}: ${msg}`);
             }
-            log(`⚠️ Failover trigger na fout op ${candidateModel}: ${msg}`);
         }
     }
 
@@ -2693,12 +2779,42 @@ export async function runClientReActOrchestrator(
         throw new Error('NO_API_KEY');
     }
 
+    const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const includeSettingsTools = shouldLoadSettingsTools(
         options.userMessage,
         options.recentHistory,
         Boolean(options.settingsAssistantMode)
     );
-    const activeTools = selectRelevantTools(options, includeSettingsTools, config.reasoningEffort);
+
+    // SOTA Zero-Latency Complexity Router: classifies query into fast / smart / deep (<1ms)
+    const complexity = classifyQueryComplexity({
+        userMessage: options.userMessage,
+        recentHistory: options.recentHistory,
+        hasAttachments,
+        settingsAssistantMode: Boolean(options.settingsAssistantMode)
+    });
+
+    const effectiveEffort: 'low' | 'medium' | 'high' =
+        config.reasoningEffort === 'auto'
+            ? complexity.suggestedEffort
+            : config.reasoningEffort;
+
+    let activeTier: QueryComplexityTier =
+        config.reasoningEffort === 'high'
+            ? 'deep'
+            : config.reasoningEffort === 'medium' && complexity.tier === 'fast'
+                ? 'smart'
+                : complexity.tier;
+
+    let adaptiveCandidates = getAdaptiveModelChain(
+        config.model,
+        config.provider,
+        activeTier,
+        config.reasoningEffort
+    );
+    let hasVisionInConversation = hasAttachments;
+
+    const activeTools = selectRelevantTools(options, includeSettingsTools, effectiveEffort);
     const systemPrompt = buildSystemPrompt(options, includeSettingsTools);
 
     // Ensure alternating clean message history (no consecutive duplicate roles or empty messages)
@@ -2712,7 +2828,6 @@ export async function runClientReActOrchestrator(
             messages.push({ role, content: h.content });
         }
     }
-    const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     if (hasAttachments) {
         const parts: any[] = [
             { type: 'text', text: options.userMessage || 'Analyseer deze bijlage en vertel kort wat je ziet.' }
@@ -2739,7 +2854,9 @@ export async function runClientReActOrchestrator(
         logger.info(`[ClientOrchestrator] ${msg}`);
     };
 
-    log(`🚀 ReAct v2 started [${config.provider.toUpperCase()}] Primary: ${config.model} (effort: ${config.reasoningEffort})`);
+    log(
+        `🚀 ReAct v2 [${config.provider.toUpperCase()}] Tier: ${activeTier.toUpperCase()} (${complexity.reason}) → ${adaptiveCandidates[0]} (effort: ${effectiveEffort}, tools: ${activeTools.length})`
+    );
 
     const MAX_TURNS = 5;
     let turn = 0;
@@ -2749,8 +2866,20 @@ export async function runClientReActOrchestrator(
         turn++;
         log(`🔄 Turn ${turn}/${MAX_TURNS}...`);
 
-        const { data, usedModel } = await callLLMWithFailover(config, messages, true, log, activeTools);
-        if (turn === 1 && usedModel !== config.model) {
+        const { data, usedModel } = await callLLMWithFailover(
+            config,
+            messages,
+            true,
+            log,
+            activeTools,
+            {
+                tier: activeTier,
+                effectiveEffort,
+                candidateModels: adaptiveCandidates,
+                hasVisionContent: hasVisionInConversation
+            }
+        );
+        if (turn === 1 && usedModel !== adaptiveCandidates[0]) {
             log(`🔁 Failover actief: gebruikt model ${usedModel}`);
         }
 
@@ -3821,6 +3950,16 @@ export async function runClientReActOrchestrator(
 
             // If a camera snapshot was captured, attach it as a true multimodal image_url message!
             if (pendingVisionImages.length > 0) {
+                hasVisionInConversation = true;
+                if (activeTier === 'fast') {
+                    activeTier = 'smart';
+                    adaptiveCandidates = getAdaptiveModelChain(
+                        config.model,
+                        config.provider,
+                        activeTier,
+                        config.reasoningEffort
+                    );
+                }
                 const visionParts: any[] = [
                     { type: 'text', text: 'Hier zijn de opgehaalde live camerabeelden. Analyseer wat je ziet en beantwoord de vraag van de gebruiker.' }
                 ];
@@ -3858,7 +3997,19 @@ export async function runClientReActOrchestrator(
             messages.push({ role: 'user', content: synthesisPrompt });
         }
         try {
-            const { data } = await callLLMWithFailover(config, messages, false, log);
+            const { data } = await callLLMWithFailover(
+                config,
+                messages,
+                false,
+                log,
+                undefined,
+                {
+                    tier: activeTier,
+                    effectiveEffort,
+                    candidateModels: adaptiveCandidates,
+                    hasVisionContent: hasVisionInConversation
+                }
+            );
             finalResponseText = (data?.choices?.[0]?.message?.content || '').trim();
         } catch (e: any) {
             log(`❌ Final synthesis call error: ${e?.message}`);
