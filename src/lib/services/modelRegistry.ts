@@ -13,8 +13,8 @@ export type ModelTier = 'fast_interactive' | 'high_accuracy' | 'lite_fast' | 'de
 export const GOOGLE_GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 export const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-3.5-flash-lite';
 
 export interface ModelPreset {
     id: string;
@@ -93,10 +93,9 @@ export const OPENROUTER_MODEL_PRESETS: ModelPreset[] = [
  * Automatic failover chains so Butler never breaks when a model retires or is rate-limited.
  */
 export function getFailoverModels(primaryModel: string, provider: AIProvider): string[] {
-    // Always fail over immediately to ultra-fast, high-availability Flash-Lite / Flash models
-    // instead of chaining one overloaded heavy model into another slow heavy model!
+    // Prioritize live sub-second Gemini Flash-Lite / Flash models with instant failover
     const baseChain = provider === 'gemini'
-        ? ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest', 'gemini-3.8-flash', 'gemini-4-hydrogen']
+        ? ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-4-hydrogen']
         : ['google/gemini-3.5-flash-lite', 'google/gemini-3.8-flash', 'google/gemini-4-hydrogen'];
 
     const ordered = [primaryModel, ...baseChain.filter(m => m !== primaryModel)];
@@ -254,6 +253,16 @@ export function resolveAIConfig(
                 provider = 'openrouter';
             }
         }
+    }
+
+    // One-time auto-migration off overloaded legacy default `gemini-3.8-flash` onto sub-second `gemini-3.5-flash-lite`
+    if (provider === 'gemini' && !providedModel && localStorage.getItem('butler.migrated_fast_default_v3122') !== 'true') {
+        const cur = localStorage.getItem('butler.gemini_model');
+        if (!cur || cur === 'gemini-3.8-flash') {
+            localStorage.setItem('butler.gemini_model', DEFAULT_GEMINI_MODEL);
+            localStorage.setItem('butler.llm_model', DEFAULT_GEMINI_MODEL);
+        }
+        localStorage.setItem('butler.migrated_fast_default_v3122', 'true');
     }
 
     const storedModel = provider === 'openrouter'

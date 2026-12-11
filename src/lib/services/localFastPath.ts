@@ -199,22 +199,26 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
             }
         }
 
-        // Screen Brightness
-        const brMatch = cleanLower.match(/^(?:zet\s+|stel\s+)?(?:mijn\s+|de\s+|het\s+)?(?:scherm|schermhelderheid|helderheid)\s+(?:op\s+|naar\s+)?(\d{1,3}|automatisch|auto)(?:\s*(?:procent|%))?$/);
-        if (brMatch) {
-            const isAuto = brMatch[1] === 'automatisch' || brMatch[1] === 'auto';
-            const pct = isAuto ? undefined : Math.max(1, Math.min(100, Number(brMatch[1])));
-            const bRes: any = await setPhoneScreenBrightness(isAuto ? { auto: true } : { percent: pct });
-            if (bRes?.success) {
-                const txt = isAuto ? 'Schermhelderheid staat op automatisch.' : `Schermhelderheid staat op ${pct}%.`;
-                return {
-                    text: txt,
-                    spoken_text: txt,
-                    actions: [{ type: 'phone_control', entity_id: 'phone.brightness', service: 'phone.brightness', data: bRes, result: 'success', executedLocally: true }],
-                    language: params.language,
-                    confidence: 1.0,
-                    logs: [`[FastPath] Brightness in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
-                };
+        // Screen Brightness (covers "zet scherm op 25%", "verhoog de helderheid van mijn smartphone naar 100%", "helderheid op maximaal/automatisch")
+        if (/\b(helderheid|schermhelderheid|brightness)\b/.test(cleanLower) || /\bscherm\b.*\b(op|naar)\s+\d{1,3}\b/.test(cleanLower)) {
+            const isAuto = /\b(automatisch|auto)\b/.test(cleanLower);
+            const isMax = /\b(maximaal|maximum|max|voluit|100)\b/.test(cleanLower);
+            const isMin = /\b(minimaal|minimum|min|laagst)\b/.test(cleanLower);
+            const numMatch = cleanLower.match(/\b(\d{1,3})\b/);
+            const pct = isAuto ? undefined : isMax ? 100 : isMin ? 10 : (numMatch ? Math.max(1, Math.min(100, Number(numMatch[1]))) : undefined);
+            if (isAuto || pct !== undefined) {
+                const bRes: any = await setPhoneScreenBrightness(isAuto ? { auto: true } : { percent: pct });
+                if (bRes?.success) {
+                    const txt = isAuto ? 'Schermhelderheid staat op automatisch.' : `Schermhelderheid staat op ${pct}%.`;
+                    return {
+                        text: txt,
+                        spoken_text: txt,
+                        actions: [{ type: 'phone_control', entity_id: 'phone.brightness', service: 'phone.brightness', data: bRes, result: 'success', executedLocally: true }],
+                        language: params.language,
+                        confidence: 1.0,
+                        logs: [`[FastPath] Brightness in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                    };
+                }
             }
         }
 

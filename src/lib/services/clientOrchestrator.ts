@@ -10,6 +10,7 @@
  * - Zero hardcoded intent-blanking regexes or synthetic fallback sentences
  */
 
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { logger } from '../../utils/logger';
 import { Action, HADevice, LLMResponse } from '../../types';
 import { callHAService, buildHAUrl, sanitizeHAToken, fetchWithTimeout } from '../../utils/home-assistant';
@@ -2611,39 +2612,65 @@ async function callLLMWithFailover(
             body.models = candidates;
         }
 
-        // Fast interactive failover timeout (7.5s on primary when backups exist, 22s on final backup)
-        const timeoutMs = isLastCandidate ? 22000 : 7500;
+        // Fast interactive failover timeout (7.5s on primary when backups exist, 20s on final backup)
+        const timeoutMs = isLastCandidate ? 20000 : 7500;
 
         try {
             const startedMs = Date.now();
-            const res = await fetchWithTimeout(config.endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(body)
-            }, timeoutMs);
+            let httpStatus = 0;
+            let data: any = null;
+            let errText = '';
 
-            if (res.ok) {
-                const data = await res.json();
+            if (Capacitor.isNativePlatform()) {
+                // Native Android socket-level timeout (actually closes hung sockets unlike AbortController on CapacitorHttp!)
+                const capRes = await CapacitorHttp.post({
+                    url: config.endpoint,
+                    headers,
+                    data: body,
+                    connectTimeout: 5000,
+                    readTimeout: timeoutMs
+                });
+                httpStatus = capRes.status;
+                if (httpStatus >= 200 && httpStatus < 300) {
+                    data = typeof capRes.data === 'string' ? JSON.parse(capRes.data) : capRes.data;
+                } else {
+                    errText = typeof capRes.data === 'string' ? capRes.data : JSON.stringify(capRes.data || '');
+                }
+            } else {
+                const res = await fetchWithTimeout(config.endpoint, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify(body)
+                }, timeoutMs);
+                httpStatus = res.status;
+                if (res.ok) {
+                    data = await res.json();
+                } else {
+                    errText = await res.text().catch(() => '');
+                }
+            }
+
+            if (httpStatus >= 200 && httpStatus < 300) {
                 if (data?.choices?.[0]?.message) {
                     log(`⚡ ${candidateModel} antwoordde in ${Date.now() - startedMs}ms`);
                     return { data, usedModel: candidateModel };
                 }
                 lastError = `Leeg of ongeldig API-antwoord van ${candidateModel}: ${JSON.stringify(data).slice(0, 200)}`;
             } else {
-                const errText = await res.text().catch(() => '');
-                lastError = `${config.provider.toUpperCase()} (${res.status}) op ${candidateModel}: ${errText.slice(0, 250)}`;
-                log(`⚠️ Model ${candidateModel} fout (${res.status}), schakel direct over...`);
+                lastError = `${config.provider.toUpperCase()} (${httpStatus}) op ${candidateModel}: ${errText.slice(0, 250)}`;
+                log(`⚠️ Model ${candidateModel} fout (${httpStatus}), schakel direct over...`);
 
-                if (res.status === 401 || res.status === 403) {
+                if (httpStatus === 401 || httpStatus === 403) {
                     throw new Error(lastError);
                 }
-                if (res.status === 429 || res.status >= 500 || res.status === 404) {
+                if (httpStatus === 429 || httpStatus >= 500 || httpStatus === 404) {
                     markModelDegraded(candidateModel);
                 }
             }
         } catch (err: any) {
-            const isTimeout = err?.name === 'AbortError';
-            const msg = isTimeout ? `Timeout (${Math.round(timeoutMs / 1000)}s) bij ${candidateModel}` : (err?.message || String(err));
+            const rawMsg = String(err?.message || err || '');
+            const isTimeout = err?.name === 'AbortError' || /timeout|timed out/i.test(rawMsg);
+            const msg = isTimeout ? `Timeout (${Math.round(timeoutMs / 1000)}s) bij ${candidateModel}` : rawMsg;
             lastError = msg;
             if (msg.includes('(401)') || msg.includes('(403)')) {
                 throw err;

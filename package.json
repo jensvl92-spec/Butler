@@ -1,6 +1,6 @@
 {
   "name": "butler-ai-app",
-  "version": "3.12.1",
+  "version": "3.12.2",
   "description": "Butler — All-round Android AI personal assistant with deep Home Assistant integration, proactive smart-home intelligence, hands-free voice, and Google Workspace",
   "main": "index.js",
   "scripts": {
