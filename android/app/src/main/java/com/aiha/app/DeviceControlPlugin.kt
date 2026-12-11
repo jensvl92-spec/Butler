@@ -402,23 +402,22 @@ class DeviceControlPlugin : Plugin() {
                 } else {
                     "https://waze.com/ul?q=${Uri.encode(query)}&navigate=yes"
                 }
-                var startedNav = false
-                try {
+                val startedNav = try {
                     val wazeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(wazeSchemeUri)).apply {
                         setPackage("com.waze")
                     }
                     startIntentSafely(wazeIntent)
-                    startedNav = true
+                    true
                 } catch (_: Exception) {
                     try {
                         val ulIntent = Intent(Intent.ACTION_VIEW, Uri.parse(wazeWebUri)).apply {
                             setPackage("com.waze")
                         }
                         startIntentSafely(ulIntent)
-                        startedNav = true
+                        true
                     } catch (_: Exception) {
                         startIntentSafely(Intent(Intent.ACTION_VIEW, Uri.parse(wazeWebUri)))
-                        startedNav = true
+                        true
                     }
                 }
                 call.resolve(
@@ -657,6 +656,15 @@ class DeviceControlPlugin : Plugin() {
             val cr = context.contentResolver
             if (autoMode) {
                 Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
+                activity?.let { act ->
+                    act.runOnUiThread {
+                        try {
+                            val lp = act.window.attributes
+                            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                            act.window.attributes = lp
+                        } catch (_: Exception) {}
+                    }
+                }
                 call.resolve(JSObject().put("success", true).put("auto", true))
                 return
             }
@@ -664,6 +672,16 @@ class DeviceControlPlugin : Plugin() {
             val val255 = Math.round((pct / 100.0) * 255.0).toInt().coerceIn(5, 255)
             Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
             Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, val255)
+            // Immediately refresh active window brightness on Samsung OneUI / Pixel / Xiaomi so visual change is instant!
+            activity?.let { act ->
+                act.runOnUiThread {
+                    try {
+                        val lp = act.window.attributes
+                        lp.screenBrightness = (pct / 100.0f).coerceIn(0.02f, 1.0f)
+                        act.window.attributes = lp
+                    } catch (_: Exception) {}
+                }
+            }
             call.resolve(JSObject().put("success", true).put("auto", false).put("percent", pct))
         } catch (e: Exception) {
             call.reject("Kon schermhelderheid niet wijzigen: ${e.message}")
@@ -897,14 +915,13 @@ class DeviceControlPlugin : Plugin() {
 
     @PluginMethod
     fun isFirebaseInitialized(call: PluginCall) {
-        var initialized = false
-        try {
+        val initialized = try {
             val clazz = Class.forName("com.google.firebase.FirebaseApp")
             val getApps = clazz.getMethod("getApps", Context::class.java)
             val apps = getApps.invoke(null, context) as? List<*>
-            initialized = apps != null && apps.isNotEmpty()
+            apps != null && apps.isNotEmpty()
         } catch (_: Throwable) {
-            initialized = false
+            false
         }
         val res = JSObject()
         res.put("initialized", initialized)

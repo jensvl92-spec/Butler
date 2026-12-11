@@ -12,6 +12,7 @@ import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { runClientReActOrchestrator, resolveAIConfig } from '../services/clientOrchestrator';
 import { tryLocalFastPath } from '../services/localFastPath';
+import { communicateWithContact } from '../services/deviceControlService';
 import {
     sanitizeTextForSpeech,
     synthesizeGeminiTTS,
@@ -380,21 +381,17 @@ export function useAIChatLogic() {
                 }
 
                 if (finalPhone) {
-                    logger.info(`💬 Opening WhatsApp to: ${finalPhone} with message: "${text}"`);
-
-                    // wa.me is the most reliable method - works on all devices
-                    // Remove any non-digit characters except + at the start
-                    const cleanPhone = finalPhone.replace(/^\+/, '').replace(/\D/g, '');
-                    const encodedText = encodeURIComponent(text);
-                    const waUrl = `https://wa.me/${cleanPhone}?text=${encodedText}`;
-
-                    logger.info(`📲 Opening URL: ${waUrl}`);
-
-                    try {
-                        await Browser.open({ url: waUrl, presentationStyle: 'popover' });
-                        logger.info('✅ WhatsApp URL opened');
-                    } catch (e: any) {
-                        logger.error(`❌ Failed to open WhatsApp: ${e.message}`);
+                    logger.info(`💬 Opening WhatsApp directly to: ${finalPhone}`);
+                    const waRes = await communicateWithContact({
+                        channel: 'whatsapp',
+                        contact_name: name || undefined,
+                        phone: finalPhone,
+                        message: text
+                    });
+                    if (waRes?.error) {
+                        logger.error(`❌ Failed to open WhatsApp: ${waRes.error}`);
+                    } else {
+                        logger.info('✅ WhatsApp opened directly');
                     }
                 } else {
                     logger.warn(`❌ No phone number available for WhatsApp action (name was: "${name}")`);
@@ -729,7 +726,7 @@ export function useAIChatLogic() {
             gpsUnavailable?: boolean;
             isWhisper?: boolean;
             settingsAssistantMode?: boolean;
-            attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string }>;
+            attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>;
         }
     ) => {
         const hasAtt = Array.isArray(options?.attachments) && options!.attachments!.length > 0;

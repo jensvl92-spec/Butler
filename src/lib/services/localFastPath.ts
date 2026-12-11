@@ -219,6 +219,29 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
                         logs: [`[FastPath] Brightness in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
                     };
                 }
+                if (bRes?.permissionRequired === 'write_settings') {
+                    const txt = 'Geef Butler eenmalig toestemming om systeeminstellingen te wijzigen zodat ik je schermhelderheid kan aanpassen.';
+                    return {
+                        text: txt,
+                        spoken_text: txt,
+                        actions: [{
+                            type: 'phone_permission_card',
+                            entity_id: 'permission.write_settings',
+                            service: 'permission.write_settings',
+                            data: {
+                                permission: 'write_settings',
+                                title: 'Helderheid-toestemming vereist',
+                                description: 'Geef Butler eenmalig toestemming "Systeeminstellingen wijzigen" om schermhelderheid aan te passen.',
+                                button_label: '☀️ Open Helderheid-toestemming'
+                            },
+                            result: 'pending',
+                            executedLocally: true
+                        }],
+                        language: params.language,
+                        confidence: 1.0,
+                        logs: [`[FastPath] Brightness permission card in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                    };
+                }
             }
         }
 
@@ -238,24 +261,68 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
                     logs: [`[FastPath] DND ${mode} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
                 };
             }
-        }
-
-        // Volume
-        const volMatch = cleanLower.match(/^(?:zet\s+)?(?:het\s+|mijn\s+)?(?:media\s*)?volume\s+(harder|zachter|hoger|lager|uit|stil|mute|(?:op\s+|naar\s+)?(\d{1,3})(?:\s*(?:procent|%))?)$/);
-        if (volMatch) {
-            const pct = volMatch[2] ? Math.max(0, Math.min(100, Number(volMatch[2]))) : undefined;
-            const dir = pct !== undefined ? undefined : (volMatch[1] === 'harder' || volMatch[1] === 'hoger' ? 'up' : (volMatch[1] === 'zachter' || volMatch[1] === 'lager' ? 'down' : 'mute'));
-            const vRes: any = await setPhoneVolume({ stream: 'media', percent: pct, direction: dir });
-            if (!vRes?.error) {
-                const txt = `Mediavolume staat nu op ${vRes.percent}%.`;
+            if (dRes?.permissionRequired === 'dnd') {
+                const txt = 'Geef Butler eenmalig toegang tot Niet Storen zodat ik je toestel stil kan zetten.';
                 return {
                     text: txt,
                     spoken_text: txt,
-                    actions: [{ type: 'phone_control', entity_id: 'phone.volume', service: 'phone.volume', data: vRes, result: 'success', executedLocally: true }],
+                    actions: [{
+                        type: 'phone_permission_card',
+                        entity_id: 'permission.dnd',
+                        service: 'permission.dnd',
+                        data: {
+                            permission: 'dnd',
+                            title: 'Niet Storen-toegang vereist',
+                            description: 'Geef Butler eenmalig toegang tot Niet Storen zodat hij je toestel stil kan zetten.',
+                            button_label: '🌙 Open Niet Storen-toegang'
+                        },
+                        result: 'pending',
+                        executedLocally: true
+                    }],
                     language: params.language,
                     confidence: 1.0,
-                    logs: [`[FastPath] Volume in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                    logs: [`[FastPath] DND permission card in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
                 };
+            }
+        }
+
+        // Volume (supports ALL streams: media, ring/beltoon, alarm/wekker, notification/melding, call/gesprek + natural Dutch phrasing)
+        if (/\b(volume|beltoonvolume|wekkervolume|mediavolume|meldingsvolume|geluidsvolume)\b/.test(cleanLower) && !/\b(tv|sonos|speaker|versterker|woonkamer|keuken|badkamer|slaapkamer)\b/.test(cleanLower)) {
+            const stream: 'media' | 'ring' | 'alarm' | 'notification' | 'call' =
+                /\b(beltoon|beltoonvolume|ring|ringer|ringtone)\b/.test(cleanLower) ? 'ring'
+                : /\b(wekker|wekkervolume|alarm)\b/.test(cleanLower) ? 'alarm'
+                : /\b(melding|meldingsvolume|notificatie)\b/.test(cleanLower) ? 'notification'
+                : /\b(gesprek|bellen|call)\b/.test(cleanLower) ? 'call'
+                : 'media';
+            const isMax = /\b(maximaal|maximum|max|voluit|100)\b/.test(cleanLower);
+            const numMatch = cleanLower.match(/\b(\d{1,3})\b/);
+            const pct = isMax ? 100 : (numMatch ? Math.max(0, Math.min(100, Number(numMatch[1]))) : undefined);
+            const dir = pct !== undefined
+                ? undefined
+                : /\b(harder|hoger|omhoog|meer)\b/.test(cleanLower) ? 'up'
+                : /\b(zachter|lager|omlaag|minder)\b/.test(cleanLower) ? 'down'
+                : /\b(uit|stil|mute|dempen)\b/.test(cleanLower) ? 'mute'
+                : undefined;
+            if (pct !== undefined || dir !== undefined) {
+                const vRes: any = await setPhoneVolume({ stream, percent: pct, direction: dir });
+                if (!vRes?.error) {
+                    const streamLabel: Record<string, string> = {
+                        media: 'Mediavolume',
+                        ring: 'Beltoonvolume',
+                        alarm: 'Wekkervolume',
+                        notification: 'Meldingsvolume',
+                        call: 'Gespreksvolume'
+                    };
+                    const txt = `${streamLabel[stream]} staat nu op ${vRes.percent}%.`;
+                    return {
+                        text: txt,
+                        spoken_text: txt,
+                        actions: [{ type: 'phone_control', entity_id: 'phone.volume', service: 'phone.volume', data: vRes, result: 'success', executedLocally: true }],
+                        language: params.language,
+                        confidence: 1.0,
+                        logs: [`[FastPath] Volume (${stream}) in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                    };
+                }
             }
         }
 
@@ -409,7 +476,100 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
         }
     }
 
-    // 4. SIMPLE ON / OFF FAST-PATH (lights, switches, fans)
+    // 4. COVERS (rolluiken, gordijnen, screens, zonwering, garagepoort) FAST-PATH
+    const coverOpenClose =
+        norm.match(/^(?:doe|zet|laat)\s+(.+?)\s+(open|dicht|omhoog|omlaag|naar\s+boven|naar\s+beneden)$/i) ||
+        norm.match(/^(open|sluit)\s+(.+)$/i);
+    if (coverOpenClose && /\b(rolluik|rolluiken|gordijn|gordijnen|screen|screens|zonwering|zonnescherm|poort|garagepoort|jaloezie|jaloezieen|blind|blinds|cover)\b/i.test(norm)) {
+        const isPrefixVerb = /^(open|sluit)$/i.test(coverOpenClose[1]);
+        const actionWord = (isPrefixVerb ? coverOpenClose[1] : coverOpenClose[2]).toLowerCase();
+        const coverTargetPhrase = (isPrefixVerb ? coverOpenClose[2] : coverOpenClose[1]).trim();
+        const coverService: 'open_cover' | 'close_cover' =
+            /^(open|omhoog|naar\s+boven)$/.test(actionWord) ? 'open_cover' : 'close_cover';
+
+        const coverStop = new Set(['rolluik', 'rolluiken', 'gordijn', 'gordijnen', 'screen', 'screens', 'zonwering', 'zonnescherm', 'jaloezie', 'jaloezieen', 'blind', 'blinds', 'cover']);
+        const rawTokens = tokenizeTarget(coverTargetPhrase);
+        const specificTokens = rawTokens.filter(t => !coverStop.has(t));
+        const covers = params.devices.filter((d) => (d.entity_id || '').startsWith('cover.'));
+
+        let matchedCovers: any[] = [];
+        if (specificTokens.length === 0 && covers.length === 1) {
+            matchedCovers = [covers[0]];
+        } else if (rawTokens.length > 0) {
+            const scored = covers
+                .map((d) => ({ device: d, score: scoreDevice(d, specificTokens.length > 0 ? specificTokens : rawTokens, ['cover']) }))
+                .filter((x) => x.score >= 0.88)
+                .sort((a, b) => b.score - a.score);
+            if (scored.length === 1 || (scored.length > 1 && scored[0].score - scored[1].score >= 0.06)) {
+                matchedCovers = [scored[0].device];
+            } else if (scored.length > 1 && scored.every(x => x.score >= 0.95)) {
+                matchedCovers = scored.map(x => x.device);
+            }
+        }
+
+        if (matchedCovers.length > 0) {
+            const ids = matchedCovers.map(c => c.entity_id);
+            const ok = await callHAService(params.haWebSocket, 'cover', coverService, {
+                entity_id: ids.length === 1 ? ids[0] : ids
+            });
+            if (ok) {
+                const label = matchedCovers.length === 1
+                    ? (matchedCovers[0].attributes?.friendly_name || matchedCovers[0].entity_id)
+                    : `${matchedCovers.length} rolluiken/gordijnen`;
+                const txt = coverService === 'open_cover' ? `${label} geopend.` : `${label} gesloten.`;
+                return {
+                    text: txt,
+                    spoken_text: txt,
+                    actions: matchedCovers.map(c => ({
+                        type: 'call_service',
+                        entity_id: c.entity_id,
+                        service: `cover.${coverService}`,
+                        data: {},
+                        executedLocally: true
+                    })),
+                    language: params.language,
+                    confidence: 0.98,
+                    logs: [`[FastPath] Local cover.${coverService} -> ${ids.join(', ')} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                };
+            }
+        }
+    }
+
+    // 5. SCENES (scene.*) FAST-PATH
+    const sceneMatch = norm.match(/^(?:activeer|start|zet)\s+(?:de\s+)?(?:scene|scène)\s+(.+?)(?:\s+aan)?$/i);
+    if (sceneMatch) {
+        const sceneTokens = tokenizeTarget(sceneMatch[1]);
+        if (sceneTokens.length > 0) {
+            const scored = params.devices
+                .map((d) => ({ device: d, score: scoreDevice(d, sceneTokens, ['scene']) }))
+                .filter((x) => x.score >= 0.88)
+                .sort((a, b) => b.score - a.score);
+            if (scored.length === 1 || (scored.length > 1 && scored[0].score - scored[1].score >= 0.06)) {
+                const target = scored[0].device;
+                const ok = await callHAService(params.haWebSocket, 'scene', 'turn_on', { entity_id: target.entity_id });
+                if (ok) {
+                    const name = target.attributes?.friendly_name || target.entity_id;
+                    const txt = `Scène ${name} geactiveerd.`;
+                    return {
+                        text: txt,
+                        spoken_text: txt,
+                        actions: [{
+                            type: 'call_service',
+                            entity_id: target.entity_id,
+                            service: 'scene.turn_on',
+                            data: {},
+                            executedLocally: true
+                        }],
+                        language: params.language,
+                        confidence: 0.98,
+                        logs: [`[FastPath] Local scene.turn_on -> ${target.entity_id} in ${Math.round(performance.now() - startedAt)}ms (0 tokens)`]
+                    };
+                }
+            }
+        }
+    }
+
+    // 6. SIMPLE ON / OFF FAST-PATH (lights, switches, fans)
     // Matches: "doe licht woonkamer aan", "zet lamp keuken uit", "turn on office light"
     const onOffNl = norm.match(/^(?:doe|zet|schakel)\s+(.+?)\s+(aan|uit)$/i);
     const onOffEn = norm.match(/^(?:turn|switch)\s+(on|off)\s+(.+)$/i);

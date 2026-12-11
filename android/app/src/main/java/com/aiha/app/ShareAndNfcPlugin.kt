@@ -4,19 +4,25 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.nfc.NdefMessage
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Base64
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.charset.Charset
 
 /**
@@ -81,6 +87,35 @@ class ShareAndNfcPlugin : Plugin() {
         res.put("supported", adapter != null)
         res.put("enabled", adapter?.isEnabled == true)
         call.resolve(res)
+    }
+
+    @PluginMethod
+    fun renderPdfToImages(call: PluginCall) {
+        val rawB64 = (call.getString("base64") ?: "").trim()
+        val maxPages = (call.getInt("maxPages", 4) ?: 4).coerceIn(1, 6)
+        if (rawB64.isEmpty()) {
+            call.reject("Geen PDF-data opgegeven.")
+            return
+        }
+        Thread {
+            try {
+                val cleanB64 = rawB64.substringAfter("base64,", rawB64)
+                val bytes = Base64.decode(cleanB64, Base64.DEFAULT)
+                if (bytes.size > MAX_PDF_BYTES) {
+                    call.reject("PDF is groter dan 4 MB.")
+                    return@Thread
+                }
+                val (pages, totalPages) = renderPdfBytesToJpegs(context, bytes, maxPages)
+                val arr = JSArray()
+                for (p in pages) arr.put(p)
+                val res = JSObject()
+                res.put("pages", arr)
+                res.put("totalPages", totalPages)
+                call.resolve(res)
+            } catch (e: Exception) {
+                call.reject("Kon PDF niet renderen: ${e.message}")
+            }
+        }.start()
     }
 
     private fun emitEvent(eventName: String, payload: JSObject) {
@@ -169,6 +204,41 @@ class ShareAndNfcPlugin : Plugin() {
             }
         }
 
+        private fun renderPdfBytesToJpegs(context: Context, pdfBytes: ByteArray, maxPages: Int = 4): Pair<List<String>, Int> {
+            val tmpFile = File.createTempFile("butler_pdf_", ".pdf", context.cacheDir)
+            try {
+                tmpFile.writeBytes(pdfBytes)
+                ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        val total = renderer.pageCount
+                        val count = minOf(total, maxPages)
+                        val result = ArrayList<String>(count)
+                        for (i in 0 until count) {
+                            renderer.openPage(i).use { page ->
+                                val scale = minOf(2.0f, MAX_IMAGE_DIM.toFloat() / maxOf(1, maxOf(page.width, page.height)).toFloat())
+                                val targetW = maxOf(1, (page.width * scale).toInt())
+                                val targetH = maxOf(1, (page.height * scale).toInt())
+                                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    Canvas(bmp).drawColor(Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    val baos = ByteArrayOutputStream()
+                                    bmp.compress(Bitmap.CompressFormat.JPEG, 84, baos)
+                                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                                    result.add("data:image/jpeg;base64,$b64")
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                        return Pair(result, total)
+                    }
+                }
+            } finally {
+                try { tmpFile.delete() } catch (_: Exception) {}
+            }
+        }
+
         private fun buildAttachmentPayload(context: Context, uri: Uri, mime: String): JSObject? {
             val fileName = queryDisplayName(context, uri)
             val cr = context.contentResolver
@@ -220,6 +290,15 @@ class ShareAndNfcPlugin : Plugin() {
                 obj.put("mimeType", "application/pdf")
                 obj.put("fileName", fileName)
                 obj.put("dataUrl", "data:application/pdf;base64,$b64")
+                try {
+                    val (pages, totalPages) = renderPdfBytesToJpegs(context, bytes, 4)
+                    if (pages.isNotEmpty()) {
+                        val arr = JSArray()
+                        for (p in pages) arr.put(p)
+                        obj.put("pageDataUrls", arr)
+                        obj.put("totalPages", totalPages)
+                    }
+                } catch (_: Exception) {}
                 obj.put("timestamp", System.currentTimeMillis())
                 return obj
             }

@@ -270,7 +270,7 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
   const [expandedYaml, setExpandedYaml] = useState<Record<string, boolean>>({})
   const [expandedIngredients, setExpandedIngredients] = useState<Record<string, boolean>>({})
   const [startedTimers, setStartedTimers] = useState<Record<string, boolean>>({})
-  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName: string; dataUrl: string }>>([])
+  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>>([])
   const [unmappedNfcTag, setUnmappedNfcTag] = useState<ScannedNfcTag | null>(null)
   const [nfcCommandInput, setNfcCommandInput] = useState('')
   const [nfcLabelInput, setNfcLabelInput] = useState('')
@@ -389,7 +389,10 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
             kind: share.kind as 'image' | 'pdf',
             mimeType: share.mimeType,
             fileName: share.fileName || (share.kind === 'pdf' ? 'document.pdf' : 'foto.jpg'),
-            dataUrl: share.dataUrl!
+            dataUrl: share.dataUrl!,
+            ...(Array.isArray(share.pageDataUrls) && share.pageDataUrls.length > 0
+              ? { pageDataUrls: share.pageDataUrls, totalPages: share.totalPages }
+              : {})
           }
         ]);
         if (share.text) setInputText(share.text);

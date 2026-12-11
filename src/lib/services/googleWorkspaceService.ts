@@ -249,10 +249,22 @@ export async function listGoogleCalendarEvents(daysAhead = 7, maxResults = 20) {
     return { source: 'Google Calendar', total_events: events.length, events };
 }
 
+function addDaysToIsoDate(ymd: string, daysToAdd: number): string {
+    const m = ymd.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return ymd;
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + daysToAdd));
+    const y = d.getUTCFullYear();
+    const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const da = String(d.getUTCDate()).padStart(2, '0');
+    return `${y}-${mo}-${da}`;
+}
+
 export async function createGoogleCalendarEvent(params: {
     summary: string;
     start_time: string;
     duration_minutes?: number;
+    all_day?: boolean;
+    end_date?: string;
     location?: string;
     description?: string;
 }) {
@@ -261,19 +273,36 @@ export async function createGoogleCalendarEvent(params: {
 
     const rawStart = (params.start_time || '').trim();
     if (!rawStart) {
-        return { error: 'Geef een starttijd (start_time) mee om een agenda-afspraak aan te maken.' };
+        return { error: 'Geef een starttijd of startdatum (start_time) mee om een agenda-afspraak aan te maken.' };
     }
+
+    const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawStart);
+    const isAllDay = params.all_day === true || Boolean(params.end_date) || (isDateOnly && !params.duration_minutes);
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Brussels';
-    let cleanStart = (rawStart.includes('T') ? rawStart : `${rawStart}T09:00:00`).replace(/Z$/i, '');
-    if (/T\d{2}:\d{2}$/.test(cleanStart)) cleanStart += ':00';
-    const duration = Math.max(5, Number(params.duration_minutes) || 60);
-    const cleanEnd = addMinutesToWallClock(cleanStart, duration);
 
     const body: Record<string, any> = {
-        summary: params.summary,
-        start: { dateTime: cleanStart, timeZone: tz },
-        end: { dateTime: cleanEnd, timeZone: tz }
+        summary: params.summary
     };
+
+    if (isAllDay) {
+        const startDate = rawStart.slice(0, 10);
+        // Google Calendar v3 all-day end.date is EXCLUSIVE (e.g. July 15..20 inclusive -> end.date = 2026-07-21)
+        const rawEnd = (params.end_date || '').trim().slice(0, 10);
+        const endDateExclusive =
+            rawEnd && /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) && rawEnd >= startDate
+                ? addDaysToIsoDate(rawEnd, 1)
+                : addDaysToIsoDate(startDate, 1);
+        body.start = { date: startDate };
+        body.end = { date: endDateExclusive };
+    } else {
+        let cleanStart = (rawStart.includes('T') ? rawStart : `${rawStart}T09:00:00`).replace(/Z$/i, '');
+        if (/T\d{2}:\d{2}$/.test(cleanStart)) cleanStart += ':00';
+        const duration = Math.max(5, Number(params.duration_minutes) || 60);
+        const cleanEnd = addMinutesToWallClock(cleanStart, duration);
+        body.start = { dateTime: cleanStart, timeZone: tz };
+        body.end = { dateTime: cleanEnd, timeZone: tz };
+    }
+
     if (params.location) body.location = params.location;
     if (params.description) body.description = params.description;
 
@@ -286,6 +315,7 @@ export async function createGoogleCalendarEvent(params: {
         success: true,
         id: created.id,
         summary: created.summary,
+        all_day: Boolean(created.start?.date),
         start: created.start?.dateTime || created.start?.date,
         end: created.end?.dateTime || created.end?.date,
         url: created.htmlLink || null
@@ -297,6 +327,8 @@ export async function updateGoogleCalendarEvent(params: {
     summary?: string;
     start_time?: string;
     duration_minutes?: number;
+    all_day?: boolean;
+    end_date?: string;
     location?: string;
     description?: string;
 }) {
@@ -311,11 +343,25 @@ export async function updateGoogleCalendarEvent(params: {
     if (params.location !== undefined) patch.location = params.location;
     if (params.description !== undefined) patch.description = params.description;
     if (params.start_time) {
-        let cleanStart = (params.start_time.includes('T') ? params.start_time : `${params.start_time}T09:00:00`).replace(/Z$/i, '');
-        if (/T\d{2}:\d{2}$/.test(cleanStart)) cleanStart += ':00';
-        const duration = Math.max(5, Number(params.duration_minutes) || 60);
-        patch.start = { dateTime: cleanStart, timeZone: tz };
-        patch.end = { dateTime: addMinutesToWallClock(cleanStart, duration), timeZone: tz };
+        const rawStart = params.start_time.trim();
+        const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawStart);
+        const isAllDay = params.all_day === true || Boolean(params.end_date) || (isDateOnly && !params.duration_minutes);
+        if (isAllDay) {
+            const startDate = rawStart.slice(0, 10);
+            const rawEnd = (params.end_date || '').trim().slice(0, 10);
+            const endDateExclusive =
+                rawEnd && /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) && rawEnd >= startDate
+                    ? addDaysToIsoDate(rawEnd, 1)
+                    : addDaysToIsoDate(startDate, 1);
+            patch.start = { date: startDate };
+            patch.end = { date: endDateExclusive };
+        } else {
+            let cleanStart = (rawStart.includes('T') ? rawStart : `${rawStart}T09:00:00`).replace(/Z$/i, '');
+            if (/T\d{2}:\d{2}$/.test(cleanStart)) cleanStart += ':00';
+            const duration = Math.max(5, Number(params.duration_minutes) || 60);
+            patch.start = { dateTime: cleanStart, timeZone: tz };
+            patch.end = { dateTime: addMinutesToWallClock(cleanStart, duration), timeZone: tz };
+        }
     }
 
     const updated = await apiJson(
@@ -323,7 +369,7 @@ export async function updateGoogleCalendarEvent(params: {
         auth.token,
         { method: 'PATCH', body: JSON.stringify(patch) }
     );
-    return { success: true, id: updated.id, summary: updated.summary, url: updated.htmlLink || null };
+    return { success: true, id: updated.id, summary: updated.summary, all_day: Boolean(updated.start?.date), url: updated.htmlLink || null };
 }
 
 export async function deleteGoogleCalendarEvent(eventId: string) {

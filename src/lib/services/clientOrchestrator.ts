@@ -130,7 +130,7 @@ export interface ClientOrchestratorOptions {
     location?: { lat: number; lon: number } | null;
     connectionId?: string;
     settingsAssistantMode?: boolean;
-    attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string }>;
+    attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>;
 }
 
 // -------------------------------------------------------------
@@ -410,8 +410,10 @@ const ORCHESTRATOR_TOOLS = [
                     days_ahead: { type: 'number', description: 'Aantal dagen vooruit bij action="list" (standaard 7, max 90).' },
                     calendar_entity_id: { type: 'string', description: 'Optionele specifieke Home Assistant kalender entity_id bij action="list".' },
                     summary: { type: 'string', description: 'Titel van de afspraak (bij create/update).' },
-                    start_time: { type: 'string', description: 'Lokale starttijd in ISO-formaat zonder Z, bv. "2026-11-24T14:30:00" (bij create/update).' },
-                    duration_minutes: { type: 'number', description: 'Duur in minuten (standaard 60, bij create/update).' },
+                    start_time: { type: 'string', description: 'Lokale starttijd zonder Z, bv. "2026-11-24T14:30:00", óf startdatum "2026-07-15" voor een hele-dag-afspraak.' },
+                    duration_minutes: { type: 'number', description: 'Duur in minuten (standaard 60, bij gewone afspraak met tijdstip).' },
+                    all_day: { type: 'boolean', description: 'Zet op true voor een hele-dag- of meerdaagse afspraak (bv. vakantie, vrije dag, verjaardag).' },
+                    end_date: { type: 'string', description: 'Optionele laatste dag (inclusief, formaat "YYYY-MM-DD") voor meerdaagse hele-dag-afspraken (bv. "2026-07-20" voor vakantie t/m 20 juli).' },
                     location: { type: 'string', description: 'Optionele locatie van de afspraak.' },
                     description: { type: 'string', description: 'Optionele notities/omschrijving.' },
                     event_id: { type: 'string', description: 'Google Calendar event_id (vereist bij update/delete; haal eerst op met action="list").' }
@@ -694,7 +696,7 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'set_timer_or_alarm',
-            description: 'Stelt een wekker of afteltimer in op de telefoon van de gebruiker.',
+            description: 'Stelt een wekker (ook herhalend op specifieke dagen zoals werkdagen!) of afteltimer in op de telefoon van de gebruiker.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -702,6 +704,11 @@ const ORCHESTRATOR_TOOLS = [
                     duration_seconds: { type: 'number', description: 'Aantal seconden (voor timer, bv. 600 voor 10 minuten).' },
                     hour: { type: 'number', description: 'Uur 0-23 (voor alarm).' },
                     minute: { type: 'number', description: 'Minuut 0-59 (voor alarm).' },
+                    days: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Optionele herhaaldagen voor een wekker: bv. ["ma","di","wo","do","vr"] voor werkdagen, ["za","zo"] voor weekend, of Android-dagnummers (1=zo, 2=ma, 3=di, 4=wo, 5=do, 6=vr, 7=za).'
+                    },
                     label: { type: 'string', description: 'Optioneel label of bericht.' }
                 },
                 required: ['kind']
@@ -2860,7 +2867,28 @@ export async function runClientReActOrchestrator(
             { type: 'text', text: options.userMessage || 'Analyseer deze bijlage en vertel kort wat je ziet.' }
         ];
         for (const att of options.attachments!) {
-            if (att?.dataUrl) {
+            if (!att) continue;
+            if (att.kind === 'pdf' && Array.isArray(att.pageDataUrls) && att.pageDataUrls.length > 0) {
+                const pageNote = att.totalPages && att.totalPages > att.pageDataUrls.length
+                    ? `PDF "${att.fileName || 'document.pdf'}" (${att.pageDataUrls.length} van ${att.totalPages} pagina's gerenderd als beeld):`
+                    : `PDF "${att.fileName || 'document.pdf'}" (${att.pageDataUrls.length} pagina's):`;
+                parts.push({ type: 'text', text: pageNote });
+                for (const pageUrl of att.pageDataUrls) {
+                    parts.push({
+                        type: 'image_url',
+                        image_url: { url: pageUrl }
+                    });
+                }
+            } else if (att.kind === 'pdf' && att.dataUrl) {
+                // Non-Android / web fallback: use standard OpenAI/Gemini file part instead of broken image_url for PDF
+                parts.push({
+                    type: 'file',
+                    file: {
+                        filename: att.fileName || 'document.pdf',
+                        file_data: att.dataUrl
+                    }
+                });
+            } else if (att.dataUrl) {
                 parts.push({
                     type: 'image_url',
                     image_url: { url: att.dataUrl }
@@ -3265,6 +3293,8 @@ export async function runClientReActOrchestrator(
                                     summary: fnArgs.summary || 'Afspraak',
                                     start_time: fnArgs.start_time,
                                     duration_minutes: fnArgs.duration_minutes,
+                                    all_day: fnArgs.all_day === true,
+                                    end_date: fnArgs.end_date,
                                     location: fnArgs.location,
                                     description: fnArgs.description
                                 });
@@ -3274,6 +3304,8 @@ export async function runClientReActOrchestrator(
                                     summary: fnArgs.summary,
                                     start_time: fnArgs.start_time,
                                     duration_minutes: fnArgs.duration_minutes,
+                                    all_day: fnArgs.all_day,
+                                    end_date: fnArgs.end_date,
                                     location: fnArgs.location,
                                     description: fnArgs.description
                                 });
@@ -3516,15 +3548,29 @@ export async function runClientReActOrchestrator(
                                         query: fnArgs.query,
                                         volume_percent: fnArgs.volume_percent
                                     });
-                                    // Smart fallback: if no active Spotify Connect device or Spotify OAuth isn't linked yet, open Spotify app directly!
-                                    if ((toolResult?.no_active_device || toolResult?.needs_oauth) && cmd === 'play' && fnArgs.query) {
+                                    // SOTA Spotify Free & Offline fallback:
+                                    // - For `play` with query on ANY Spotify API error (403 Premium required, no_active_device, needs_oauth): launch Spotify directly via Android MEDIA_PLAY_FROM_SEARCH!
+                                    // - For `pause`/`next`/`previous`/`play` (no query) on ANY Spotify API error: dispatch universal Android hardware media keys!
+                                    const spotifyFailed = Boolean(toolResult?.error || toolResult?.no_active_device || toolResult?.needs_oauth);
+                                    if (spotifyFailed && cmd === 'play' && fnArgs.query) {
                                         const appRes = await openPhoneApp('spotify', fnArgs.query);
                                         if (appRes.success) {
                                             toolResult = {
                                                 success: true,
                                                 opened_app_fallback: true,
+                                                playing: Boolean(appRes.playing),
                                                 query: fnArgs.query,
-                                                message: `Spotify-app direct geopend voor "${fnArgs.query}".`
+                                                message: `Spotify direct geopend en afspelen gestart voor "${fnArgs.query}".`
+                                            };
+                                        }
+                                    } else if (spotifyFailed && (cmd === 'pause' || cmd === 'next' || cmd === 'previous' || (cmd === 'play' && !fnArgs.query))) {
+                                        const localMediaRes: any = await controlLocalMediaPlayback(cmd);
+                                        if (localMediaRes && !localMediaRes.error) {
+                                            toolResult = {
+                                                success: true,
+                                                local_media_fallback: true,
+                                                command: cmd,
+                                                message: `Mediabediening (${cmd}) lokaal op je telefoon uitgevoerd.`
                                             };
                                         }
                                     }
@@ -3609,15 +3655,47 @@ export async function runClientReActOrchestrator(
                                 if (!Number.isFinite(hour) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
                                     toolResult = { error: 'Ongeldige wekkertijd (uur 0-23, minuut 0-59).' };
                                 } else {
+                                    // Normalize optional repeating alarm days to Android Calendar.DAY_OF_WEEK (1=Sun..7=Sat)
+                                    const rawDays: any[] = Array.isArray(fnArgs.days) ? fnArgs.days : [];
+                                    const dayMap: Record<string, number[]> = {
+                                        '1': [1], zo: [1], zondag: [1], sun: [1], sunday: [1],
+                                        '2': [2], ma: [2], maandag: [2], mon: [2], monday: [2],
+                                        '3': [3], di: [3], dinsdag: [3], tue: [3], tuesday: [3],
+                                        '4': [4], wo: [4], woensdag: [4], wed: [4], wednesday: [4],
+                                        '5': [5], do: [5], donderdag: [5], thu: [5], thursday: [5],
+                                        '6': [6], vr: [6], vrijdag: [6], fri: [6], friday: [6],
+                                        '7': [7], za: [7], zaterdag: [7], sat: [7], saturday: [7],
+                                        werkdagen: [2, 3, 4, 5, 6], weekdays: [2, 3, 4, 5, 6],
+                                        weekend: [1, 7], elke_dag: [1, 2, 3, 4, 5, 6, 7], daily: [1, 2, 3, 4, 5, 6, 7]
+                                    };
+                                    const normalizedDays = Array.from(new Set(
+                                        rawDays.flatMap((d: any) => {
+                                            const k = String(d || '').trim().toLowerCase().replace(/\s+/g, '_');
+                                            return dayMap[k] || [];
+                                        })
+                                    )).sort((a, b) => a - b);
+
                                     actionsTaken.push({
                                         type: 'set_alarm',
                                         entity_id: 'device.alarm',
                                         service: 'alarm.set',
-                                        data: { hour, minute, message: fnArgs.label || 'Butler Wekker' },
+                                        data: {
+                                            hour,
+                                            minute,
+                                            message: fnArgs.label || 'Butler Wekker',
+                                            ...(normalizedDays.length > 0 ? { days: normalizedDays } : {})
+                                        },
                                         result: 'success',
                                         executedLocally: false
                                     });
-                                    toolResult = { success: true, kind: 'alarm', hour, minute, label: fnArgs.label || 'Butler Wekker' };
+                                    toolResult = {
+                                        success: true,
+                                        kind: 'alarm',
+                                        hour,
+                                        minute,
+                                        ...(normalizedDays.length > 0 ? { days: normalizedDays } : {}),
+                                        label: fnArgs.label || 'Butler Wekker'
+                                    };
                                 }
                             }
                         } else if (fnName === 'create_graph') {

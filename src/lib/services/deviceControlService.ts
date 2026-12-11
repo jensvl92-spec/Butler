@@ -56,6 +56,7 @@ interface ShareAndNfcPluginInterface {
     consumePendingShare(): Promise<{ hasShare: boolean; share?: SharedPayload }>;
     consumePendingNfc(): Promise<{ hasNfc: boolean; nfc?: ScannedNfcTag }>;
     isNfcSupported(): Promise<{ supported: boolean; enabled: boolean }>;
+    renderPdfToImages(options: { base64: string; maxPages?: number }): Promise<{ pages: string[]; totalPages: number }>;
     addListener(eventName: 'shareReceived', listenerFunc: (data: SharedPayload) => void): Promise<{ remove: () => Promise<void> }>;
     addListener(eventName: 'nfcTagScanned', listenerFunc: (data: ScannedNfcTag) => void): Promise<{ remove: () => Promise<void> }>;
 }
@@ -112,6 +113,8 @@ export interface SharedPayload {
     subject?: string;
     fileName?: string;
     dataUrl?: string;
+    pageDataUrls?: string[];
+    totalPages?: number;
     timestamp: number;
 }
 
@@ -335,6 +338,43 @@ export async function openExternalUrl(url: string) {
     }
 }
 
+/**
+ * Normalizes international & local Belgian/Dutch phone numbers to WhatsApp E.164 digits (no leading '+' or '0').
+ * Examples:
+ * - "+32 475 12 34 56" -> "32475123456"
+ * - "0032 475 12 34 56" -> "32475123456"
+ * - "0475 12 34 56" -> "32475123456" (BE mobile)
+ * - "06 12345678" -> "31612345678" (NL mobile)
+ */
+export function normalizePhoneForWhatsApp(rawPhone: string): string {
+    let cleaned = (rawPhone || '').trim().replace(/[\s().-]/g, '');
+    if (!cleaned) return '';
+
+    if (cleaned.startsWith('+')) {
+        return cleaned.slice(1).replace(/\D/g, '');
+    }
+    if (cleaned.startsWith('00')) {
+        return cleaned.slice(2).replace(/\D/g, '');
+    }
+
+    const digits = cleaned.replace(/\D/g, '');
+    if (digits.startsWith('0')) {
+        // 06xxxxxxxx (10 digits) is unambiguously Dutch mobile (+31)
+        if (/^06\d{8}$/.test(digits)) {
+            return `31${digits.slice(1)}`;
+        }
+        // 04xxxxxxxx (10 digits) is unambiguously Belgian mobile (+32)
+        if (/^04\d{8}$/.test(digits)) {
+            return `32${digits.slice(1)}`;
+        }
+        // Regional fallback based on browser/device locale (default BE +32, NL +31)
+        const lang = (typeof navigator !== 'undefined' ? navigator.language || '' : '').toLowerCase();
+        const defaultCc = lang.includes('nl-nl') ? '31' : '32';
+        return `${defaultCc}${digits.slice(1)}`;
+    }
+    return digits;
+}
+
 export async function communicateWithContact(opts: {
     channel: 'whatsapp' | 'sms' | 'call' | 'line';
     contact_name?: string;
@@ -394,15 +434,36 @@ export async function communicateWithContact(opts: {
     }
 
     if (channel === 'whatsapp') {
-        const cleanDigits = finalPhone.replace(/^\+/, '').replace(/\D/g, '');
-        const waUrl = `https://wa.me/${cleanDigits}?text=${encodeURIComponent(text)}`;
+        const cleanDigits = normalizePhoneForWhatsApp(finalPhone);
+        const encodedText = encodeURIComponent(text);
+        const waSchemeUrl = `whatsapp://send?phone=${cleanDigits}${text ? `&text=${encodedText}` : ''}`;
+        const waWebUrl = `https://wa.me/${cleanDigits}${text ? `?text=${encodedText}` : ''}`;
         try {
             if (Capacitor.isNativePlatform()) {
-                await Browser.open({ url: waUrl, presentationStyle: 'popover' });
+                try {
+                    await DeviceControlPlugin.openUri({ uri: waSchemeUrl, packageName: 'com.whatsapp' });
+                } catch {
+                    try {
+                        await DeviceControlPlugin.openUri({ uri: waSchemeUrl, packageName: 'com.whatsapp.w4b' });
+                    } catch {
+                        try {
+                            await DeviceControlPlugin.openUri({ uri: waWebUrl, packageName: 'com.whatsapp' });
+                        } catch {
+                            await Browser.open({ url: waWebUrl, presentationStyle: 'popover' });
+                        }
+                    }
+                }
             } else {
-                window.open(waUrl, '_blank', 'noopener,noreferrer');
+                window.open(waWebUrl, '_blank', 'noopener,noreferrer');
             }
-            return { success: true, channel: 'whatsapp', recipient: resolvedName || finalPhone, phone: finalPhone, message: text, url: waUrl };
+            return {
+                success: true,
+                channel: 'whatsapp',
+                recipient: resolvedName || finalPhone,
+                phone: `+${cleanDigits}`,
+                message: text,
+                url: waWebUrl
+            };
         } catch (e: any) {
             return { error: e?.message || 'Kon WhatsApp niet openen.' };
         }
@@ -697,6 +758,8 @@ export async function prepareAttachmentFromFile(file: File): Promise<{
     mimeType: string;
     fileName: string;
     dataUrl: string;
+    pageDataUrls?: string[];
+    totalPages?: number;
 }> {
     if (file.type === 'application/pdf') {
         if (file.size > 4 * 1024 * 1024) {
@@ -708,7 +771,26 @@ export async function prepareAttachmentFromFile(file: File): Promise<{
             reader.onerror = () => reject(new Error('Kon PDF niet lezen.'));
             reader.readAsDataURL(file);
         });
-        return { kind: 'pdf', mimeType: 'application/pdf', fileName: file.name || 'document.pdf', dataUrl };
+        let pageDataUrls: string[] | undefined;
+        let totalPages: number | undefined;
+        if (Capacitor.isNativePlatform()) {
+            try {
+                const rendered = await ShareAndNfcPlugin.renderPdfToImages({ base64: dataUrl, maxPages: 4 });
+                if (Array.isArray(rendered?.pages) && rendered.pages.length > 0) {
+                    pageDataUrls = rendered.pages;
+                    totalPages = rendered.totalPages;
+                }
+            } catch (err: any) {
+                logger.warn('[DeviceControl] Native PDF page rendering fallback:', err?.message);
+            }
+        }
+        return {
+            kind: 'pdf',
+            mimeType: 'application/pdf',
+            fileName: file.name || 'document.pdf',
+            dataUrl,
+            ...(pageDataUrls ? { pageDataUrls, totalPages } : {})
+        };
     }
 
     if (!file.type.startsWith('image/')) {
