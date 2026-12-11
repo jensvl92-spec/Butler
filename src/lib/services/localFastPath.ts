@@ -295,7 +295,7 @@ export async function tryLocalFastPath(params: FastPathParams): Promise<LLMRespo
 
         // Open installed app directly ("open spotify", "open buienradar", "open whatsapp")
         const openAppMatch = raw.match(/^open\s+(?:de\s+app\s+)?([a-zA-Z0-9À-ÿ][a-zA-Z0-9À-ÿ\s.-]{1,28})$/i);
-        if (openAppMatch && !/\b(deur|raam|rolluik|gordijn|poort|garage|babyfoon|camera|slot|vergrendel)\b/i.test(openAppMatch[1])) {
+        if (openAppMatch && !/\b(deur|raam|rolluik|gordijn|poort|garage|babyfoon|camera|slot|vergrendel|naar|route|navigeer|richting)\b/i.test(openAppMatch[1])) {
             const appName = openAppMatch[1].trim();
             const oRes = await openPhoneApp(appName);
             if (oRes?.success) {

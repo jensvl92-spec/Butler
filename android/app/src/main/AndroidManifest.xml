@@ -168,8 +168,10 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
-    <!-- Android 11+ Package visibility: Play-Store-compliant dynamic launcher app discovery -->
+    <!-- Android 11+ Package visibility: Play-Store-compliant dynamic launcher app discovery & navigation -->
     <queries>
+        <package android:name="com.waze" />
+        <package android:name="com.google.android.apps.maps" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -177,6 +179,14 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="waze" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="google.navigation" />
         </intent>
         <intent>
             <action android:name="android.intent.action.DIAL" />

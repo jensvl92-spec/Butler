@@ -724,3 +724,265 @@ export function listTimeSeriesAttributeKeys(attributes: Record<string, any> | un
     }
     return keys;
 }
+
+// ============================================================================
+// 3. Live Local Weather Time-Series Engine (Open-Meteo — History + Forecast)
+//    Enables combining Home Assistant indoor sensors with outdoor weather
+//    (temperature, humidity, dew point, rain, wind, solar, pressure) on ONE graph!
+// ============================================================================
+
+export type WeatherGraphMetric =
+    | 'temperature_2m'
+    | 'relative_humidity_2m'
+    | 'dew_point_2m'
+    | 'apparent_temperature'
+    | 'precipitation'
+    | 'precipitation_probability'
+    | 'wind_speed_10m'
+    | 'cloud_cover'
+    | 'surface_pressure'
+    | 'shortwave_radiation';
+
+export interface WeatherMetricMeta {
+    metric: WeatherGraphMetric;
+    defaultLabel: string;
+    unit: string;
+    decimals: number;
+    defaultColor: string;
+    axisGroup: 'temp' | 'percent' | 'rain' | 'wind' | 'pressure' | 'radiation';
+}
+
+export const WEATHER_GRAPH_METRICS: Record<WeatherGraphMetric, WeatherMetricMeta> = {
+    temperature_2m: {
+        metric: 'temperature_2m',
+        defaultLabel: 'Buitentemperatuur',
+        unit: '°C',
+        decimals: 1,
+        defaultColor: '#f59e0b',
+        axisGroup: 'temp'
+    },
+    relative_humidity_2m: {
+        metric: 'relative_humidity_2m',
+        defaultLabel: 'Buiten luchtvochtigheid',
+        unit: '%',
+        decimals: 0,
+        defaultColor: '#06b6d4',
+        axisGroup: 'percent'
+    },
+    dew_point_2m: {
+        metric: 'dew_point_2m',
+        defaultLabel: 'Dauwpunt buiten',
+        unit: '°C',
+        decimals: 1,
+        defaultColor: '#38bdf8',
+        axisGroup: 'temp'
+    },
+    apparent_temperature: {
+        metric: 'apparent_temperature',
+        defaultLabel: 'Gevoelstemperatuur',
+        unit: '°C',
+        decimals: 1,
+        defaultColor: '#fb923c',
+        axisGroup: 'temp'
+    },
+    precipitation: {
+        metric: 'precipitation',
+        defaultLabel: 'Neerslag',
+        unit: 'mm',
+        decimals: 1,
+        defaultColor: '#3b82f6',
+        axisGroup: 'rain'
+    },
+    precipitation_probability: {
+        metric: 'precipitation_probability',
+        defaultLabel: 'Kans op neerslag',
+        unit: '%',
+        decimals: 0,
+        defaultColor: '#60a5fa',
+        axisGroup: 'percent'
+    },
+    wind_speed_10m: {
+        metric: 'wind_speed_10m',
+        defaultLabel: 'Windsnelheid',
+        unit: 'km/u',
+        decimals: 1,
+        defaultColor: '#a78bfa',
+        axisGroup: 'wind'
+    },
+    cloud_cover: {
+        metric: 'cloud_cover',
+        defaultLabel: 'Bewolking',
+        unit: '%',
+        decimals: 0,
+        defaultColor: '#94a3b8',
+        axisGroup: 'percent'
+    },
+    surface_pressure: {
+        metric: 'surface_pressure',
+        defaultLabel: 'Luchtdruk',
+        unit: 'hPa',
+        decimals: 0,
+        defaultColor: '#c084fc',
+        axisGroup: 'pressure'
+    },
+    shortwave_radiation: {
+        metric: 'shortwave_radiation',
+        defaultLabel: 'Zonnestraling',
+        unit: 'W/m²',
+        decimals: 0,
+        defaultColor: '#facc15',
+        axisGroup: 'radiation'
+    }
+};
+
+/**
+ * Normalizes friendly/alias weather metric names (e.g. "temperature", "humidity", "temp", "vocht")
+ * into canonical Open-Meteo hourly variable names.
+ */
+export function normalizeWeatherMetric(raw?: string | null): WeatherGraphMetric | null {
+    if (!raw) return null;
+    const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (key in WEATHER_GRAPH_METRICS) {
+        return key as WeatherGraphMetric;
+    }
+    const aliases: Record<string, WeatherGraphMetric> = {
+        temp: 'temperature_2m',
+        temperature: 'temperature_2m',
+        temperatuur: 'temperature_2m',
+        outdoor_temperature: 'temperature_2m',
+        buitentemperatuur: 'temperature_2m',
+        humidity: 'relative_humidity_2m',
+        relative_humidity: 'relative_humidity_2m',
+        luchtvochtigheid: 'relative_humidity_2m',
+        vochtigheid: 'relative_humidity_2m',
+        outdoor_humidity: 'relative_humidity_2m',
+        buiten_luchtvochtigheid: 'relative_humidity_2m',
+        dew_point: 'dew_point_2m',
+        dauwpunt: 'dew_point_2m',
+        feels_like: 'apparent_temperature',
+        gevoelstemperatuur: 'apparent_temperature',
+        rain: 'precipitation',
+        regen: 'precipitation',
+        neerslag: 'precipitation',
+        rain_probability: 'precipitation_probability',
+        neerslagkans: 'precipitation_probability',
+        wind: 'wind_speed_10m',
+        wind_speed: 'wind_speed_10m',
+        windsnelheid: 'wind_speed_10m',
+        clouds: 'cloud_cover',
+        bewolking: 'cloud_cover',
+        pressure: 'surface_pressure',
+        luchtdruk: 'surface_pressure',
+        solar: 'shortwave_radiation',
+        sun: 'shortwave_radiation',
+        zonnestraling: 'shortwave_radiation'
+    };
+    return aliases[key] || null;
+}
+
+/**
+ * Resolves exact home coordinates from HA `zone.home` first, then live GPS, then Brussels fallback.
+ */
+export function resolveHomeOrUserCoordinates(
+    haEntitiesOrDevices?: Record<string, any> | Array<any> | null,
+    userLocation?: { lat: number; lon: number } | null
+): { lat: number; lon: number; source: 'ha_home' | 'gps' | 'default' } {
+    let zoneHome: any = null;
+    if (Array.isArray(haEntitiesOrDevices)) {
+        zoneHome = haEntitiesOrDevices.find(d => d?.entity_id === 'zone.home');
+    } else if (haEntitiesOrDevices && typeof haEntitiesOrDevices === 'object') {
+        zoneHome = haEntitiesOrDevices['zone.home'];
+    }
+    const homeLat = Number(zoneHome?.attributes?.latitude);
+    const homeLon = Number(zoneHome?.attributes?.longitude);
+    if (Number.isFinite(homeLat) && Number.isFinite(homeLon) && (homeLat !== 0 || homeLon !== 0)) {
+        return { lat: homeLat, lon: homeLon, source: 'ha_home' };
+    }
+    if (
+        userLocation &&
+        Number.isFinite(userLocation.lat) &&
+        Number.isFinite(userLocation.lon) &&
+        (userLocation.lat !== 0 || userLocation.lon !== 0)
+    ) {
+        return { lat: userLocation.lat, lon: userLocation.lon, source: 'gps' };
+    }
+    return { lat: 50.8503, lon: 4.3517, source: 'default' };
+}
+
+/**
+ * Fetches hourly historical (and optionally future forecast) outdoor weather series from Open-Meteo
+ * in a single batched HTTP request (zero API key, instant, aligns 1-to-1 with HA sensor history).
+ */
+export async function fetchOpenMeteoWeatherSeries(params: {
+    lat: number;
+    lon: number;
+    metrics: WeatherGraphMetric[];
+    periodMs: number;
+    includeForecast?: boolean;
+    signal?: AbortSignal;
+}): Promise<{ seriesByMetric: Partial<Record<WeatherGraphMetric, GraphPoint[]>>; error?: string }> {
+    const uniqueMetrics = Array.from(new Set(params.metrics));
+    if (uniqueMetrics.length === 0) return { seriesByMetric: {} };
+
+    const nowMs = Date.now();
+    const startMs = nowMs - params.periodMs;
+    const pastDays = Math.min(92, Math.max(1, Math.ceil(params.periodMs / DAY_MS) + 1));
+    const forecastDays = params.includeForecast ? Math.min(7, Math.max(2, Math.ceil(params.periodMs / DAY_MS))) : 1;
+    const endMs = params.includeForecast ? nowMs + Math.min(3 * DAY_MS, Math.max(DAY_MS, params.periodMs)) : nowMs + 15 * 60 * 1000;
+
+    const url =
+        `https://api.open-meteo.com/v1/forecast` +
+        `?latitude=${params.lat.toFixed(4)}&longitude=${params.lon.toFixed(4)}` +
+        `&hourly=${uniqueMetrics.join(',')}` +
+        `&past_days=${pastDays}&forecast_days=${forecastDays}` +
+        `&timezone=auto`;
+
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        const onParentAbort = () => controller.abort();
+        if (params.signal) {
+            if (params.signal.aborted) {
+                clearTimeout(timeoutId);
+                return { seriesByMetric: {} };
+            }
+            params.signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+
+        try {
+            const res = await fetch(url, { signal: controller.signal });
+            if (!res.ok) {
+                return { seriesByMetric: {}, error: `Open-Meteo HTTP ${res.status}` };
+            }
+            const data = await res.json();
+            const hourly = data?.hourly;
+            const times: string[] = Array.isArray(hourly?.time) ? hourly.time : [];
+            if (times.length === 0) {
+                return { seriesByMetric: {}, error: 'Open-Meteo gaf geen uurlijkse tijdreeks terug.' };
+            }
+
+            const seriesByMetric: Partial<Record<WeatherGraphMetric, GraphPoint[]>> = {};
+            for (const metric of uniqueMetrics) {
+                const values: any[] = Array.isArray(hourly?.[metric]) ? hourly[metric] : [];
+                const pts: GraphPoint[] = [];
+                for (let i = 0; i < times.length && i < values.length; i++) {
+                    const ts = new Date(times[i]).getTime();
+                    const num = Number(values[i]);
+                    if (!Number.isFinite(ts) || !Number.isFinite(num)) continue;
+                    if (ts < startMs - HOUR_MS || ts > endMs) continue;
+                    pts.push({ x: ts, y: num });
+                }
+                seriesByMetric[metric] = pts;
+            }
+            return { seriesByMetric };
+        } finally {
+            clearTimeout(timeoutId);
+            if (params.signal) {
+                params.signal.removeEventListener('abort', onParentAbort);
+            }
+        }
+    } catch (e: any) {
+        if (e?.name === 'AbortError') return { seriesByMetric: {} };
+        return { seriesByMetric: {}, error: e?.message || 'Kon weerdata niet ophalen van Open-Meteo.' };
+    }
+}

@@ -26,7 +26,11 @@ import {
     validateFormula,
     extractAttributeTimeSeries,
     applyFormulaToPoints,
-    listTimeSeriesAttributeKeys
+    listTimeSeriesAttributeKeys,
+    WeatherGraphMetric,
+    WEATHER_GRAPH_METRICS,
+    normalizeWeatherMetric,
+    resolveHomeOrUserCoordinates
 } from '../../utils/graphData';
 import { supabase } from '../supabase';
 import {
@@ -672,14 +676,15 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'get_navigation_eta',
-            description: 'Berekent echte wegafstand en reistijd via OSRM wegennet-routing (auto, fiets, te voet) inclusief aankomsttijd en Google Maps routelink. Kan optioneel ook direct turn-by-turn navigatie op de telefoon starten.',
+            description: 'Berekent echte wegafstand en reistijd via OSRM wegennet-routing (auto, fiets, te voet) inclusief aankomsttijd. Kan met start_navigation=true direct turn-by-turn navigatie starten in Google Maps óf Waze (via exacte coördinaten of adres).',
             parameters: {
                 type: 'object',
                 properties: {
                     destination: { type: 'string', description: 'Bestemming (adres, stad of POI).' },
                     origin: { type: 'string', description: 'Optioneel vertrekpunt (indien leeg wordt de live GPS-locatie gebruikt).' },
                     mode: { type: 'string', enum: ['driving', 'walking', 'bicycling'], description: 'Vervoersmiddel (standaard driving).' },
-                    start_navigation: { type: 'boolean', description: 'Zet op true als de gebruiker expliciet vraagt om direct te navigeren / Google Maps te starten.' }
+                    start_navigation: { type: 'boolean', description: 'Zet op true als de gebruiker expliciet vraagt om direct te navigeren / Google Maps of Waze te starten.' },
+                    navigation_app: { type: 'string', enum: ['google_maps', 'waze'], description: 'Welke navigatie-app starten bij start_navigation=true: "waze" als de gebruiker om Waze vraagt, anders standaard "google_maps".' }
                 },
                 required: ['destination']
             }
@@ -707,7 +712,7 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'create_graph',
-            description: 'Maakt en opent een interactieve, automatisch bijwerkende grafiek voor één of meer bestaande Home Assistant sensoren. Ondersteunt zowel historische data (source="history") als live/toekomstige tijdreeksen uit sensor-attributen (source="attribute", bijv. uurprijzen vandaag + morgen, zonnepaneel- of weersvoorspellingen), én optionele wiskundige formules per reeks (formula) die bij elke update live worden herberekend op de actuele HA-data. Gebruik UITSLUITEND exacte entity_ids die je uit Home Assistant hebt bevestigd; inspecteer bij source="attribute" eerst de echte attribuutnamen via get_entity_state of get_energy_prices.',
+            description: 'Maakt en opent een interactieve, automatisch bijwerkende grafiek (ook met dubbele Y-as, bv. °C links + % rechts). Ondersteunt DRIE databronnen op dezelfde grafiek: (1) source="history" voor Home Assistant sensor-historie, (2) source="attribute" voor live/toekomstige HA tijdreeks-attributen (bv. uurprijzen vandaag+morgen), en (3) source="weather" voor LIVE lokaal buitenweer via Open-Meteo (buitentemperatuur, buitenluchtvochtigheid, dauwpunt, neerslag, wind, luchtdruk, zonnestraling — verleden én optioneel voorspelling). Zo kun je moeiteloos bv. binnensensor temperatuur & luchtvochtigheid samen met buitentemperatuur & buitenluchtvochtigheid op één dual-axis grafiek zetten!',
             parameters: {
                 type: 'object',
                 properties: {
@@ -715,31 +720,39 @@ const ORCHESTRATOR_TOOLS = [
                     entity_ids: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: 'Snelle lijst van exacte, bestaande Home Assistant entity_ids voor eenvoudige historische grafieken. Gebruik "series" zodra je live attribuut-tijdreeksen (bv. vooruitzichten vandaag+morgen), formules, labels of eenheden wilt instellen.'
+                        description: 'Snelle lijst van exacte, bestaande Home Assistant entity_ids voor eenvoudige historische grafieken. Gebruik "series" zodra je lokaal buitenweer (source="weather"), live attribuut-tijdreeksen, dubbele Y-as (yAxis), formules, labels of eenheden wilt combineren.'
                     },
                     series: {
                         type: 'array',
-                        description: 'Declaratieve reeksdefinities. Meerdere reeksen mogen dezelfde entity_id gebruiken (bv. één ruwe reeks + één berekende reeks met formula).',
+                        description: 'Declaratieve reeksdefinities. Je mag HA-sensoren (source="history"/"attribute") en lokaal buitenweer (source="weather") vrij combineren op dezelfde grafiek!',
                         items: {
                             type: 'object',
                             properties: {
-                                entity_id: { type: 'string', description: 'Exacte, bestaande Home Assistant entity_id.' },
-                                label: { type: 'string', description: 'Leesbare naam van deze reeks in de legende.' },
-                                source: { type: 'string', enum: ['history', 'attribute'], description: '"history" voor verleden via HA-historie (standaard); "attribute" voor tijdreeksen/voorspellingen in sensor-attributen (vandaag + morgen zodra beschikbaar).' },
+                                entity_id: { type: 'string', description: 'Exacte, bestaande Home Assistant entity_id (verplicht bij source="history"/"attribute"; optioneel/niet nodig bij source="weather").' },
+                                label: { type: 'string', description: 'Leesbare naam van deze reeks in de legende (bv. "Woonkamer °C", "Buitentemperatuur", "Buiten luchtvochtigheid").' },
+                                source: { type: 'string', enum: ['history', 'attribute', 'weather'], description: '"history" = HA-historie (standaard); "attribute" = tijdreeks in HA-attributen; "weather" = live lokaal buitenweer via Open-Meteo (werkt altijd, ook zonder HA-weersensor!).' },
+                                weather_metric: {
+                                    type: 'string',
+                                    enum: ['temperature_2m', 'relative_humidity_2m', 'dew_point_2m', 'apparent_temperature', 'precipitation', 'precipitation_probability', 'wind_speed_10m', 'cloud_cover', 'surface_pressure', 'shortwave_radiation'],
+                                    description: 'Bij source="weather": welke lokale buitenweer-grootheid te plotten (bv. "temperature_2m" voor buitentemperatuur, "relative_humidity_2m" voor buitenluchtvochtigheid).'
+                                },
+                                location_name: { type: 'string', description: 'Optioneel bij source="weather": plaatsnaam (laat leeg om automatisch de thuis-/GPS-locatie te gebruiken).' },
+                                latitude: { type: 'number', description: 'Optioneel bij source="weather": breedtegraad.' },
+                                longitude: { type: 'number', description: 'Optioneel bij source="weather": lengtegraad.' },
+                                include_forecast: { type: 'boolean', description: 'Optioneel bij source="weather": zet op true om naast de historische periode ook de komende weersvoorspelling te tonen.' },
                                 attribute_paths: { type: 'array', items: { type: 'string' }, description: 'Bij source="attribute": exacte attribuutnaam of namen (bv. ["prices"] of ["raw_today", "raw_tomorrow"] of ["today", "tomorrow"]).' },
                                 time_key: { type: 'string', description: 'Optioneel: veldnaam voor tijdstip in object-items (bv. "from", "start", "readingDate"). Wordt automatisch gedetecteerd indien weggelaten.' },
                                 value_key: { type: 'string', description: 'Optioneel: veldnaam voor numerieke waarde in object-items (bv. "price", "value"). Wordt automatisch gedetecteerd indien weggelaten.' },
-                                formula: { type: 'string', description: 'Optionele veilige wiskundige formule die live op elk tijdspunt wordt uitgerekend. Variabelen: x (sensorwaarde), hour (0-23), minute (0-59), day (0=zo..6=za), is_weekend (0 of 1), month (1-12). Ondersteunt + - * / % ^, haakjes, vergelijkingen, && || !, ternair (? :) en min(), max(), abs(), round(), floor(), ceil(), clamp(). Bv. "x * 1.06 + 0.115" of "(hour >= 7 && hour < 22 && !is_weekend) ? x + 0.13 : x + 0.09".' },
-                                unit: { type: 'string', description: 'Optionele eenheid voor y-as en tooltip (bv. "€/kWh", "°C", "W").' },
-                                decimals: { type: 'number', description: 'Optioneel aantal decimalen voor afronding en weergave (bv. 3 voor €/kWh).' },
-                                color: { type: 'string', description: 'Optionele hex-kleur (bv. "#6366f1", "#10b981").' },
-                                yAxis: { type: 'string', enum: ['left', 'right'], description: 'Optionele y-as positie.' }
-                            },
-                            required: ['entity_id']
+                                formula: { type: 'string', description: 'Optionele veilige wiskundige formule die live op elk tijdspunt wordt uitgerekend. Variabelen: x (waarde), hour (0-23), minute (0-59), day (0=zo..6=za), is_weekend (0 of 1), month (1-12).' },
+                                unit: { type: 'string', description: 'Optionele eenheid voor y-as en tooltip (bv. "°C", "%", "€/kWh", "W").' },
+                                decimals: { type: 'number', description: 'Optioneel aantal decimalen voor afronding en weergave.' },
+                                color: { type: 'string', description: 'Optionele hex-kleur (bv. "#6366f1", "#f59e0b", "#10b981", "#06b6d4").' },
+                                yAxis: { type: 'string', enum: ['left', 'right'], description: 'Y-as positie: gebruik "left" voor bv. °C en "right" voor bv. % zodat temperatuur en luchtvochtigheid elk hun eigen schaal krijgen.' }
+                            }
                         }
                     },
-                    period: { type: 'string', enum: ['1h', '6h', '24h', '48h', '7d', '30d'], description: 'Tijdsperiode voor historische grafieken (standaard 24h).' },
-                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar'], description: 'Grafiektype: "stepline" voor uurtarieven/kwartierprijzen, "line" voor vloeiende sensoren, "bar" voor balken.' }
+                    period: { type: 'string', enum: ['1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d'], description: 'Tijdsperiode voor historische + weer-grafieken (standaard 24h).' },
+                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar'], description: 'Grafiektype: "stepline" voor uurtarieven/kwartierprijzen, "line" voor vloeiende sensoren/weer, "bar" voor balken.' }
                 },
                 required: ['title']
             }
@@ -1148,6 +1161,8 @@ async function executeNavigationTool(args: any, userLocation?: { lat: number; lo
 
     const mode: 'driving' | 'walking' | 'bicycling' =
         ['driving', 'walking', 'bicycling'].includes(args.mode) ? args.mode : 'driving';
+    const navApp: 'google_maps' | 'waze' =
+        String(args.navigation_app || '').toLowerCase() === 'waze' ? 'waze' : 'google_maps';
 
     const customOrigin = (args.origin || '').trim();
     const mapsUrl = customOrigin
@@ -1169,19 +1184,30 @@ async function executeNavigationTool(args: any, userLocation?: { lat: number; lo
         }
     }
 
+    // Geocode destination FIRST so Waze receives exact ll=<lat>,<lon>&navigate=yes (starts route immediately without search screen!)
+    const destGeo = await geocodePlace(dest);
+
     let navigationLaunched = false;
+    let launchedNavUrl = mapsUrl;
     if (args.start_navigation === true) {
-        const navRes = await openTurnByTurnNavigation(dest, mode);
+        const navRes: any = await openTurnByTurnNavigation(
+            dest,
+            mode,
+            navApp,
+            destGeo ? { lat: destGeo.lat, lon: destGeo.lon } : null
+        );
         navigationLaunched = !!navRes.success;
+        if (navRes?.waze_url) launchedNavUrl = navRes.waze_url;
+        else if (navRes?.maps_url) launchedNavUrl = navRes.maps_url;
     }
 
-    const destGeo = await geocodePlace(dest);
     if (!destGeo) {
         return {
             found: false,
+            navigation_app: navApp,
             navigation_launched: navigationLaunched,
             error: `Bestemming "${dest}" niet gevonden via OpenStreetMap geocoding.`,
-            url: mapsUrl,
+            url: launchedNavUrl,
             maps_url: mapsUrl
         };
     }
@@ -1226,12 +1252,13 @@ async function executeNavigationTool(args: any, userLocation?: { lat: number; lo
         origin: originLabel,
         destination: destGeo.displayName,
         mode,
+        navigation_app: navApp,
         used_fallback_origin: usedFallbackOrigin,
         distance_km: distanceKm,
         duration_minutes: durationMin,
         eta_arrival_time: etaTime,
         navigation_launched: navigationLaunched,
-        url: mapsUrl,
+        url: launchedNavUrl,
         maps_url: mapsUrl
     };
 }
@@ -2088,13 +2115,13 @@ ${storedMems}
    - \`manage_google_docs\` & \`manage_google_sheets\` kunnen documenten en spreadsheets opzoeken, lezen, nieuw aanmaken en bewerken.
    - \`manage_email\` leest en zoekt Gmail; **veiligheid**: verstuur met \`action="send"\` alleen een e-mail als de gebruiker expliciet ontvanger, onderwerp/inhoud en verzendopdracht gaf (vraag anders kort bevestiging).
    - \`control_media_services\` bedient Spotify en zoekt/opent YouTube.
-   - \`get_navigation_eta\` berekent echte wegennet-routes via OSRM en kan met \`start_navigation=true\` direct Google Maps navigatie starten.
+   - \`get_navigation_eta\` berekent echte wegennet-routes via OSRM en kan met \`start_navigation=true\` direct turn-by-turn navigatie starten in **Google Maps** (\`navigation_app="google_maps"\`) én **Waze** (\`navigation_app="waze"\`). Gebruik voor een route in Waze altijd \`get_navigation_eta\` met \`start_navigation=true\` en \`navigation_app="waze"\`.
 5. **Stap-voor-stap Koken (\`cooking_assistant\`)**: Wanneer de gebruiker een gerecht wil maken of stap-voor-stap begeleiding vraagt, roep \`cooking_assistant\` aan met \`action="start_recipe"\` (met volledige ingrediëntenlijst en heldere, korte spreekbare stappen inclusief \`timer_minutes\` waar van toepassing). Geef bij elke stap alleen de actuele stap rustig door (niet alle 8 stappen in één keer oplezen!) zodat de gebruiker hands-free met "volgende stap" of de knoppen op het scherm kan koken.
 6. Roep gerust meerdere tools tegelijk aan in één beurt wanneer dat sneller is (ze worden parallel uitgevoerd).
 7. Controleer bij prijzen, eenheden en sensoren altijd de daadwerkelijke eenheid (€/kWh vs €/m³ vs €/liter) en naam voordat je antwoordt.
 8. Voor een camera-snapshot analyseer je het meegestuurde beeld nauwkeurig en beschrijf je wat je ziet.
 9. **Adaptief redeneren**: Behandel snelle dagelijkse vragen direct zelf. Alleen bij complexe vragen (meerstaps-optimalisatie, complexe automatiseringen, programmeren, wiskunde/logica, diepe analyse of hoog-risico advies) roep je \`consult_deep_reasoner\` aan met alle relevante context (nadat je eventuele live data eerst hebt opgehaald).
-10. **Interactieve & Berekende Grafieken (\`create_graph\`)**: Gebruik nooit verzonnen \`entity_id\`s. Wil de gebruiker een vooruitblik (zoals uurprijzen vandaag + morgen of zonnepaneel-/weersvoorspellingen) of een berekende reeks op basis van een formule (bv. tarief + netkosten/taksen of piek/dal), zoek dan eerst de echte Home Assistant-bronentiteit en haar tijdreeks-attributen op (via \`get_energy_prices\` of \`get_entity_state\`) en geef \`series\` met \`source: "attribute"\`, \`attribute_paths\`, \`formula\` en \`chart_type: "stepline"\` (voor uurtarieven) mee zodat de grafiek automatisch live blijft updaten.
+10. **Interactieve Multi-Source & Berekende Grafieken (\`create_graph\`)**: Gebruik nooit verzonnen Home Assistant \`entity_id\`s. Je KUNT wél moeiteloos **Home Assistant sensoren (\`source: "history"\` / \`"attribute"\`) én lokaal buitenweer via Open-Meteo (\`source: "weather"\`, met \`weather_metric\`: \`temperature_2m\`, \`relative_humidity_2m\`, \`dew_point_2m\`, \`precipitation\`, \`wind_speed_10m\`, \`cloud_cover\`, \`surface_pressure\`, \`shortwave_radiation\`) op dezelfde grafiek combineren**! Gebruik daarbij \`yAxis: "left"\` (bv. voor \`°C\`) en \`yAxis: "right"\` (bv. voor \`%\`) zodat temperatuur en luchtvochtigheid (binnen én buiten) haarscherp op één dual-axis grafiek verschijnen. Voor uurprijzen of vooruitzichten uit HA-attributen zoek je eerst de echte bronentiteit op en geef je \`source: "attribute"\`, \`attribute_paths\`, \`formula\` en \`chart_type: "stepline"\` mee.
 
 ### ANTWOORDSTIJL (DUBBEL KANAAL: MENSELIJKE SPRAAK + VISUEEL OVERZICHT):
 Geef altijd een natuurlijk, vlot antwoord zonder stijf taalgebruik. Gebruik daarbij twee gescheiden kanalen in je uiteindelijke antwoord:
@@ -2551,7 +2578,7 @@ function selectRelevantTools(
     ]);
 
     // 1. Weather, Navigation & Clock
-    if (/\b(weer|regen|buien|temperatuur|wind|voorspelling|paraplu|weather|route|navigeer|navigatie|rijtijd|file|verkeer|afstand|hoe\s+lang\s+rijden|timer|wekker|alarm|aftel|over\s+\d+\s*(min|sec|uur))\b/i.test(combined)) {
+    if (/\b(weer|regen|buien|temperatuur|luchtvochtigheid|vochtigheid|buiten|openweather|openmeteo|wind|voorspelling|paraplu|weather|route|navigeer|navigatie|waze|maps|rijden|rit|rijtijd|file|verkeer|afstand|hoe\s+lang\s+rijden|timer|wekker|alarm|aftel|over\s+\d+\s*(min|sec|uur))\b/i.test(combined)) {
         selectedNames.add('get_weather');
         selectedNames.add('get_navigation_eta');
         selectedNames.add('set_timer_or_alarm');
@@ -3600,17 +3627,21 @@ export async function runClientReActOrchestrator(
                                     ? fnArgs.entity_ids.map((id: any) => ({ entity_id: String(id || '').trim() }))
                                     : []);
                             const cleanedInputs = rawSeriesInput
-                                .filter((s: any) => s && typeof s.entity_id === 'string' && s.entity_id.trim().length > 0)
+                                .filter((s: any) => s && (
+                                    (typeof s.entity_id === 'string' && s.entity_id.trim().length > 0) ||
+                                    s.source === 'weather' ||
+                                    (typeof s.weather_metric === 'string' && s.weather_metric.trim().length > 0)
+                                ))
                                 .map((s: any) => ({
                                     ...s,
-                                    entity_id: s.entity_id.trim()
+                                    entity_id: typeof s.entity_id === 'string' ? s.entity_id.trim() : ''
                                 }));
                             const period = fnArgs.period || '24h';
                             const chartType: 'line' | 'stepline' | 'bar' =
                                 fnArgs.chart_type === 'stepline' || fnArgs.chart_type === 'bar' ? fnArgs.chart_type : 'line';
 
                             if (cleanedInputs.length === 0) {
-                                toolResult = { error: 'Geef minstens één geldige Home Assistant sensor op via "series" of "entity_ids".' };
+                                toolResult = { error: 'Geef minstens één geldige Home Assistant sensor of lokale buitenweer-reeks (source="weather") op via "series" of "entity_ids".' };
                             } else {
                                 const hasKnownDevices = Array.isArray(options.devices) && options.devices.length > 0;
                                 const deviceByLower = new Map<string, HADevice>();
@@ -3620,6 +3651,9 @@ export async function runClientReActOrchestrator(
                                     }
                                 }
 
+                                const defaultCoords = resolveHomeOrUserCoordinates(options.devices, options.location);
+                                const geocodedLocationCache = new Map<string, { lat: number; lon: number; name: string } | null>();
+
                                 const invalidIds: string[] = [];
                                 const formulaErrors: string[] = [];
                                 const attributeErrors: any[] = [];
@@ -3627,7 +3661,74 @@ export async function runClientReActOrchestrator(
                                 const previewStats: any[] = [];
 
                                 for (const item of cleanedInputs) {
-                                    const matched = hasKnownDevices ? deviceByLower.get(item.entity_id.toLowerCase()) : undefined;
+                                    const formula = typeof item.formula === 'string' && item.formula.trim() ? item.formula.trim() : undefined;
+                                    if (formula) {
+                                        const check = validateFormula(formula);
+                                        if (!check.valid) {
+                                            formulaErrors.push(`${item.label || item.entity_id || item.weather_metric || 'Reeks'}: ${check.error}`);
+                                            continue;
+                                        }
+                                    }
+
+                                    // Detect explicit or implicit Open-Meteo local weather series!
+                                    const matched = item.entity_id && hasKnownDevices ? deviceByLower.get(item.entity_id.toLowerCase()) : undefined;
+                                    let inferredWeatherMetric: WeatherGraphMetric | null =
+                                        item.source === 'weather' || item.weather_metric
+                                            ? normalizeWeatherMetric(item.weather_metric || item.entity_id.split('.').pop() || item.label)
+                                            : null;
+
+                                    // Safety net: if an LLM tried to invent a fake external weather entity_id (e.g. weather.openweather_temp), auto-upgrade to live Open-Meteo!
+                                    if (!inferredWeatherMetric && !matched && item.entity_id && /openweather|open_?meteo|local_?weather|outdoor_?(temp|hum)|buiten/i.test(`${item.entity_id} ${item.label || ''}`)) {
+                                        const hint = `${item.entity_id} ${item.label || ''}`.toLowerCase();
+                                        if (/vocht|hum/.test(hint)) inferredWeatherMetric = 'relative_humidity_2m';
+                                        else if (/dauwpunt|dew/.test(hint)) inferredWeatherMetric = 'dew_point_2m';
+                                        else if (/regen|neerslag|precip/.test(hint)) inferredWeatherMetric = 'precipitation';
+                                        else if (/wind/.test(hint)) inferredWeatherMetric = 'wind_speed_10m';
+                                        else if (/druk|press/.test(hint)) inferredWeatherMetric = 'surface_pressure';
+                                        else inferredWeatherMetric = 'temperature_2m';
+                                    }
+
+                                    if (item.source === 'weather' || inferredWeatherMetric) {
+                                        const metric: WeatherGraphMetric = inferredWeatherMetric || 'temperature_2m';
+                                        const meta = WEATHER_GRAPH_METRICS[metric];
+                                        let lat = typeof item.latitude === 'number' && Number.isFinite(item.latitude) ? item.latitude : defaultCoords.lat;
+                                        let lon = typeof item.longitude === 'number' && Number.isFinite(item.longitude) ? item.longitude : defaultCoords.lon;
+                                        let locName = typeof item.location_name === 'string' && item.location_name.trim() ? item.location_name.trim() : undefined;
+
+                                        if (locName && (typeof item.latitude !== 'number' || typeof item.longitude !== 'number')) {
+                                            const cacheKey = locName.toLowerCase();
+                                            if (!geocodedLocationCache.has(cacheKey)) {
+                                                const geo = await geocodePlace(locName);
+                                                geocodedLocationCache.set(cacheKey, geo ? { lat: geo.lat, lon: geo.lon, name: geo.displayName.split(',')[0] } : null);
+                                            }
+                                            const resolved = geocodedLocationCache.get(cacheKey);
+                                            if (resolved) {
+                                                lat = resolved.lat;
+                                                lon = resolved.lon;
+                                                locName = resolved.name;
+                                            }
+                                        }
+
+                                        validatedSeries.push({
+                                            entity_id: `weather.open_meteo.${metric}`,
+                                            label: (typeof item.label === 'string' && item.label.trim())
+                                                ? item.label.trim()
+                                                : (locName ? `${meta.defaultLabel} (${locName})` : meta.defaultLabel),
+                                            source: 'weather',
+                                            weather_metric: metric,
+                                            latitude: Number(lat.toFixed(4)),
+                                            longitude: Number(lon.toFixed(4)),
+                                            ...(locName ? { location_name: locName } : {}),
+                                            ...(item.include_forecast === true ? { include_forecast: true } : {}),
+                                            ...(formula ? { formula } : {}),
+                                            unit: (typeof item.unit === 'string' && item.unit.trim()) ? item.unit.trim() : meta.unit,
+                                            decimals: typeof item.decimals === 'number' && Number.isFinite(item.decimals) ? item.decimals : meta.decimals,
+                                            color: (typeof item.color === 'string' && item.color.trim()) ? item.color.trim() : meta.defaultColor,
+                                            ...(item.yAxis === 'left' || item.yAxis === 'right' ? { yAxis: item.yAxis } : {})
+                                        });
+                                        continue;
+                                    }
+
                                     if (hasKnownDevices && !matched) {
                                         if (!invalidIds.includes(item.entity_id)) invalidIds.push(item.entity_id);
                                         continue;
@@ -3635,15 +3736,6 @@ export async function runClientReActOrchestrator(
 
                                     const canonicalId = matched ? matched.entity_id : item.entity_id;
                                     const source: 'history' | 'attribute' = item.source === 'attribute' ? 'attribute' : 'history';
-                                    const formula = typeof item.formula === 'string' && item.formula.trim() ? item.formula.trim() : undefined;
-
-                                    if (formula) {
-                                        const check = validateFormula(formula);
-                                        if (!check.valid) {
-                                            formulaErrors.push(`${item.label || canonicalId}: ${check.error}`);
-                                            continue;
-                                        }
-                                    }
 
                                     let resolvedAttrPaths: string[] | undefined = Array.isArray(item.attribute_paths)
                                         ? item.attribute_paths.map((p: any) => String(p || '').trim()).filter(Boolean)
@@ -3725,6 +3817,32 @@ export async function runClientReActOrchestrator(
                                         ...(item.yAxis === 'left' || item.yAxis === 'right' ? { yAxis: item.yAxis } : {})
                                     });
                                 }
+
+                                // Auto-assign crisp Dual Y-Axes when mixing distinct units (e.g. °C + %) and yAxis wasn't explicitly set!
+                                const anyExplicitAxis = validatedSeries.some(s => s.yAxis === 'left' || s.yAxis === 'right');
+                                if (!anyExplicitAxis && validatedSeries.length >= 2) {
+                                    const normalizeUnitKey = (u?: string) => (u || '').trim().toLowerCase().replace(/\s+/g, '');
+                                    const distinctUnits = Array.from(new Set(validatedSeries.map(s => normalizeUnitKey(s.unit)).filter(Boolean)));
+                                    if (distinctUnits.length >= 2) {
+                                        // Prefer temperature (°C / °F) on left axis and humidity (%) on right axis
+                                        const leftUnitKey = distinctUnits.find(u => u.includes('°c') || u.includes('°f')) || distinctUnits[0];
+                                        for (const s of validatedSeries) {
+                                            const uKey = normalizeUnitKey(s.unit);
+                                            s.yAxis = (uKey && uKey !== leftUnitKey) ? 'right' : 'left';
+                                        }
+                                    }
+                                }
+
+                                // Ensure visually distinct colors when combining multiple series
+                                const smartPalette = ['#6366f1', '#10b981', '#f59e0b', '#06b6d4', '#ef4444', '#a78bfa'];
+                                const usedColors = new Set<string>();
+                                validatedSeries.forEach((s, idx) => {
+                                    if (!s.color || usedColors.has(s.color.toLowerCase())) {
+                                        const nextColor = smartPalette.find(c => !usedColors.has(c)) || smartPalette[idx % smartPalette.length];
+                                        s.color = nextColor;
+                                    }
+                                    usedColors.add(s.color.toLowerCase());
+                                });
 
                                 if (invalidIds.length > 0) {
                                     const stopWords = new Set(['sensor', 'binary_sensor', 'current', 'value', 'state', 'price', 'prices', 'the', 'van', 'de', 'het']);

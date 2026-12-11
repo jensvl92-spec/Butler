@@ -5,6 +5,11 @@ import { useApp } from '../lib/AppContext';
 import { buildHAUrl, sanitizeHAToken, fetchWithTimeout } from '../utils/home-assistant';
 import {
     GraphPoint,
+    WeatherGraphMetric,
+    WEATHER_GRAPH_METRICS,
+    normalizeWeatherMetric,
+    resolveHomeOrUserCoordinates,
+    fetchOpenMeteoWeatherSeries,
     resolvePeriodMs,
     applyFormulaToPoints,
     extractAttributeTimeSeries
@@ -16,10 +21,15 @@ export interface GraphSeries {
     label: string;
     color?: string;
     yAxis?: 'left' | 'right';
-    source?: 'history' | 'attribute';
+    source?: 'history' | 'attribute' | 'weather';
     attribute_paths?: string[];
     time_key?: string;
     value_key?: string;
+    weather_metric?: WeatherGraphMetric;
+    latitude?: number;
+    longitude?: number;
+    location_name?: string;
+    include_forecast?: boolean;
     formula?: string;
     unit?: string;
     decimals?: number;
@@ -82,6 +92,7 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
     warning?: string | undefined;
 }) => {
     const isAttributeGraph = graph.series.some(s => s.source === 'attribute');
+    const hasWeatherSeries = graph.series.some(s => s.source === 'weather');
     const hasFormula = graph.series.some(s => Boolean(s.formula && s.formula.trim()));
 
     // Build series array indexed by position (supports multiple series sharing the same entity_id)
@@ -137,13 +148,66 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
         const primaryUnit = graph.series.find(s => s.unit)?.unit;
         const primaryDecimals = graph.series.find(s => typeof s.decimals === 'number')?.decimals;
 
-        const formatYAxis = (val: number) => {
+        const formatAxisValue = (val: number, unit?: string, decimals?: number) => {
             if (!Number.isFinite(val)) return '';
-            const formatted = typeof primaryDecimals === 'number'
-                ? val.toFixed(primaryDecimals)
-                : Number(val.toFixed(3)).toString();
-            return primaryUnit ? `${formatted} ${primaryUnit}` : formatted;
+            const formatted = typeof decimals === 'number'
+                ? val.toFixed(decimals)
+                : Number(val.toFixed(1)).toString();
+            return unit ? `${formatted} ${unit}` : formatted;
         };
+
+        // SOTA Dual Y-Axis support for 2, 3, 4+ series (e.g. Indoor+Outdoor °C on left, Indoor+Outdoor % on right)
+        let yaxisConfig: ApexOptions['yaxis'];
+        if (hasRightAxis) {
+            const leftSeries = graph.series.filter(s => s.yAxis !== 'right');
+            const rightSeries = graph.series.filter(s => s.yAxis === 'right');
+            const firstLeft = leftSeries[0];
+            const firstRight = rightSeries[0];
+            const leftUnit = leftSeries.find(s => s.unit)?.unit;
+            const leftDec = leftSeries.find(s => typeof s.decimals === 'number')?.decimals;
+            const rightUnit = rightSeries.find(s => s.unit)?.unit;
+            const rightDec = rightSeries.find(s => typeof s.decimals === 'number')?.decimals;
+
+            let shownLeft = false;
+            let shownRight = false;
+
+            yaxisConfig = graph.series.map(s => {
+                const isRight = s.yAxis === 'right';
+                if (isRight) {
+                    const showAxis = !shownRight;
+                    shownRight = true;
+                    return {
+                        seriesName: firstRight?.label || s.label,
+                        opposite: true,
+                        show: showAxis,
+                        title: showAxis ? { text: rightUnit || 'Rechts' } : undefined,
+                        labels: {
+                            formatter: (v: number) => formatAxisValue(v, rightUnit, rightDec)
+                        }
+                    };
+                }
+                const showAxis = !shownLeft;
+                shownLeft = true;
+                return {
+                    seriesName: firstLeft?.label || s.label,
+                    opposite: false,
+                    show: showAxis,
+                    title: showAxis ? { text: leftUnit || 'Links' } : undefined,
+                    labels: {
+                        formatter: (v: number) => formatAxisValue(v, leftUnit, leftDec)
+                    }
+                };
+            });
+        } else {
+            yaxisConfig = {
+                labels: {
+                    formatter: (val: number) => formatAxisValue(val, primaryUnit, primaryDecimals)
+                }
+            };
+        }
+
+        const hasBothIndoorAndWeather =
+            hasWeatherSeries && graph.series.some(s => s.source !== 'weather');
 
         return {
             chart: {
@@ -157,7 +221,11 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
             theme: { mode: 'dark' },
             stroke: {
                 curve: graph.chartType === 'stepline' ? 'stepline' : 'smooth',
-                width: apexType === 'bar' ? 0 : 2
+                width: apexType === 'bar' ? 0 : 2.2,
+                // Dashed lines for outdoor weather when overlaid with solid indoor HA sensors -> instant visual clarity!
+                dashArray: hasBothIndoorAndWeather
+                    ? graph.series.map(s => (s.source === 'weather' ? 6 : 0))
+                    : 0
             },
             dataLabels: { enabled: false },
             xaxis: {
@@ -167,23 +235,7 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
                 max: maxTime,
                 tooltip: { enabled: false }
             },
-            yaxis: hasRightAxis
-                ? [
-                    {
-                        title: { text: 'Left Axis' },
-                        seriesName: graph.series.filter(s => s.yAxis !== 'right').map(s => s.label)
-                    },
-                    {
-                        opposite: true,
-                        title: { text: 'Right Axis' },
-                        seriesName: graph.series.filter(s => s.yAxis === 'right').map(s => s.label)
-                    }
-                ]
-                : {
-                    labels: {
-                        formatter: formatYAxis
-                    }
-                },
+            yaxis: yaxisConfig,
             annotations: showNowMarker
                 ? {
                     xaxis: [
@@ -222,10 +274,11 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
             colors: graph.series.map((s, i) => s.color || defaultColors[i % defaultColors.length]),
             grid: { borderColor: 'var(--border)' }
         };
-    }, [graph, apexType, isAttributeGraph, minDataX, maxDataX]);
+    }, [graph, apexType, isAttributeGraph, hasWeatherSeries, minDataX, maxDataX]);
 
     const subtitleBadges = [
         isAttributeGraph ? 'Live' : graph.period,
+        hasWeatherSeries ? 'Lokaal Weer' : null,
         `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}`,
         hasFormula ? 'Formule' : null
     ].filter(Boolean).join(' • ');
@@ -365,9 +418,10 @@ export function Graphs({ onBack }: GraphsProps) {
         } catch { }
     }, [graphs]);
 
-    // Fetch live HA history and/or attribute time-series + evaluate any AI formulas
+    // Fetch live HA history/attribute time-series AND/OR local Open-Meteo weather series + evaluate any AI formulas
     const fetchGraphData = useCallback(async (graph: GraphConfig, signal?: AbortSignal) => {
-        if (!activeConnection) return;
+        const hasHASeries = graph.series.some(s => s.source !== 'weather');
+        if (hasHASeries && !activeConnection) return;
 
         setLoading(prev => ({ ...prev, [graph.id]: true }));
         setErrors(prev => ({ ...prev, [graph.id]: '' }));
@@ -377,18 +431,49 @@ export function Graphs({ onBack }: GraphsProps) {
             const now = new Date();
             const periodMs = resolvePeriodMs(graph.period);
             const startTime = new Date(now.getTime() - periodMs);
-            const token = sanitizeHAToken(activeConnection.api_token || (activeConnection as any).token || '');
+            const token = activeConnection ? sanitizeHAToken(activeConnection.api_token || (activeConnection as any).token || '') : '';
             const hasKnownEntityMap = entityStates && Object.keys(entityStates).length > 0;
+            const fallbackCoords = resolveHomeOrUserCoordinates(entityStates, null);
 
             // Deduplicate HA fetches when multiple series share the same entity_id (e.g. raw + formula)
             const liveStatePromises = new Map<string, Promise<{ stateObj: any | null; httpStatus?: number; error?: string }>>();
             const historyPromises = new Map<string, Promise<{ points: GraphPoint[]; httpStatus?: number; error?: string }>>();
 
+            // Batch Open-Meteo weather series sharing the same coordinates & forecast mode into ONE single HTTP request!
+            const weatherBuckets = new Map<string, { lat: number; lon: number; includeForecast: boolean; metrics: Set<WeatherGraphMetric> }>();
+            for (const s of graph.series) {
+                if (s.source !== 'weather') continue;
+                const metric = normalizeWeatherMetric(s.weather_metric || s.entity_id.split('.').pop());
+                if (!metric) continue;
+                const lat = typeof s.latitude === 'number' && Number.isFinite(s.latitude) ? s.latitude : fallbackCoords.lat;
+                const lon = typeof s.longitude === 'number' && Number.isFinite(s.longitude) ? s.longitude : fallbackCoords.lon;
+                const incFc = Boolean(s.include_forecast);
+                const key = `${lat.toFixed(3)},${lon.toFixed(3)},${incFc ? 1 : 0}`;
+                if (!weatherBuckets.has(key)) {
+                    weatherBuckets.set(key, { lat, lon, includeForecast: incFc, metrics: new Set() });
+                }
+                weatherBuckets.get(key)!.metrics.add(metric);
+            }
+            const weatherBatchPromises = new Map<string, Promise<{ seriesByMetric: Partial<Record<WeatherGraphMetric, GraphPoint[]>>; error?: string }>>();
+            for (const [key, bucket] of weatherBuckets.entries()) {
+                weatherBatchPromises.set(
+                    key,
+                    fetchOpenMeteoWeatherSeries({
+                        lat: bucket.lat,
+                        lon: bucket.lon,
+                        metrics: Array.from(bucket.metrics),
+                        periodMs,
+                        includeForecast: bucket.includeForecast,
+                        signal
+                    })
+                );
+            }
+
             const getLiveEntityState = (entityId: string) => {
                 if (!liveStatePromises.has(entityId)) {
                     liveStatePromises.set(entityId, (async () => {
                         try {
-                            const url = buildHAUrl(`/api/states/${encodeURIComponent(entityId)}`, activeConnection.api_url);
+                            const url = buildHAUrl(`/api/states/${encodeURIComponent(entityId)}`, activeConnection!.api_url);
                             const res = await fetchWithTimeout(url, {
                                 headers: { Authorization: `Bearer ${token}` }
                             }, 15000);
@@ -399,7 +484,6 @@ export function Graphs({ onBack }: GraphsProps) {
                             if (res.status === 404) {
                                 return { stateObj: null, httpStatus: 404 };
                             }
-                            // Fallback to cached WebSocket state if REST returned transient error
                             if (entityStates?.[entityId]) {
                                 return { stateObj: entityStates[entityId] };
                             }
@@ -420,7 +504,7 @@ export function Graphs({ onBack }: GraphsProps) {
                     historyPromises.set(entityId, (async () => {
                         try {
                             const historyPath = `/api/history/period/${encodeURIComponent(startTime.toISOString())}`;
-                            const url = `${buildHAUrl(historyPath, activeConnection.api_url)}?filter_entity_id=${encodeURIComponent(entityId)}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response=1&no_attributes=1`;
+                            const url = `${buildHAUrl(historyPath, activeConnection!.api_url)}?filter_entity_id=${encodeURIComponent(entityId)}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response=1&no_attributes=1`;
 
                             const res = await fetchWithTimeout(url, {
                                 headers: { Authorization: `Bearer ${token}` }
@@ -465,42 +549,66 @@ export function Graphs({ onBack }: GraphsProps) {
             await Promise.all(graph.series.map(async (s, idx) => {
                 if (signal?.aborted) return;
                 try {
-                    const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
                     let rawPoints: GraphPoint[] = [];
 
-                    if (s.source === 'attribute') {
-                        const { stateObj, httpStatus, error: fetchErr } = await getLiveEntityState(s.entity_id);
-                        if (signal?.aborted) return;
-
-                        if (!stateObj) {
-                            if (httpStatus === 404 || !existsInHA) {
-                                if (!missingEntities.includes(s.entity_id)) missingEntities.push(s.entity_id);
-                            } else {
-                                lastFetchError = fetchErr || (httpStatus ? `HTTP ${httpStatus}` : 'netwerkfout');
-                                networkFailedEntities.push(s.entity_id);
-                            }
+                    if (s.source === 'weather') {
+                        const metric = normalizeWeatherMetric(s.weather_metric || s.entity_id.split('.').pop());
+                        if (!metric) {
+                            networkFailedEntities.push(s.label || s.entity_id);
+                            lastFetchError = `Onbekende weermetiek: ${s.weather_metric || s.entity_id}`;
                             allSeriesPoints[idx] = [];
                             return;
                         }
-
-                        const extracted = extractAttributeTimeSeries(stateObj.attributes, {
-                            attributePaths: s.attribute_paths,
-                            timeKey: s.time_key,
-                            valueKey: s.value_key,
-                            extendLastStep: graph.chartType === 'stepline'
-                        });
-                        rawPoints = extracted.points;
+                        const lat = typeof s.latitude === 'number' && Number.isFinite(s.latitude) ? s.latitude : fallbackCoords.lat;
+                        const lon = typeof s.longitude === 'number' && Number.isFinite(s.longitude) ? s.longitude : fallbackCoords.lon;
+                        const incFc = Boolean(s.include_forecast);
+                        const key = `${lat.toFixed(3)},${lon.toFixed(3)},${incFc ? 1 : 0}`;
+                        const res = await weatherBatchPromises.get(key);
+                        if (signal?.aborted) return;
+                        if (res?.error) {
+                            lastFetchError = res.error;
+                            networkFailedEntities.push(s.label || WEATHER_GRAPH_METRICS[metric].defaultLabel);
+                            allSeriesPoints[idx] = [];
+                            return;
+                        }
+                        rawPoints = res?.seriesByMetric?.[metric] || [];
                     } else {
-                        const { points, httpStatus, error: fetchErr } = await getHistoryPoints(s.entity_id);
-                        if (signal?.aborted) return;
+                        const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
 
-                        if (httpStatus || fetchErr) {
-                            lastFetchError = fetchErr || `HTTP ${httpStatus}`;
-                            networkFailedEntities.push(s.entity_id);
-                            allSeriesPoints[idx] = [];
-                            return;
+                        if (s.source === 'attribute') {
+                            const { stateObj, httpStatus, error: fetchErr } = await getLiveEntityState(s.entity_id);
+                            if (signal?.aborted) return;
+
+                            if (!stateObj) {
+                                if (httpStatus === 404 || !existsInHA) {
+                                    if (!missingEntities.includes(s.entity_id)) missingEntities.push(s.entity_id);
+                                } else {
+                                    lastFetchError = fetchErr || (httpStatus ? `HTTP ${httpStatus}` : 'netwerkfout');
+                                    networkFailedEntities.push(s.entity_id);
+                                }
+                                allSeriesPoints[idx] = [];
+                                return;
+                            }
+
+                            const extracted = extractAttributeTimeSeries(stateObj.attributes, {
+                                attributePaths: s.attribute_paths,
+                                timeKey: s.time_key,
+                                valueKey: s.value_key,
+                                extendLastStep: graph.chartType === 'stepline'
+                            });
+                            rawPoints = extracted.points;
+                        } else {
+                            const { points, httpStatus, error: fetchErr } = await getHistoryPoints(s.entity_id);
+                            if (signal?.aborted) return;
+
+                            if (httpStatus || fetchErr) {
+                                lastFetchError = fetchErr || `HTTP ${httpStatus}`;
+                                networkFailedEntities.push(s.entity_id);
+                                allSeriesPoints[idx] = [];
+                                return;
+                            }
+                            rawPoints = points;
                         }
-                        rawPoints = points;
                     }
 
                     let finalPoints = rawPoints;
@@ -516,13 +624,16 @@ export function Graphs({ onBack }: GraphsProps) {
                     allSeriesPoints[idx] = finalPoints;
                     if (finalPoints.length > 0) {
                         hasAnyData = true;
-                    } else if (!existsInHA && !missingEntities.includes(s.entity_id)) {
-                        missingEntities.push(s.entity_id);
+                    } else if (s.source !== 'weather') {
+                        const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
+                        if (!existsInHA && !missingEntities.includes(s.entity_id)) {
+                            missingEntities.push(s.entity_id);
+                        }
                     }
                 } catch (e: any) {
                     if (signal?.aborted || e?.name === 'AbortError') return;
                     lastFetchError = e?.message || 'netwerkfout';
-                    networkFailedEntities.push(s.entity_id);
+                    networkFailedEntities.push(s.label || s.entity_id);
                     allSeriesPoints[idx] = [];
                 }
             }));
@@ -537,7 +648,7 @@ export function Graphs({ onBack }: GraphsProps) {
                 } else if (missingEntities.length > 0) {
                     msg = `Sensoren bestaan niet in Home Assistant: ${missingEntities.join(', ')}`;
                 } else if (networkFailedEntities.length > 0) {
-                    msg = `Kon grafiekdata niet ophalen uit Home Assistant (${lastFetchError || 'verbindingsfout'})`;
+                    msg = `Kon grafiekdata niet ophalen (${lastFetchError || 'verbindingsfout'})`;
                 }
                 setErrors(prev => ({ ...prev, [graph.id]: msg }));
             } else {
@@ -547,6 +658,9 @@ export function Graphs({ onBack }: GraphsProps) {
                 }
                 if (formulaErrors.length > 0) {
                     warnParts.push(`Formulefout: ${formulaErrors.join('; ')}`);
+                }
+                if (networkFailedEntities.length > 0) {
+                    warnParts.push(`Kon deels niet laden: ${networkFailedEntities.join(', ')}`);
                 }
                 if (warnParts.length > 0) {
                     setWarnings(prev => ({ ...prev, [graph.id]: warnParts.join(' • ') }));
@@ -563,7 +677,7 @@ export function Graphs({ onBack }: GraphsProps) {
     }, [activeConnection, entityStates]);
 
     const graphSignature = graphs
-        .map(g => `${g.id}:${g.period}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
+        .map(g => `${g.id}:${g.period}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${s.weather_metric || ''}:${s.latitude ?? ''},${s.longitude ?? ''}:${s.include_forecast ? 1 : 0}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
         .join('|');
 
     // Automatically re-render live attribute-based graphs whenever HA pushes an updated state over WebSocket

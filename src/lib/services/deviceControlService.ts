@@ -245,9 +245,60 @@ export async function startNativeAlarm(hour: number, minute: number, message: st
     }
 }
 
-export async function openTurnByTurnNavigation(destination: string, mode: 'driving' | 'walking' | 'bicycling' = 'driving') {
+export async function openTurnByTurnNavigation(
+    destination: string,
+    mode: 'driving' | 'walking' | 'bicycling' = 'driving',
+    app: 'google_maps' | 'waze' = 'google_maps',
+    coords?: { lat: number; lon: number } | null
+) {
     const cleanDest = (destination || '').trim();
     if (!cleanDest) return { error: 'Geen bestemming opgegeven.' };
+
+    const hasValidCoords =
+        coords &&
+        typeof coords.lat === 'number' &&
+        typeof coords.lon === 'number' &&
+        Number.isFinite(coords.lat) &&
+        Number.isFinite(coords.lon);
+
+    if (app === 'waze') {
+        // Official Waze Deep Link API: use ll=<lat>,<lon>&navigate=yes for instant route start without search picker,
+        // or q=<query>&navigate=yes when coordinates aren't available. Never combine q and ll together.
+        const llParam = hasValidCoords ? `${coords!.lat.toFixed(6)},${coords!.lon.toFixed(6)}` : '';
+        const wazeSchemeUrl = hasValidCoords
+            ? `waze://?ll=${llParam}&navigate=yes`
+            : `waze://?q=${encodeURIComponent(cleanDest)}&navigate=yes`;
+        const wazeUniversalUrl = hasValidCoords
+            ? `https://waze.com/ul?ll=${llParam}&navigate=yes`
+            : `https://waze.com/ul?q=${encodeURIComponent(cleanDest)}&navigate=yes`;
+
+        try {
+            if (Capacitor.isNativePlatform()) {
+                try {
+                    await DeviceControlPlugin.openUri({ uri: wazeSchemeUrl, packageName: 'com.waze' });
+                } catch {
+                    try {
+                        await DeviceControlPlugin.openUri({ uri: wazeUniversalUrl, packageName: 'com.waze' });
+                    } catch {
+                        await Browser.open({ url: wazeUniversalUrl });
+                    }
+                }
+            } else {
+                window.open(wazeUniversalUrl, '_blank', 'noopener,noreferrer');
+            }
+            return {
+                success: true,
+                app: 'waze',
+                destination: cleanDest,
+                used_coordinates: Boolean(hasValidCoords),
+                mode,
+                waze_url: wazeUniversalUrl,
+                maps_url: wazeUniversalUrl
+            };
+        } catch (e: any) {
+            return { error: e?.message || 'Kon Waze-navigatie niet starten.', waze_url: wazeUniversalUrl };
+        }
+    }
 
     const modeCode = mode === 'walking' ? 'w' : mode === 'bicycling' ? 'b' : 'd';
     const navUrl = `google.navigation:q=${encodeURIComponent(cleanDest)}&mode=${modeCode}`;
@@ -263,7 +314,7 @@ export async function openTurnByTurnNavigation(destination: string, mode: 'drivi
         } else {
             window.open(webMaps, '_blank', 'noopener,noreferrer');
         }
-        return { success: true, destination: cleanDest, mode, maps_url: webMaps };
+        return { success: true, app: 'google_maps', destination: cleanDest, mode, maps_url: webMaps };
     } catch (e: any) {
         return { error: e?.message || 'Kon navigatie niet openen.', maps_url: webMaps };
     }

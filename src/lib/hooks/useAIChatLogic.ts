@@ -857,7 +857,7 @@ export function useAIChatLogic() {
             }
 
             // 2. Acquire GPS / home coordinates (NON-BLOCKING unless query actually needs live location!)
-            const needsLiveGps = /\b(weer|regen|buien|temperatuur|voorspelling|route|navigeer|navigatie|rijtijd|file|afstand|dichtstbij|in\s+de\s+buurt|waar\s+ben\s+ik|weather|traffic|directions|nearby)\b/i.test(effectiveText);
+            const needsLiveGps = /\b(weer|regen|buien|temperatuur|luchtvochtigheid|vochtigheid|buitentemperatuur|buiten|openweather|openmeteo|voorspelling|route|navigeer|navigatie|waze|rijtijd|file|afstand|dichtstbij|in\s+de\s+buurt|waar\s+ben\s+ik|weather|traffic|directions|nearby)\b/i.test(effectiveText);
             let userLocation: { lat: number; lon: number } | null = null;
             if (options?.forcedLocation) {
                 userLocation = options.forcedLocation;

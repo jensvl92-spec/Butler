@@ -389,6 +389,69 @@ class DeviceControlPlugin : Plugin() {
                 return
             }
 
+            if (appName == "waze" && query.isNotEmpty()) {
+                val isCoords = Regex("^-?\\d+(?:\\.\\d+)?,\\s*-?\\d+(?:\\.\\d+)?$").matches(query)
+                val cleanCoords = query.replace(" ", "")
+                val wazeSchemeUri = if (isCoords) {
+                    "waze://?ll=$cleanCoords&navigate=yes"
+                } else {
+                    "waze://?q=${Uri.encode(query)}&navigate=yes"
+                }
+                val wazeWebUri = if (isCoords) {
+                    "https://waze.com/ul?ll=$cleanCoords&navigate=yes"
+                } else {
+                    "https://waze.com/ul?q=${Uri.encode(query)}&navigate=yes"
+                }
+                var startedNav = false
+                try {
+                    val wazeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(wazeSchemeUri)).apply {
+                        setPackage("com.waze")
+                    }
+                    startIntentSafely(wazeIntent)
+                    startedNav = true
+                } catch (_: Exception) {
+                    try {
+                        val ulIntent = Intent(Intent.ACTION_VIEW, Uri.parse(wazeWebUri)).apply {
+                            setPackage("com.waze")
+                        }
+                        startIntentSafely(ulIntent)
+                        startedNav = true
+                    } catch (_: Exception) {
+                        startIntentSafely(Intent(Intent.ACTION_VIEW, Uri.parse(wazeWebUri)))
+                        startedNav = true
+                    }
+                }
+                call.resolve(
+                    JSObject()
+                        .put("opened", true)
+                        .put("navigating", startedNav)
+                        .put("app", "waze")
+                        .put("query", query)
+                )
+                return
+            }
+
+            if ((appName == "maps" || appName == "google maps") && query.isNotEmpty()) {
+                val navUri = "google.navigation:q=${Uri.encode(query)}&mode=d"
+                val webUri = "https://www.google.com/maps/dir/?api=1&destination=${Uri.encode(query)}&travelmode=driving"
+                try {
+                    val mapsIntent = Intent(Intent.ACTION_VIEW, Uri.parse(navUri)).apply {
+                        setPackage("com.google.android.apps.maps")
+                    }
+                    startIntentSafely(mapsIntent)
+                } catch (_: Exception) {
+                    startIntentSafely(Intent(Intent.ACTION_VIEW, Uri.parse(webUri)))
+                }
+                call.resolve(
+                    JSObject()
+                        .put("opened", true)
+                        .put("navigating", true)
+                        .put("app", "google_maps")
+                        .put("query", query)
+                )
+                return
+            }
+
             val pkg = packageMap[appName] ?: appName
             val launchIntent = pm.getLaunchIntentForPackage(pkg)
             if (launchIntent != null) {
