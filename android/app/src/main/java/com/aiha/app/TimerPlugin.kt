@@ -67,4 +67,65 @@ class TimerPlugin : Plugin() {
             call.reject("Failed to set alarm: ${e.message}")
         }
     }
+
+    @PluginMethod
+    fun showAlarms(call: PluginCall) {
+        try {
+            startIntentSafely(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("Kon wekkers niet tonen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun showTimers(call: PluginCall) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                startIntentSafely(Intent(AlarmClock.ACTION_SHOW_TIMERS))
+            } else {
+                startIntentSafely(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+            }
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("Kon timers niet tonen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun dismissAlarm(call: PluginCall) {
+        val message = (call.getString("message") ?: "").trim()
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                    if (message.isNotEmpty()) {
+                        putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_LABEL)
+                        putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                    } else {
+                        putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_NEXT)
+                    }
+                }
+                startIntentSafely(intent)
+                call.resolve()
+            } else {
+                call.reject("Wekker annuleren vereist Android 6.0+.")
+            }
+        } catch (e: Exception) {
+            call.reject("Kon wekker niet annuleren: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun dismissTimer(call: PluginCall) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                startIntentSafely(Intent(AlarmClock.ACTION_DISMISS_TIMER))
+                call.resolve()
+            } else {
+                call.reject("Timer annuleren vereist Android 8.0+.")
+            }
+        } catch (e: Exception) {
+            call.reject("Kon timer niet annuleren: ${e.message}")
+        }
+    }
 }

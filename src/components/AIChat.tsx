@@ -5,10 +5,23 @@ import { useAIChatLogic } from '../lib/hooks/useAIChatLogic'
 import { useDeepgramVoice } from '../lib/hooks/useDeepgramVoice'
 import { supabase } from '../lib/supabase'
 import { saveHAAutomation, manageHATodoItem } from '../utils/ha-api'
-import { startNativeTimer, openExternalUrl, openTurnByTurnNavigation } from '../lib/services/deviceControlService'
+import {
+  startNativeTimer,
+  openExternalUrl,
+  openTurnByTurnNavigation,
+  prepareAttachmentFromFile,
+  consumePendingShare,
+  consumePendingNfc,
+  addShareAndNfcListeners,
+  getNfcMappings,
+  saveNfcMapping,
+  SharedPayload,
+  ScannedNfcTag
+} from '../lib/services/deviceControlService'
 import { LiveCameraPlayer } from './LiveCameraPlayer'
 import { SettingsProposalCard, SecureSetupCard } from './SettingsProposalCard'
 import { SetupSuggestionBanner } from './SetupSuggestionBanner'
+import { NotificationReplyProposalCard, PhonePermissionCard } from './PhoneActionCards'
 
 // @ts-ignore
 import { logger } from '../utils/logger'
@@ -257,6 +270,11 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
   const [expandedYaml, setExpandedYaml] = useState<Record<string, boolean>>({})
   const [expandedIngredients, setExpandedIngredients] = useState<Record<string, boolean>>({})
   const [startedTimers, setStartedTimers] = useState<Record<string, boolean>>({})
+  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName: string; dataUrl: string }>>([])
+  const [unmappedNfcTag, setUnmappedNfcTag] = useState<ScannedNfcTag | null>(null)
+  const [nfcCommandInput, setNfcCommandInput] = useState('')
+  const [nfcLabelInput, setNfcLabelInput] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const chatEndRef = useRef<HTMLDivElement>(null)
 
   const isWhisperRef = useRef(false)
@@ -356,6 +374,70 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
     return () => window.removeEventListener('butler-ask-settings-help', handleSettingsHelp);
   }, [disableGlobalVoiceListeners, sendMessage]);
 
+  // Native Android Share Receiver (Text, Images/Receipts, PDFs) & Foreground NFC Tag Handler
+  useEffect(() => {
+    if (disableGlobalVoiceListeners) return;
+
+    const handleShare = (share: SharedPayload) => {
+      if (!share) return;
+      if (share.kind === 'text' && share.text) {
+        setInputText(prev => (prev ? `${prev}\n${share.text}` : share.text || ''));
+      } else if ((share.kind === 'image' || share.kind === 'pdf') && share.dataUrl) {
+        setPendingAttachments(prev => [
+          ...prev.slice(-2),
+          {
+            kind: share.kind as 'image' | 'pdf',
+            mimeType: share.mimeType,
+            fileName: share.fileName || (share.kind === 'pdf' ? 'document.pdf' : 'foto.jpg'),
+            dataUrl: share.dataUrl!
+          }
+        ]);
+        if (share.text) setInputText(share.text);
+      }
+    };
+
+    const handleNfc = (tag: ScannedNfcTag) => {
+      if (!tag) return;
+      // 1. Direct NDEF text command (e.g. "Zet woonkamerlicht op 30%")
+      if (tag.text && tag.text.trim().length >= 3) {
+        sendMessage(tag.text.trim());
+        return;
+      }
+      // 2. NDEF butler://cmd?q=... URI
+      if (tag.uri && tag.uri.toLowerCase().startsWith('butler://')) {
+        try {
+          const u = new URL(tag.uri.replace(/^butler:\/\//i, 'https://butler.local/'));
+          const q = u.searchParams.get('q') || u.searchParams.get('cmd');
+          if (q) {
+            sendMessage(q);
+            return;
+          }
+        } catch { }
+      }
+      // 3. Saved local UID mapping
+      if (tag.uid) {
+        const mapped = getNfcMappings().find(m => m.uid.toUpperCase() === tag.uid.toUpperCase());
+        if (mapped && mapped.command) {
+          sendMessage(mapped.command);
+          return;
+        }
+        // Prompt user to assign a command to this new NFC sticker!
+        setUnmappedNfcTag(tag);
+        setNfcLabelInput('');
+        setNfcCommandInput('');
+      }
+    };
+
+    let removeListeners: (() => void) | null = null;
+    consumePendingShare().then(s => { if (s) handleShare(s); });
+    consumePendingNfc().then(n => { if (n) handleNfc(n); });
+    addShareAndNfcListeners(handleShare, handleNfc).then(fn => { removeListeners = fn; });
+
+    return () => {
+      removeListeners?.();
+    };
+  }, [disableGlobalVoiceListeners, sendMessage]);
+
   // Load History with cancellation guard
   useEffect(() => {
     if (!activeConnection?.id) {
@@ -406,10 +488,24 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputText.trim() || loading) return;
+    if ((!inputText.trim() && pendingAttachments.length === 0) || loading) return;
     const toSend = inputText;
+    const atts = pendingAttachments;
     setInputText('');
-    sendMessage(toSend);
+    setPendingAttachments([]);
+    sendMessage(toSend, atts.length > 0 ? { attachments: atts } : undefined);
+  };
+
+  const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const prepared = await prepareAttachmentFromFile(file);
+      setPendingAttachments(prev => [...prev.slice(-2), prepared]);
+    } catch (err: any) {
+      alert(err?.message || 'Kon bijlage niet laden.');
+    }
   };
 
   const handleToggleTodo = async (listEntityId: string, itemSummary: string) => {
@@ -1288,7 +1384,17 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                             if (a.service === 'phone.flashlight') label = a.data.enabled ? '🔦 Zaklamp AAN' : '🔦 Zaklamp UIT';
                             else if (a.service === 'phone.volume') label = `🔊 Volume (${a.data.stream || 'media'}): ${a.data.percent ?? ''}%`;
                             else if (a.service === 'phone.ringer_mode') label = `🔕 Modus: ${a.data.mode}`;
+                            else if (a.service === 'phone.do_not_disturb') label = a.data.mode === 'off' ? '🔔 Niet Storen UIT' : `🌙 Niet Storen (${a.data.mode || 'aan'})`;
+                            else if (a.service === 'phone.brightness') label = a.data.auto ? '☀️ Helderheid: Automatisch' : `☀️ Helderheid: ${a.data.percent ?? ''}%`;
+                            else if (a.service === 'phone.media_control') label = `🎛️ Media: ${a.data.command}`;
+                            else if (a.service === 'phone.now_playing') label = a.data.title ? `🎵 ${a.data.title}${a.data.artist ? ` — ${a.data.artist}` : ''}` : '🎵 Geen actieve media';
+                            else if (a.service === 'phone.read_clipboard') label = a.data.hasText ? '📋 Klembord gelezen' : '📋 Klembord is leeg';
+                            else if (a.service === 'phone.write_clipboard') label = '📋 Gekopieerd naar klembord';
+                            else if (a.service === 'phone.open_system_panel') label = `🎚️ Paneel geopend: ${a.data.panel}`;
+                            else if (a.service === 'phone.clock_manage') label = `⏰ Klok: ${a.data.action}`;
+                            else if (a.service === 'phone.dismiss_notifications') label = `🧹 ${a.data.dismissed ?? 0} melding(en) opgeruimd`;
                             else if (a.service === 'phone.battery') label = `🔋 Batterij: ${a.data.percent}%${a.data.isCharging ? ' ⚡' : ''}`;
+                            else if (a.service === 'phone.device_context') label = `📱 Context: ${a.data.batteryPercent ?? '?'}% · ${a.data.audioRoute || 'speaker'} · ${a.data.networkType || ''}`;
                             else if (a.service === 'phone.open_app') label = `📱 App geopend: ${a.data.app}`;
                           }
                           return (
@@ -1322,6 +1428,16 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                         // G6. Secure Setup Card (Google OAuth / Spotify OAuth / HA / BYOK — never exposes secrets to LLM!)
                         if (a.type === 'secure_setup_trigger' && a.data?.target) {
                           return <SecureSetupCard key={i} data={a.data} />;
+                        }
+
+                        // G7. Human-in-the-loop Direct Reply Confirmation Card (Android RemoteInput)
+                        if (a.type === 'notification_reply_proposal' && a.data?.key) {
+                          return <NotificationReplyProposalCard key={a.data.proposal_id || i} proposal={a.data} />;
+                        }
+
+                        // G8. One-Tap Native Android Permission Card (Notifications / DND / Brightness)
+                        if (a.type === 'phone_permission_card' && a.data?.permission) {
+                          return <PhonePermissionCard key={i} data={a.data} />;
                         }
 
                         // H. Fallback for device actions / proactive workers / generic actions
@@ -1415,14 +1531,124 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
         </div>
       )}
 
+      {/* Unmapped NFC Sticker Quick-Assign Banner */}
+      {unmappedNfcTag && (
+        <div style={{
+          margin: '4px 12px',
+          padding: '10px 12px',
+          borderRadius: '12px',
+          background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(99, 102, 241, 0.14))',
+          border: '1px solid rgba(52, 211, 153, 0.4)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px'
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', fontWeight: 700, color: '#6ee7b7' }}>
+            <span>🏷️ Nieuwe NFC-tag gescand ({unmappedNfcTag.uid})</span>
+            <button type="button" onClick={() => setUnmappedNfcTag(null)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>✕</button>
+          </div>
+          <input
+            type="text"
+            value={nfcLabelInput}
+            onChange={e => setNfcLabelInput(e.target.value)}
+            placeholder="Naam (bv. Nachtkastje of Wasmachine)"
+            style={{ padding: '6px 9px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.14)', background: 'rgba(15,23,42,0.7)', color: '#fff', fontSize: '0.78rem' }}
+          />
+          <input
+            type="text"
+            value={nfcCommandInput}
+            onChange={e => setNfcCommandInput(e.target.value)}
+            placeholder="Butler commando (bv. Ik ga slapen, alles uit en Niet Storen aan)"
+            style={{ padding: '6px 9px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.14)', background: 'rgba(15,23,42,0.7)', color: '#fff', fontSize: '0.78rem' }}
+          />
+          <button
+            type="button"
+            disabled={!nfcCommandInput.trim()}
+            onClick={() => {
+              saveNfcMapping({
+                uid: unmappedNfcTag.uid,
+                label: nfcLabelInput.trim() || `NFC ${unmappedNfcTag.uid.slice(0, 8)}`,
+                command: nfcCommandInput.trim()
+              });
+              const cmd = nfcCommandInput.trim();
+              setUnmappedNfcTag(null);
+              sendMessage(cmd);
+            }}
+            style={{ padding: '7px 11px', borderRadius: '8px', border: 'none', background: '#10b981', color: '#fff', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer' }}
+          >
+            💾 Opslaan & Direct Uitvoeren
+          </button>
+        </div>
+      )}
+
+      {/* Pending Multimodal Attachments Preview (Camera / Photo / PDF / Shared) */}
+      {pendingAttachments.length > 0 && (
+        <div style={{ display: 'flex', gap: '8px', padding: '4px 12px', flexWrap: 'wrap' }}>
+          {pendingAttachments.map((att, idx) => (
+            <div
+              key={idx}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '4px 8px',
+                borderRadius: '10px',
+                background: 'rgba(99, 102, 241, 0.18)',
+                border: '1px solid rgba(129, 140, 248, 0.4)',
+                fontSize: '0.74rem',
+                color: '#e0e7ff'
+              }}
+            >
+              {att.kind === 'image' ? (
+                <img src={att.dataUrl} alt={att.fileName} style={{ width: '24px', height: '24px', objectFit: 'cover', borderRadius: '5px' }} />
+              ) : (
+                <span>📄</span>
+              )}
+              <span style={{ maxWidth: '130px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{att.fileName}</span>
+              <button
+                type="button"
+                onClick={() => setPendingAttachments(prev => prev.filter((_, i) => i !== idx))}
+                style={{ background: 'none', border: 'none', color: '#fca5a5', cursor: 'pointer', fontSize: '0.85rem', padding: 0 }}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Input Bar */}
       <form onSubmit={handleSubmit} className="chat-input-form">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*,application/pdf"
+          onChange={handleFilePicked}
+          style={{ display: 'none' }}
+        />
         <div className="input-group">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title="Foto, bonnetje, screenshot of PDF meesturen voor Gemini Vision"
+            style={{
+              padding: '0 10px',
+              borderRadius: '10px',
+              border: '1px solid rgba(255,255,255,0.12)',
+              background: pendingAttachments.length > 0 ? 'rgba(99,102,241,0.28)' : 'rgba(255,255,255,0.05)',
+              color: '#e2e8f0',
+              fontSize: '1.05rem',
+              cursor: 'pointer',
+              flexShrink: 0
+            }}
+          >
+            📎
+          </button>
           <input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Vraag Butler iets of tik/houd microfoon vast..."
+            placeholder={pendingAttachments.length > 0 ? 'Wat wil je met deze bijlage doen?' : 'Vraag Butler iets of tik/houd microfoon vast...'}
             disabled={false}
           />
           <button
@@ -1480,7 +1706,7 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
           >
             {isHoldMode ? '🔒' : isListening ? '🛑' : isStarting ? '⏳' : '🎙️'}
           </button>
-          <button type="submit" disabled={loading || !inputText.trim()}>
+          <button type="submit" disabled={loading || (!inputText.trim() && pendingAttachments.length === 0)}>
             {loading ? '...' : 'Verstuur'}
           </button>
         </div>

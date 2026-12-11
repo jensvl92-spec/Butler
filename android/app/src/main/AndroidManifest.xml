@@ -24,14 +24,30 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Share Intent: Receive text from other apps -->
+            <!-- Share Intent: Receive text, images (receipts/screenshots) & PDFs from any app -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
 
-            <!-- Voice Input Intent: Triggered by floating button/widget -->
+            <!-- Android Default Digital Assistant trigger (power button / corner swipe -> instant voice) -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- Voice Input Intent: Triggered by floating button, widget, or Quick Settings tile -->
             <intent-filter>
                 <action android:name="com.aiha.app.ACTION_VOICE_INPUT" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -42,6 +58,13 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="butler" />
+            </intent-filter>
+
+            <!-- NFC NDEF URI launch for butler:// tags -->
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="butler" />
             </intent-filter>
 
@@ -61,6 +84,29 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Floating voice assistant overlay button for hands-free Home Assistant control" />
+        </service>
+
+        <!-- Opt-in Notification Listener Service (Notification Digest, Direct Reply & Now Playing) -->
+        <service
+            android:name=".ButlerNotificationListener"
+            android:label="Butler Notificatie-Assistent"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Android Quick Settings Tile (0% battery drain 1-tap voice launcher) -->
+        <service
+            android:name=".ButlerQuickTileService"
+            android:label="Butler AI"
+            android:icon="@mipmap/ic_launcher_round"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
 
         <!-- Home Screen Widget (Simple Voice) -->
@@ -98,12 +144,15 @@
         </provider>
     </application>
 
-    <!-- Permissions (least privilege) -->
+    <!-- Permissions (least privilege, all opt-in where sensitive) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.NFC" />
 
     <!-- Floating Button Overlay Permission -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -116,19 +165,15 @@
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
-    <!-- Android 11+ Package visibility for launching apps (Maps, Spotify, YouTube, WhatsApp, Google Workspace) -->
+    <!-- Android 11+ Package visibility: Play-Store-compliant dynamic launcher app discovery -->
     <queries>
-        <package android:name="com.spotify.music" />
-        <package android:name="com.google.android.youtube" />
-        <package android:name="com.google.android.apps.maps" />
-        <package android:name="com.whatsapp" />
-        <package android:name="com.google.android.gm" />
-        <package android:name="com.google.android.calendar" />
-        <package android:name="com.google.android.apps.docs.editors.docs" />
-        <package android:name="com.google.android.apps.docs.editors.sheets" />
-        <package android:name="com.google.android.apps.docs" />
-        <package android:name="com.waze" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />

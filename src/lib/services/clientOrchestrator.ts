@@ -50,8 +50,21 @@ import {
     openPhoneApp,
     openTurnByTurnNavigation,
     openExternalUrl,
-    communicateWithContact
+    communicateWithContact,
+    controlLocalMediaPlayback,
+    getLocalNowPlaying,
+    getActivePhoneNotifications,
+    dismissPhoneNotifications,
+    setPhoneDoNotDisturb,
+    setPhoneScreenBrightness,
+    readPhoneClipboard,
+    writePhoneClipboard,
+    openPhoneSystemPanel,
+    listPhoneInstalledApps,
+    getPhoneDeviceContext,
+    manageNativeClock
 } from './deviceControlService';
+import { findContactDetails, findUpcomingBirthdays } from '../../utils/contactsService';
 import {
     executeCookingAssistant,
     getActiveRecipeSession
@@ -106,6 +119,7 @@ export interface ClientOrchestratorOptions {
     location?: { lat: number; lon: number } | null;
     connectionId?: string;
     settingsAssistantMode?: boolean;
+    attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string }>;
 }
 
 // -------------------------------------------------------------
@@ -399,23 +413,78 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'control_phone',
-            description: 'Bedient hardware, systeeminstellingen en apps rechtstreeks op de Android-telefoon van de gebruiker: zaklamp (aan/uit/toggle), mediavolume/belvolume/alarmvolume, geluidsmodus (normaal/trillen/stil), batterijstatus uitlezen, apps openen (Spotify, YouTube, Maps, WhatsApp, Docs, Sheets, Instellingen, Wi-Fi, Bluetooth) of een web-URL openen.',
+            description: 'Bedient hardware, media, systeeminstellingen, klembord, klok en ALLE geïnstalleerde apps op de Android-telefoon: zaklamp, volume, belmodus, Niet Storen (DND), schermhelderheid, universele mediabediening (play/pause/volgende/vorige — ook zonder Spotify Premium!), actuele muziek uitlezen, klembord lezen/kopiëren, systeempaneel (Wi-Fi/Internet/Volume/NFC), alle apps zoeken/openen, batterij & toestelcontext (Bluetooth/Auto/Oortjes/Wi-Fi), wekkers/timers tonen of annuleren, en web-URLs openen.',
             parameters: {
                 type: 'object',
                 properties: {
                     action: {
                         type: 'string',
-                        enum: ['flashlight', 'volume', 'ringer_mode', 'battery', 'open_app', 'open_url'],
+                        enum: [
+                            'flashlight', 'volume', 'ringer_mode', 'do_not_disturb', 'brightness',
+                            'media_control', 'now_playing', 'read_clipboard', 'write_clipboard',
+                            'open_system_panel', 'battery', 'device_context',
+                            'open_app', 'list_installed_apps', 'open_url', 'clock_manage'
+                        ],
                         description: 'Welke telefoonfunctie je wilt uitvoeren.'
                     },
                     flashlight_mode: { type: 'string', enum: ['on', 'off', 'toggle'], description: 'Bij action="flashlight": on, off of toggle.' },
-                    volume_stream: { type: 'string', enum: ['media', 'ring', 'alarm', 'notification', 'call'], description: 'Bij action="volume": welk geluidskanaal (standaard media).' },
+                    volume_stream: { type: 'string', enum: ['media', 'ring', 'alarm', 'notification', 'call'], description: 'Bij action="volume": geluidskanaal.' },
                     volume_percent: { type: 'number', description: 'Bij action="volume": exact percentage 0-100.' },
-                    volume_direction: { type: 'string', enum: ['up', 'down', 'mute'], description: 'Bij action="volume": relatief harder, zachter of dempen.' },
+                    volume_direction: { type: 'string', enum: ['up', 'down', 'mute'], description: 'Bij action="volume": harder, zachter of dempen.' },
                     ringer_mode: { type: 'string', enum: ['normal', 'vibrate', 'silent'], description: 'Bij action="ringer_mode": normaal, trillen of stil.' },
-                    app_name: { type: 'string', description: 'Bij action="open_app": bv. spotify, youtube, maps, whatsapp, gmail, calendar, docs, sheets, drive, waze, settings, wifi, bluetooth.' },
-                    query: { type: 'string', description: 'Optionele zoekterm bij open_app (bv. voor YouTube, Spotify of Maps).' },
+                    dnd_mode: { type: 'string', enum: ['on', 'off', 'priority', 'alarms', 'total'], description: 'Bij action="do_not_disturb": on/priority, alarms, total of off.' },
+                    brightness_percent: { type: 'number', description: 'Bij action="brightness": percentage 1-100.' },
+                    brightness_auto: { type: 'boolean', description: 'Bij action="brightness": true voor automatische helderheid.' },
+                    media_command: { type: 'string', enum: ['play_pause', 'play', 'pause', 'next', 'previous', 'stop'], description: 'Bij action="media_control": universele mediabediening voor elke speler op het toestel.' },
+                    clipboard_text: { type: 'string', description: 'Bij action="write_clipboard": de tekst die op het klembord gezet moet worden.' },
+                    panel: { type: 'string', enum: ['internet', 'wifi', 'volume', 'nfc', 'bluetooth'], description: 'Bij action="open_system_panel": welk Android overlay-paneel.' },
+                    clock_action: { type: 'string', enum: ['show_alarms', 'show_timers', 'dismiss_alarm', 'dismiss_timer'], description: 'Bij action="clock_manage": wekkers/timers tonen of annuleren.' },
+                    alarm_label: { type: 'string', description: 'Optionele naam van de wekker bij clock_action="dismiss_alarm".' },
+                    app_name: { type: 'string', description: 'Bij action="open_app": naam van eender welke geïnstalleerde app (bv. Buienradar, Spotify, Itsme, KBC, Home Assistant, Waze).' },
+                    query: { type: 'string', description: 'Optionele zoekterm bij open_app of list_installed_apps.' },
                     url: { type: 'string', description: 'Bij action="open_url": de te openen https:// URL.' }
+                },
+                required: ['action']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'manage_phone_notifications',
+            description: 'Leest actieve meldingen op de Android-telefoon (WhatsApp, SMS, Teams, pakketbezorging, nieuws), stelt een direct antwoord voor via een veilige bevestigingskaart (Android RemoteInput), of ruimt ruis-/promomeldingen op.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    action: {
+                        type: 'string',
+                        enum: ['list', 'propose_reply', 'dismiss'],
+                        description: 'list = meldingen lezen/samenvatten, propose_reply = direct antwoord voorstellen met bevestigingskaart, dismiss = meldingen wegvegen.'
+                    },
+                    app_filter: { type: 'string', description: 'Optioneel filter op app-naam of afzender (bv. "WhatsApp", "Laura", "Teams").' },
+                    limit: { type: 'number', description: 'Max aantal meldingen om op te halen (standaard 25).' },
+                    notification_key: { type: 'string', description: 'Exacte key uit action="list" (verplicht bij propose_reply).' },
+                    recipient_name: { type: 'string', description: 'Naam van de afzender/chat (bij propose_reply).' },
+                    app_name: { type: 'string', description: 'App-naam bv. WhatsApp of SMS (bij propose_reply).' },
+                    reply_message: { type: 'string', description: 'Het voorgestelde antwoordbericht (bij propose_reply).' },
+                    notification_keys: { type: 'array', items: { type: 'string' }, description: 'Specifieke keys om weg te vegen bij action="dismiss".' },
+                    promo_only: { type: 'boolean', description: 'Bij action="dismiss": true om reclame-/nieuws-/ruismeldingen op te ruimen zonder berichten aan te raken.' }
+                },
+                required: ['action']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'lookup_phone_contact',
+            description: 'Zoekt telefoonnummer, e-mailadres en verjaardag op in het lokale telefoonboek (ideaal vóór het opstellen van een e-mail of bij vragen over verjaardagen).',
+            parameters: {
+                type: 'object',
+                properties: {
+                    action: { type: 'string', enum: ['find', 'upcoming_birthdays'], description: 'find = zoek specifiek contact, upcoming_birthdays = toon aankomende verjaardagen.' },
+                    name: { type: 'string', description: 'Naam van het contact bij action="find".' },
+                    within_days: { type: 'number', description: 'Aantal dagen vooruit bij upcoming_birthdays (standaard 30).' }
                 },
                 required: ['action']
             }
@@ -2001,7 +2070,11 @@ ${storedMems}
 ### RICHTLIJNEN:
 1. Gebruik altijd je tools om actuele data op te halen of acties uit te voeren — verzin nooit waarden en beweer nooit dat een functie of sensor ontbreekt zonder eerst \`search_home_entities\` (en eventueel zonder filters voor een volledige apparaatinventaris) te raadplegen. Je hebt toegang tot ALLE Home Assistant-data inclusief diagnostische sensoren (zoals printer-toner/inkt, batterijpercentages, signaalsterkte, firmware, tellers en attributen).
 2. **Live Google Search (\`google_search\`)**: Voor elke vraag over actuele publieke informatie buiten Home Assistant (zoals Belgische/Nederlandse brandstof- en dieselprijzen vandaag/morgen/gisteren, nieuws, verkeer, openingsuren, sportuitslagen, koersen, authentieke recepten of feiten) MOET je direct \`google_search\` aanroepen.
-3. **Telefoon & Hardware (\`control_phone\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**: Je kunt op de Android-telefoon direct de zaklamp aan/uit/toggelen, het volume of de geluidsmodus (normaal/trillen/stil) wijzigen, de batterijstatus uitlezen, apps openen (Spotify, YouTube, Maps, WhatsApp, Docs, Sheets, Instellingen, Wi-Fi, Bluetooth), wekkers/timers zetten en contacten bellen of berichten voorbereiden via WhatsApp/SMS.
+3. **Telefoon, Meldingen & Lokale Superkrachten (\`control_phone\`, \`manage_phone_notifications\`, \`lookup_phone_contact\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
+   - Je kunt op de Android-telefoon direct: zaklamp, volume, belmodus, **Niet Storen (DND)**, **schermhelderheid**, **universele mediabediening** (pauze/play/volgende/vorige voor elke muziek/podcast-app, ook zonder Spotify Premium!) + **Now Playing**, **klembord lezen/kopiëren**, moderne **systeempanelen** (Wi-Fi/Internet/Volume/NFC), **alle geïnstalleerde apps openen**, **toestelcontext** (batterij, opladen, Bluetooth/Auto/oortjes, Wi-Fi), en wekkers/timers zetten, tonen of annuleren.
+   - Met \`manage_phone_notifications\` kun je ongelezen meldingen samenvatten, ruis/promomeldingen opruimen, of via \`propose_reply\` een direct antwoord op WhatsApp/SMS/Telegram voorstellen met een veilige bevestigingskaart (stuur nooit blind zonder kaartje!).
+   - Met \`lookup_phone_contact\` zoek je e-mailadressen, telefoonnummers en aankomende verjaardagen op uit het telefoonboek (gebruik dit altijd wanneer de gebruiker zegt "mail Jan" zonder e-mailadres!).
+   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen (bv. afspraak in agenda zetten, ingrediënten op boodschappenlijst of uitgave in Google Sheets).
 4. **Agenda, Taken, Documenten, Mail & Media**:
    - \`manage_calendar\` leest zowel Home Assistant-kalenders als Google Calendar tegelijk, en kan afspraken aanmaken/aanpassen/verwijderen in Google Calendar.
    - \`manage_todo_list\` ondersteunt Home Assistant boodschappenlijsten én Google Tasks, inclusief \`action="add_many"\` om alle ingrediënten van een recept in één keer toe te voegen.
@@ -2503,7 +2576,21 @@ export async function runClientReActOrchestrator(
             messages.push({ role, content: h.content });
         }
     }
-    if (messages.length > 1 && messages[messages.length - 1].role === 'user') {
+    const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
+    if (hasAttachments) {
+        const parts: any[] = [
+            { type: 'text', text: options.userMessage || 'Analyseer deze bijlage en vertel kort wat je ziet.' }
+        ];
+        for (const att of options.attachments!) {
+            if (att?.dataUrl) {
+                parts.push({
+                    type: 'image_url',
+                    image_url: { url: att.dataUrl }
+                });
+            }
+        }
+        messages.push({ role: 'user', content: parts });
+    } else if (messages.length > 1 && messages[messages.length - 1].role === 'user') {
         messages[messages.length - 1].content += `\n${options.userMessage}`;
     } else {
         messages.push({ role: 'user', content: options.userMessage });
@@ -2923,8 +3010,63 @@ export async function runClientReActOrchestrator(
                                 });
                             } else if (act === 'ringer_mode') {
                                 toolResult = await setPhoneRingerMode(fnArgs.ringer_mode || 'vibrate');
+                            } else if (act === 'do_not_disturb') {
+                                const dndRes: any = await setPhoneDoNotDisturb(fnArgs.dnd_mode || 'on');
+                                toolResult = dndRes;
+                                if (dndRes?.permissionRequired === 'dnd') {
+                                    actionsTaken.push({
+                                        type: 'phone_permission_card',
+                                        entity_id: 'permission.dnd',
+                                        service: 'permission.dnd',
+                                        data: {
+                                            permission: 'dnd',
+                                            title: 'Niet Storen-toegang vereist',
+                                            description: 'Geef Butler eenmalig toegang tot Niet Storen zodat hij je toestel stil kan zetten.',
+                                            button_label: '🌙 Open Niet Storen-toegang'
+                                        },
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                }
+                            } else if (act === 'brightness') {
+                                const brRes: any = await setPhoneScreenBrightness({
+                                    percent: fnArgs.brightness_percent,
+                                    auto: fnArgs.brightness_auto
+                                });
+                                toolResult = brRes;
+                                if (brRes?.permissionRequired === 'write_settings') {
+                                    actionsTaken.push({
+                                        type: 'phone_permission_card',
+                                        entity_id: 'permission.write_settings',
+                                        service: 'permission.write_settings',
+                                        data: {
+                                            permission: 'write_settings',
+                                            title: 'Helderheid-toestemming vereist',
+                                            description: 'Geef Butler eenmalig toestemming "Systeeminstellingen wijzigen" om schermhelderheid aan te passen.',
+                                            button_label: '☀️ Open Helderheid-toestemming'
+                                        },
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                }
+                            } else if (act === 'media_control') {
+                                toolResult = await controlLocalMediaPlayback(fnArgs.media_command || 'play_pause');
+                            } else if (act === 'now_playing') {
+                                toolResult = await getLocalNowPlaying();
+                            } else if (act === 'read_clipboard') {
+                                toolResult = await readPhoneClipboard();
+                            } else if (act === 'write_clipboard') {
+                                toolResult = await writePhoneClipboard(fnArgs.clipboard_text || '');
+                            } else if (act === 'open_system_panel') {
+                                toolResult = await openPhoneSystemPanel(fnArgs.panel || 'internet');
                             } else if (act === 'battery') {
                                 toolResult = await getPhoneBatteryStatus();
+                            } else if (act === 'device_context') {
+                                toolResult = (await getPhoneDeviceContext()) || { error: 'Toestelcontext alleen beschikbaar op Android.' };
+                            } else if (act === 'list_installed_apps') {
+                                toolResult = await listPhoneInstalledApps(fnArgs.query);
+                            } else if (act === 'clock_manage') {
+                                toolResult = await manageNativeClock(fnArgs.clock_action || 'show_alarms', fnArgs.alarm_label);
                             } else if (act === 'open_app') {
                                 const targetApp = (fnArgs.app_name || '').trim();
                                 if (targetApp.toLowerCase() === 'youtube' && fnArgs.query) {
@@ -2954,6 +3096,81 @@ export async function runClientReActOrchestrator(
                                 result: toolResult?.error ? 'error' : 'success',
                                 executedLocally: true
                             });
+                        } else if (fnName === 'manage_phone_notifications') {
+                            const act = fnArgs.action;
+                            if (act === 'list') {
+                                const notifRes = await getActivePhoneNotifications({
+                                    limit: fnArgs.limit || 25,
+                                    appFilter: fnArgs.app_filter
+                                });
+                                toolResult = notifRes;
+                                if (notifRes.accessRequired) {
+                                    actionsTaken.push({
+                                        type: 'phone_permission_card',
+                                        entity_id: 'permission.notifications',
+                                        service: 'permission.notifications',
+                                        data: {
+                                            permission: 'notifications',
+                                            title: 'Notificatie-toegang inschakelen',
+                                            description: 'Geef Butler eenmalig Notificatie-toegang zodat hij meldingen kan samenvatten, direct kan antwoorden op berichten en actuele muziek kan lezen (0% batterij-impact).',
+                                            button_label: '🔔 Open Notificatie-toegang'
+                                        },
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                }
+                            } else if (act === 'propose_reply') {
+                                if (!fnArgs.notification_key || !fnArgs.reply_message) {
+                                    toolResult = { error: 'notification_key en reply_message zijn verplicht. Roep eerst action="list" aan om de key op te halen.' };
+                                } else {
+                                    const proposalData = {
+                                        proposal_id: `reply_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                        key: String(fnArgs.notification_key),
+                                        recipient_name: String(fnArgs.recipient_name || 'Contact'),
+                                        app_name: String(fnArgs.app_name || 'Bericht'),
+                                        reply_message: String(fnArgs.reply_message)
+                                    };
+                                    actionsTaken.push({
+                                        type: 'notification_reply_proposal',
+                                        entity_id: proposalData.proposal_id,
+                                        service: 'notifications.propose_reply',
+                                        data: proposalData,
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                    toolResult = {
+                                        proposed: true,
+                                        ...proposalData,
+                                        instruction: 'De bevestigingskaart om direct te antwoorden staat nu klaar. Vraag de gebruiker om op Verstuur te tikken.'
+                                    };
+                                }
+                            } else if (act === 'dismiss') {
+                                const dismRes = await dismissPhoneNotifications({
+                                    keys: Array.isArray(fnArgs.notification_keys) ? fnArgs.notification_keys : [],
+                                    promoOnly: Boolean(fnArgs.promo_only)
+                                });
+                                toolResult = dismRes;
+                                actionsTaken.push({
+                                    type: 'phone_control',
+                                    entity_id: 'phone.dismiss_notifications',
+                                    service: 'phone.dismiss_notifications',
+                                    data: dismRes,
+                                    result: dismRes.success ? 'success' : 'error',
+                                    executedLocally: true
+                                });
+                            } else {
+                                toolResult = { error: `Onbekende notificatie-actie: ${act}` };
+                            }
+                        } else if (fnName === 'lookup_phone_contact') {
+                            if (fnArgs.action === 'upcoming_birthdays') {
+                                const list = await findUpcomingBirthdays(Number(fnArgs.within_days) || 30);
+                                toolResult = { count: list.length, upcoming_birthdays: list };
+                            } else {
+                                const contact = await findContactDetails(String(fnArgs.name || ''), false);
+                                toolResult = contact
+                                    ? { found: true, contact }
+                                    : { found: false, message: `Geen contact gevonden voor "${fnArgs.name || ''}".` };
+                            }
                         } else if (fnName === 'cooking_assistant') {
                             toolResult = executeCookingAssistant(fnArgs);
                             actionsTaken.push({

@@ -47,6 +47,17 @@ import {
     undoSettingsChange,
     triggerAskButlerAboutSetting
 } from '../lib/services/settingsBridge';
+import {
+    getPhoneDeviceContext,
+    openNotificationAccessSettings,
+    openDndAccessSettings,
+    openWriteSettingsAccess,
+    openDefaultAssistantSettings,
+    getNfcMappings,
+    deleteNfcMapping,
+    PhoneDeviceContext,
+    NfcTagMapping
+} from '../lib/services/deviceControlService';
 import { logger } from '../utils/logger';
 
 interface FloatingButtonPlugin {
@@ -142,6 +153,16 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     const [savingBudget, setSavingBudget] = useState<boolean>(false);
     const [budgetNotice, setBudgetNotice] = useState<string | null>(null);
     const [habitTipsOptIn, setHabitTipsOptIn] = useState<boolean>(() => localStorage.getItem('butler.proactive_suggestions_opt_in') !== 'false');
+    const [phoneContext, setPhoneContext] = useState<PhoneDeviceContext | null>(null);
+    const [nfcMappings, setNfcMappings] = useState<NfcTagMapping[]>(() => getNfcMappings());
+
+    const refreshPhoneCapabilities = async () => {
+        try {
+            const ctx = await getPhoneDeviceContext();
+            setPhoneContext(ctx);
+            setNfcMappings(getNfcMappings());
+        } catch { }
+    };
 
     const loadBudgetAndMeta = async () => {
         try {
@@ -385,7 +406,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
         }
 
         loadBudgetAndMeta();
-        const onSettingsSynced = () => loadBudgetAndMeta();
+        refreshPhoneCapabilities();
+        const onSettingsSynced = () => {
+            loadBudgetAndMeta();
+            refreshPhoneCapabilities();
+        };
         window.addEventListener('butler-settings-updated', onSettingsSynced);
 
         return () => {
@@ -1662,6 +1687,167 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                             </div>
                         );
                     })}
+                </div>
+            </div>
+
+            {/* Smartphone Superpowers & Native Permissions Hub */}
+            <div style={{
+                marginBottom: '24px',
+                padding: '16px',
+                background: 'rgba(56, 189, 248, 0.07)',
+                borderRadius: '12px',
+                border: '1px solid rgba(56, 189, 248, 0.28)'
+            }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
+                    <h3 style={{ margin: 0 }}>📱 Smartphone Superkrachten</h3>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                        <button
+                            type="button"
+                            onClick={() => askButlerAboutSection('Leg me uit welke lokale smartphone-functies Butler nu ondersteunt (notificaties + direct antwoorden, universele media, Niet Storen, schermhelderheid, klembord, Quick Settings tegel, foto/PDF delen en NFC-tags) en hoe ik ze handig gebruik.')}
+                            style={{ background: 'rgba(56,189,248,0.18)', border: '1px solid rgba(56,189,248,0.4)', color: '#7dd3fc', borderRadius: '999px', padding: '2px 8px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                            ? Uitleg
+                        </button>
+                        <button
+                            type="button"
+                            onClick={refreshPhoneCapabilities}
+                            style={{ background: 'none', border: 'none', color: '#7dd3fc', fontSize: '0.74rem', cursor: 'pointer', textDecoration: 'underline' }}
+                        >
+                            ↻
+                        </button>
+                    </div>
+                </div>
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: 1.4 }}>
+                    Alle machtigingen zijn optioneel, 100% lokaal en hebben 0% achtergrond-batterijverbruik.
+                </p>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {/* 1. Notification Access */}
+                    <div style={{ padding: '10px 12px', borderRadius: '9px', background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border, #3a3a4a)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ flex: 1 }}>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>🔔 Notificatie-Assistent & Now Playing</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Meldingen samenvatten, direct antwoorden & zien wat er speelt</div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => openNotificationAccessSettings()}
+                            style={{
+                                padding: '5px 10px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: phoneContext?.notificationAccessGranted ? 'rgba(16,185,129,0.2)' : '#0284c7',
+                                color: phoneContext?.notificationAccessGranted ? '#6ee7b7' : '#fff',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                            }}
+                        >
+                            {phoneContext?.notificationAccessGranted ? '🟢 Actief' : 'Inschakelen'}
+                        </button>
+                    </div>
+
+                    {/* 2. Do Not Disturb */}
+                    <div style={{ padding: '10px 12px', borderRadius: '9px', background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border, #3a3a4a)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ flex: 1 }}>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>🌙 Echt Niet Storen (DND)</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Zet je toestel écht stil bij "Ik ga slapen" of vergaderingen</div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => openDndAccessSettings()}
+                            style={{
+                                padding: '5px 10px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: phoneContext?.dndAccessGranted ? 'rgba(16,185,129,0.2)' : '#0284c7',
+                                color: phoneContext?.dndAccessGranted ? '#6ee7b7' : '#fff',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                            }}
+                        >
+                            {phoneContext?.dndAccessGranted ? '🟢 Actief' : 'Inschakelen'}
+                        </button>
+                    </div>
+
+                    {/* 3. Brightness */}
+                    <div style={{ padding: '10px 12px', borderRadius: '9px', background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border, #3a3a4a)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ flex: 1 }}>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>☀️ Schermhelderheid</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>"Zet scherm op 20% / automatisch" via spraak of chat</div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => openWriteSettingsAccess()}
+                            style={{
+                                padding: '5px 10px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: phoneContext?.writeSettingsGranted ? 'rgba(16,185,129,0.2)' : '#0284c7',
+                                color: phoneContext?.writeSettingsGranted ? '#6ee7b7' : '#fff',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                            }}
+                        >
+                            {phoneContext?.writeSettingsGranted ? '🟢 Actief' : 'Inschakelen'}
+                        </button>
+                    </div>
+
+                    {/* 4. Default Digital Assistant + Quick Settings Tile tip */}
+                    <div style={{ padding: '10px 12px', borderRadius: '9px', background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border, #3a3a4a)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ flex: 1 }}>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>⚡ Standaard-Assistent & Snelle Tegel</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Power-knop / hoek-swipe én Quick Settings tegel (0% batterij)</div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => openDefaultAssistantSettings()}
+                            style={{
+                                padding: '5px 10px',
+                                borderRadius: '8px',
+                                border: '1px solid rgba(56,189,248,0.4)',
+                                background: 'rgba(56,189,248,0.14)',
+                                color: '#7dd3fc',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                            }}
+                        >
+                            Instellen
+                        </button>
+                    </div>
+
+                    {/* 5. NFC Sticker Mappings */}
+                    <div style={{ padding: '10px 12px', borderRadius: '9px', background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border, #3a3a4a)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                            <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>🏷️ NFC-Tag Automatiseringen ({nfcMappings.length})</span>
+                            <span style={{ fontSize: '0.7rem', color: phoneContext?.nfcEnabled ? '#6ee7b7' : '#94a3b8' }}>
+                                {phoneContext ? (phoneContext.nfcEnabled ? '🟢 NFC aan' : phoneContext.nfcSupported ? 'NFC uit' : 'Geen NFC') : 'Android'}
+                            </span>
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: nfcMappings.length > 0 ? '8px' : 0 }}>
+                            Houd een NFC-sticker tegen je telefoon terwijl Butler open staat om er direct een commando of scene aan te koppelen.
+                        </div>
+                        {nfcMappings.map(m => (
+                            <div key={m.uid} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '5px 0', borderTop: '1px solid rgba(255,255,255,0.06)', fontSize: '0.75rem' }}>
+                                <div>
+                                    <strong>{m.label}</strong> <span style={{ opacity: 0.7 }}>→ {m.command}</span>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setNfcMappings(deleteNfcMapping(m.uid))}
+                                    style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', fontSize: '0.82rem' }}
+                                >
+                                    🗑️
+                                </button>
+                            </div>
+                        ))}
+                    </div>
                 </div>
             </div>
 

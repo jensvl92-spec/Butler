@@ -231,7 +231,7 @@ export function useAIChatLogic() {
                     'camera', 'camera_live', 'todo', 'calendar', 'automation', 'search', 'visual_card',
                     'deep_reasoning', 'proactive_worker', 'phone_control', 'cooking',
                     'google_docs', 'google_sheets', 'gmail', 'spotify', 'youtube', 'communicate',
-                    'settings_proposal', 'secure_setup_trigger'
+                    'settings_proposal', 'secure_setup_trigger', 'notification_reply_proposal', 'phone_permission_card'
                 ].includes(action.type) ||
                 (typeof action.entity_id === 'string' && (
                     action.entity_id.startsWith('weather.open_meteo') ||
@@ -722,8 +722,21 @@ export function useAIChatLogic() {
         await playNativeTTS(cleanSpoken, language, autoListen, isWhisper, sessionId);
     };
 
-    const sendMessage = async (text: string, options?: { forcedLocation?: any; gpsUnavailable?: boolean; isWhisper?: boolean; settingsAssistantMode?: boolean }) => {
-        if ((!activeConnection && !options?.settingsAssistantMode) || !text.trim()) return;
+    const sendMessage = async (
+        text: string,
+        options?: {
+            forcedLocation?: any;
+            gpsUnavailable?: boolean;
+            isWhisper?: boolean;
+            settingsAssistantMode?: boolean;
+            attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string }>;
+        }
+    ) => {
+        const hasAtt = Array.isArray(options?.attachments) && options!.attachments!.length > 0;
+        if ((!activeConnection && !options?.settingsAssistantMode && !hasAtt) || (!text.trim() && !hasAtt)) return;
+        const effectiveText = text.trim() || (options?.attachments?.[0]?.kind === 'pdf'
+            ? `Analyseer dit PDF-document (${options.attachments[0].fileName || 'document.pdf'}) en vat de belangrijkste punten samen.`
+            : 'Analyseer deze afbeelding en vertel wat je ziet of waarmee ik kan helpen.');
         const effectiveConnectionId = activeConnection?.id || 'setup_assistant';
         if (isSendingRef.current && !options?.forcedLocation && !options?.gpsUnavailable) {
             logger.warn('⏳ Ignoring duplicate sendMessage while already processing');
@@ -741,7 +754,9 @@ export function useAIChatLogic() {
             const optimisticMsg: ChatMessage = {
                 id: tempId,
                 connection_id: effectiveConnectionId,
-                user_message: text,
+                user_message: hasAtt
+                    ? `${options!.attachments!.map(a => (a.kind === 'pdf' ? `📄 ${a.fileName || 'PDF'}` : `📷 ${a.fileName || 'Foto'}`)).join(' ')}\n${effectiveText}`
+                    : effectiveText,
                 ai_response: '',
                 language: uiState.language || 'nl',
                 actions_taken: [],
@@ -871,8 +886,8 @@ export function useAIChatLogic() {
             let aiData: LLMResponse = {} as LLMResponse;
 
             // 1.5 SOTA Local Fast-Path (<150ms, 0 LLM tokens for unambiguous lights/switches/climate/timers)
-            const fastPathResult = options?.settingsAssistantMode ? null : await tryLocalFastPath({
-                text,
+            const fastPathResult = (options?.settingsAssistantMode || hasAtt) ? null : await tryLocalFastPath({
+                text: effectiveText,
                 language: uiState.language || 'nl',
                 devices,
                 haWebSocket
@@ -891,7 +906,7 @@ export function useAIChatLogic() {
                             apiKey: aiConfig.apiKey,
                             model: aiConfig.model,
                             provider: aiConfig.provider,
-                            userMessage: text,
+                            userMessage: effectiveText,
                             recentHistory,
                             language: uiState.language || 'nl',
                             devices,
@@ -900,7 +915,8 @@ export function useAIChatLogic() {
                             haWebSocket,
                             location: userLocation,
                             connectionId: activeConnection?.id,
-                            settingsAssistantMode: options?.settingsAssistantMode
+                            settingsAssistantMode: options?.settingsAssistantMode,
+                            attachments: options?.attachments
                         });
                     } catch (clientErr: any) {
                         logger.error('Client ReAct Orchestrator error:', clientErr);

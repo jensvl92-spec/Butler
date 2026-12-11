@@ -6,8 +6,13 @@ import com.aiha.app.TimerPlugin;
 import com.aiha.app.DeviceControlPlugin;
 import com.aiha.app.NativeWebSocketPlugin;
 import com.aiha.app.NativeAudioCapturePlugin;
+import com.aiha.app.NotificationAssistantPlugin;
+import com.aiha.app.ShareAndNfcPlugin;
+import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.nfc.NfcAdapter;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -15,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class MainActivity extends BridgeActivity {
     public static final AtomicBoolean pendingVoiceInput = new AtomicBoolean(false);
     private boolean showingCrashReport = false;
+    private NfcAdapter nfcAdapter = null;
 
     private void markStage(String stage) {
         try {
@@ -47,12 +53,47 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DeviceControlPlugin.class);
         registerPlugin(NativeWebSocketPlugin.class);
         registerPlugin(NativeAudioCapturePlugin.class);
+        registerPlugin(NotificationAssistantPlugin.class);
+        registerPlugin(ShareAndNfcPlugin.class);
         markStage("before_superOnCreate");
         super.onCreate(savedInstanceState);
         markStage("after_superOnCreate");
         configureWebViewForMedia();
-        checkVoiceIntent(getIntent());
+        try {
+            nfcAdapter = NfcAdapter.getDefaultAdapter(this);
+        } catch (Exception ignored) {
+        }
+        handleIncomingIntents(getIntent());
         markStage("onCreate_done");
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (!showingCrashReport && nfcAdapter != null) {
+            try {
+                if (nfcAdapter.isEnabled()) {
+                    Intent nfcIntent = new Intent(this, getClass()).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        ? PendingIntent.FLAG_MUTABLE
+                        : 0;
+                    PendingIntent pi = PendingIntent.getActivity(this, 0, nfcIntent, flags);
+                    nfcAdapter.enableForegroundDispatch(this, pi, null, null);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onPause() {
+        if (!showingCrashReport && nfcAdapter != null) {
+            try {
+                nfcAdapter.disableForegroundDispatch(this);
+            } catch (Exception ignored) {
+            }
+        }
+        super.onPause();
     }
 
     @Override
@@ -74,7 +115,6 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onRestart() {
-        // Always call super.onRestart() to satisfy Android's SuperNotCalledException check
         super.onRestart();
     }
 
@@ -102,12 +142,15 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        checkVoiceIntent(intent);
+        handleIncomingIntents(intent);
     }
 
-    private void checkVoiceIntent(Intent intent) {
-        if (intent != null && "com.aiha.app.ACTION_VOICE_INPUT".equals(intent.getAction())) {
+    private void handleIncomingIntents(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if ("com.aiha.app.ACTION_VOICE_INPUT".equals(action) || Intent.ACTION_ASSIST.equals(action)) {
             pendingVoiceInput.set(true);
         }
+        ShareAndNfcPlugin.handleIncomingIntent(this, intent);
     }
 }

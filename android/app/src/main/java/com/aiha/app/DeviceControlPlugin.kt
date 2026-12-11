@@ -1,22 +1,33 @@
 package com.aiha.app
 
+import android.app.NotificationManager
 import android.app.SearchManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.WindowManager
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
+import java.text.Normalizer
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
@@ -383,11 +394,390 @@ class DeviceControlPlugin : Plugin() {
             if (launchIntent != null) {
                 startIntentSafely(launchIntent)
                 call.resolve(JSObject().put("opened", true).put("app", appName))
-            } else {
-                call.reject("App '$appName' is niet geïnstalleerd op dit toestel.")
+                return
             }
+
+            // Dynamic fuzzy resolution across ALL installed launcher apps on the phone!
+            val dynamicMatch = resolveInstalledAppByName(appName)
+            if (dynamicMatch != null) {
+                val dynIntent = pm.getLaunchIntentForPackage(dynamicMatch.second)
+                if (dynIntent != null) {
+                    startIntentSafely(dynIntent)
+                    call.resolve(
+                        JSObject()
+                            .put("opened", true)
+                            .put("app", dynamicMatch.first)
+                            .put("packageName", dynamicMatch.second)
+                    )
+                    return
+                }
+            }
+
+            call.reject("App '$appName' is niet geïnstalleerd op dit toestel.")
         } catch (e: Exception) {
             call.reject("Kon app '$appName' niet openen: ${e.message}")
+        }
+    }
+
+    private fun normalizeLabel(raw: String): String {
+        return Normalizer.normalize(raw, Normalizer.Form.NFD)
+            .replace(Regex("[\\p{InCombiningDiacriticalMarks}]"), "")
+            .lowercase()
+            .replace(Regex("[^a-z0-9]"), "")
+    }
+
+    private fun getAllLauncherApps(): List<Pair<String, String>> {
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolved = try {
+            pm.queryIntentActivities(mainIntent, 0)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val seen = LinkedHashMap<String, String>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == context.packageName) continue
+            val label = ri.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: pkg
+            if (!seen.containsKey(pkg)) {
+                seen[pkg] = label
+            }
+        }
+        return seen.entries.map { Pair(it.value, it.key) }.sortedBy { it.first.lowercase() }
+    }
+
+    private fun resolveInstalledAppByName(query: String): Pair<String, String>? {
+        val qLower = query.trim().lowercase()
+        val qNorm = normalizeLabel(query)
+        if (qNorm.isEmpty()) return null
+        val apps = getAllLauncherApps()
+        return apps.firstOrNull { it.first.lowercase() == qLower }
+            ?: apps.firstOrNull { normalizeLabel(it.first) == qNorm }
+            ?: apps.firstOrNull { it.first.lowercase().startsWith(qLower) }
+            ?: apps.firstOrNull { normalizeLabel(it.first).startsWith(qNorm) }
+            ?: apps.firstOrNull { it.first.lowercase().contains(qLower) || normalizeLabel(it.first).contains(qNorm) }
+            ?: apps.firstOrNull { it.second.lowercase().contains(qLower) }
+    }
+
+    @PluginMethod
+    fun listInstalledApps(call: PluginCall) {
+        val query = (call.getString("query") ?: "").trim().lowercase()
+        val qNorm = normalizeLabel(query)
+        val apps = getAllLauncherApps().filter { (label, pkg) ->
+            if (query.isEmpty()) true
+            else label.lowercase().contains(query) || normalizeLabel(label).contains(qNorm) || pkg.lowercase().contains(query)
+        }.take(60)
+        val arr = JSArray()
+        for ((label, pkg) in apps) {
+            arr.put(JSObject().put("name", label).put("packageName", pkg))
+        }
+        call.resolve(JSObject().put("count", arr.length()).put("apps", arr))
+    }
+
+    @PluginMethod
+    fun controlMediaPlayback(call: PluginCall) {
+        val cmd = (call.getString("command") ?: "play_pause").lowercase().trim()
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager == null) {
+            call.reject("AudioManager niet beschikbaar.")
+            return
+        }
+        val keyCode = when (cmd) {
+            "play", "afspelen", "hervatten" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause", "pauze", "pauzeer" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "next", "volgende", "skip" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev", "vorige" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        try {
+            val now = SystemClock.uptimeMillis()
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0))
+            call.resolve(JSObject().put("success", true).put("command", cmd))
+        } catch (e: Exception) {
+            call.reject("Kon media niet bedienen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun hasDndAccess(call: PluginCall) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            nm?.isNotificationPolicyAccessGranted == true
+        } else true
+        call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun openDndAccessSettings(call: PluginCall) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                startIntentSafely(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            } else {
+                startIntentSafely(Intent(Settings.ACTION_SETTINGS))
+            }
+            call.resolve(JSObject().put("opened", true))
+        } catch (e: Exception) {
+            call.reject("Kon Niet Storen-instellingen niet openen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun setDoNotDisturb(call: PluginCall) {
+        val mode = (call.getString("mode") ?: "on").lowercase().trim()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            call.reject("Niet Storen wordt niet ondersteund op dit toestel.")
+            return
+        }
+        if (!nm.isNotificationPolicyAccessGranted) {
+            val res = JSObject()
+            res.put("success", false)
+            res.put("permissionRequired", "dnd")
+            res.put("message", "Geef Butler eenmalig toegang tot 'Niet Storen' in Android Instellingen.")
+            call.resolve(res)
+            return
+        }
+        try {
+            val filter = when (mode) {
+                "off", "uit", "all", "normal" -> NotificationManager.INTERRUPTION_FILTER_ALL
+                "alarms", "wekkers" -> NotificationManager.INTERRUPTION_FILTER_ALARMS
+                "total", "none", "volledig" -> NotificationManager.INTERRUPTION_FILTER_NONE
+                else -> NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            }
+            nm.setInterruptionFilter(filter)
+            call.resolve(JSObject().put("success", true).put("mode", mode))
+        } catch (e: Exception) {
+            call.reject("Kon Niet Storen niet instellen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun hasWriteSettingsAccess(call: PluginCall) {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.System.canWrite(context)
+        } else true
+        call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun openWriteSettingsAccess(call: PluginCall) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
+                startIntentSafely(intent)
+            } else {
+                startIntentSafely(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            }
+            call.resolve(JSObject().put("opened", true))
+        } catch (e: Exception) {
+            call.reject("Kon helderheidsmachtiging niet openen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun setScreenBrightness(call: PluginCall) {
+        val autoMode = call.getBoolean("auto", false) ?: false
+        val percent = call.getInt("percent")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+            val res = JSObject()
+            res.put("success", false)
+            res.put("permissionRequired", "write_settings")
+            res.put("message", "Geef Butler eenmalig toestemming 'Systeeminstellingen wijzigen' om schermhelderheid aan te passen.")
+            call.resolve(res)
+            return
+        }
+        try {
+            val cr = context.contentResolver
+            if (autoMode) {
+                Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
+                call.resolve(JSObject().put("success", true).put("auto", true))
+                return
+            }
+            val pct = (percent ?: 50).coerceIn(1, 100)
+            val val255 = Math.round((pct / 100.0) * 255.0).toInt().coerceIn(5, 255)
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, val255)
+            call.resolve(JSObject().put("success", true).put("auto", false).put("percent", pct))
+        } catch (e: Exception) {
+            call.reject("Kon schermhelderheid niet wijzigen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun readClipboard(call: PluginCall) {
+        val act = activity
+        val runner = Runnable {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                val text = if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
+                } else ""
+                call.resolve(JSObject().put("hasText", text.isNotEmpty()).put("text", text.take(8000)))
+            } catch (e: Exception) {
+                call.reject("Kon klembord niet lezen: ${e.message}")
+            }
+        }
+        if (act != null && !act.isFinishing) act.runOnUiThread(runner)
+        else Handler(Looper.getMainLooper()).post(runner)
+    }
+
+    @PluginMethod
+    fun writeClipboard(call: PluginCall) {
+        val text = call.getString("text") ?: ""
+        val label = call.getString("label") ?: "Butler"
+        if (text.isEmpty()) {
+            call.reject("Geen tekst opgegeven voor het klembord.")
+            return
+        }
+        val act = activity
+        val runner = Runnable {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+                call.resolve(JSObject().put("success", true).put("length", text.length))
+            } catch (e: Exception) {
+                call.reject("Kon niet naar klembord kopiëren: ${e.message}")
+            }
+        }
+        if (act != null && !act.isFinishing) act.runOnUiThread(runner)
+        else Handler(Looper.getMainLooper()).post(runner)
+    }
+
+    @PluginMethod
+    fun openSystemPanel(call: PluginCall) {
+        val panel = (call.getString("panel") ?: "internet").lowercase().trim()
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                when (panel) {
+                    "wifi", "wi-fi" -> Intent(Settings.Panel.ACTION_WIFI)
+                    "volume", "geluid" -> Intent(Settings.Panel.ACTION_VOLUME)
+                    "nfc" -> Intent(Settings.Panel.ACTION_NFC)
+                    "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                    else -> Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                }
+            } else {
+                when (panel) {
+                    "wifi", "wi-fi", "internet" -> Intent(Settings.ACTION_WIFI_SETTINGS)
+                    "volume", "geluid" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+                    "nfc" -> Intent(Settings.ACTION_NFC_SETTINGS)
+                    "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                    else -> Intent(Settings.ACTION_SETTINGS)
+                }
+            }
+            startIntentSafely(intent)
+            call.resolve(JSObject().put("opened", true).put("panel", panel))
+        } catch (e: Exception) {
+            call.reject("Kon paneel '$panel' niet openen: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun openDefaultAssistantSettings(call: PluginCall) {
+        try {
+            startIntentSafely(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+            call.resolve(JSObject().put("opened", true))
+        } catch (_: Exception) {
+            try {
+                startIntentSafely(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                call.resolve(JSObject().put("opened", true))
+            } catch (e: Exception) {
+                call.reject("Kon standaard-assistent instellingen niet openen: ${e.message}")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun getDeviceContext(call: PluginCall) {
+        try {
+            val res = JSObject()
+
+            // 1. Battery
+            val batIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val lvl = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            res.put("batteryPercent", if (lvl >= 0 && scale > 0) Math.round((lvl * 100.0) / scale).toInt() else -1)
+            res.put("isCharging", status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL)
+
+            // 2. Audio output route (detects earbuds / Bluetooth / Car audio!)
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            var audioRoute = "speaker"
+            var audioDeviceName = ""
+            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                for (dev in outputs) {
+                    val t = dev.type
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                    ) {
+                        val name = dev.productName?.toString()?.trim() ?: ""
+                        audioDeviceName = name
+                        audioRoute = if (Regex("car|auto|bmw|audi|volvo|vw|tesla|ford|mercedes|peugeot|renault|toyota|android auto|handsfree", RegexOption.IGNORE_CASE).containsMatchIn(name)) {
+                            "bluetooth_car"
+                        } else {
+                            "bluetooth_audio"
+                        }
+                        break
+                    } else if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                        audioRoute = "wired_headset"
+                        audioDeviceName = dev.productName?.toString()?.trim() ?: "Bedrade koptelefoon"
+                    }
+                }
+            }
+            res.put("audioRoute", audioRoute)
+            if (audioDeviceName.isNotEmpty()) res.put("audioDeviceName", audioDeviceName)
+
+            // 3. Ringer & DND
+            val ringerMode = when (am?.ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> "silent"
+                AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                else -> "normal"
+            }
+            res.put("ringerMode", ringerMode)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val dndActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null) {
+                nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+            } else false
+            res.put("dndActive", dndActive)
+
+            // 4. Brightness
+            val rawBr = try { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) } catch (_: Exception) { -1 }
+            val brAuto = try { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE) == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC } catch (_: Exception) { false }
+            if (rawBr >= 0) res.put("brightnessPercent", Math.round((rawBr / 255.0) * 100.0).toInt())
+            res.put("brightnessAuto", brAuto)
+
+            // 5. Network type
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            var netType = "offline"
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                netType = when {
+                    caps == null -> "offline"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                    else -> "other"
+                }
+            }
+            res.put("networkType", netType)
+
+            // 6. Permissions & Capabilities summary
+            val nfc = NfcAdapter.getDefaultAdapter(context)
+            res.put("nfcSupported", nfc != null)
+            res.put("nfcEnabled", nfc?.isEnabled == true)
+            res.put("notificationAccessGranted", ButlerNotificationListener.isAccessEnabled(context))
+            res.put("dndAccessGranted", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) nm?.isNotificationPolicyAccessGranted == true else true)
+            res.put("writeSettingsGranted", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.System.canWrite(context) else true)
+
+            call.resolve(res)
+        } catch (e: Exception) {
+            call.reject("Kon toestelcontext niet uitlezen: ${e.message}")
         }
     }
 
