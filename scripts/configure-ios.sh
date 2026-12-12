@@ -47,7 +47,7 @@ end
 target.build_configurations.each do |cfg|
   cfg.build_settings['TARGETED_DEVICE_FAMILY'] = '1,2'
   cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
-  cfg.build_settings['MARKETING_VERSION'] = '3.13.0'
+  cfg.build_settings['MARKETING_VERSION'] = '3.13.1'
   cfg.build_settings['CURRENT_PROJECT_VERSION'] = '52'
   cfg.build_settings['SWIFT_VERSION'] = '5.0'
 end
@@ -66,7 +66,7 @@ with plist_path.open("rb") as f:
     data = plistlib.load(f)
 
 data["CFBundleDisplayName"] = "Butler"
-data["CFBundleShortVersionString"] = "3.13.0"
+data["CFBundleShortVersionString"] = "3.13.1"
 data["CFBundleVersion"] = "52"
 data["UIRequiresFullScreen"] = False
 

@@ -1,6 +1,7 @@
 import { supabase } from '../lib/supabase'
 import { Browser } from '@capacitor/browser'
 import { Capacitor } from '@capacitor/core'
+import { isTauriDesktop } from './platform'
 
 export async function signUp(email: string, password: string) {
   return supabase.auth.signUp({ email, password })
@@ -42,13 +43,15 @@ const GOOGLE_SCOPES = [
 
 export async function signInWithGoogle() {
   const isNative = Capacitor.isNativePlatform()
-  const redirectTo = isNative ? 'butler://auth/callback' : window.location.origin
+  const isDesktop = isTauriDesktop()
+  const useDeepLink = isNative || isDesktop
+  const redirectTo = useDeepLink ? 'butler://auth/callback' : window.location.origin
 
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo,
-      skipBrowserRedirect: isNative,
+      skipBrowserRedirect: useDeepLink,
       scopes: GOOGLE_SCOPES,
       queryParams: {
         access_type: 'offline',
@@ -57,8 +60,13 @@ export async function signInWithGoogle() {
     },
   })
 
-  if (isNative && data?.url) {
-    await Browser.open({ url: data.url })
+  if (useDeepLink && data?.url) {
+    if (isDesktop) {
+      const { openUrl } = await import('@tauri-apps/plugin-opener')
+      await openUrl(data.url)
+    } else {
+      await Browser.open({ url: data.url })
+    }
   }
 
   return { data, error }

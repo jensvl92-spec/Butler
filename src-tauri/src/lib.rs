@@ -6,6 +6,7 @@ use tauri::{
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
 
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -162,6 +163,7 @@ fn sanitize_url_encode(input: &str) -> String {
 
 #[tauri::command]
 fn butler_open_app(
+    app_handle: AppHandle,
     app: String,
     query: String,
     video_id: String,
@@ -227,13 +229,18 @@ fn butler_open_app(
         }
     };
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &target])
-            .creation_flags(CREATE_NO_WINDOW)
+    let is_uri = target.contains("://")
+        || target.starts_with("spotify:")
+        || target.starts_with("whatsapp:")
+        || target.starts_with("ms-settings:");
+
+    if is_uri {
+        app_handle
+            .opener()
+            .open_url(&target, None::<&str>)
+            .map_err(|e| format!("Kon '{}' niet openen: {}", app, e))?;
+    } else if app_handle.opener().open_path(&target, None::<&str>).is_err() {
+        std::process::Command::new(&target)
             .spawn()
             .map_err(|e| format!("Kon '{}' niet starten: {}", app, e))?;
     }

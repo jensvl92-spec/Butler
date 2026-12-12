@@ -28,6 +28,7 @@ import { Capacitor, registerPlugin, PluginListenerHandle } from '@capacitor/core
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
 import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 import { logger } from '../../utils/logger';
+import { isAndroidNative } from '../../utils/platform';
 import {
     getSTTConfig,
     createSpeakerLockState,
@@ -707,7 +708,8 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
         const wsUrl = `${wsBase}/functions/v1/deepgram-stt?${params.toString()}`;
 
         // Step 1: Ensure mic permission before opening Deepgram WebSocket (never bill if permission denied!)
-        if (Capacitor.isNativePlatform()) {
+        // NativeAudioCapturePlugin is Android-only (Kotlin hardware DSP); iOS/iPadOS & Windows Tauri use WebAudio 16kHz PCM16.
+        if (isAndroidNative()) {
             try {
                 const perm = await NativeAudioCapturePlugin.hasPermission();
                 if (sessionIdRef.current !== currentSessionId) return true;
@@ -966,7 +968,7 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
 
         // Step 3: Start real-time 16kHz PCM16 audio capture in parallel with WebSocket handshake!
         const captureSessionKey = `butler-rec-${currentSessionId}`;
-        if (Capacitor.isNativePlatform()) {
+        if (isAndroidNative()) {
             const chunkListener = await NativeAudioCapturePlugin.addListener('audioChunk', (evt) => {
                 if (sessionIdRef.current !== currentSessionId || evt.sessionId !== captureSessionKey) return;
                 const pcmBytes = base64ToUint8Array(evt.pcmBase64);
@@ -1026,6 +1028,9 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
 
                 const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
                 const ctx = new AudioCtx();
+                if (ctx.state === 'suspended') {
+                    try { await ctx.resume(); } catch { }
+                }
                 webAudioCtxRef.current = ctx;
                 const source = ctx.createMediaStreamSource(stream);
                 const processor = ctx.createScriptProcessor(4096, 1, 1);

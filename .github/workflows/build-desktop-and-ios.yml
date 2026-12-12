@@ -82,7 +82,7 @@ jobs:
       - name: Upload Windows Tauri 2 installers
         uses: actions/upload-artifact@v4
         with:
-          name: Butler-Windows-Tauri-v3.13.0
+          name: Butler-Windows-Tauri-v3.13.1
           path: dist-windows/*
           retention-days: 90
 
@@ -180,13 +180,13 @@ jobs:
           fi
           cp -R "$APP_PATH" dist-ios/Payload/App.app
           cd dist-ios
-          zip -qry "Butler-v3.13.0-iOS-iPadOS.ipa" Payload
+          zip -qry "Butler-v3.13.1-iOS-iPadOS.ipa" Payload
           rm -rf Payload
-          ls -lh "Butler-v3.13.0-iOS-iPadOS.ipa"
+          ls -lh "Butler-v3.13.1-iOS-iPadOS.ipa"
 
       - name: Upload iOS/iPadOS .ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Butler-iOS-iPadOS-IPA-v3.13.0
+          name: Butler-iOS-iPadOS-IPA-v3.13.1
           path: dist-ios/*.ipa
           retention-days: 90

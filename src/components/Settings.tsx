@@ -59,7 +59,8 @@ import {
     NfcTagMapping
 } from '../lib/services/deviceControlService';
 import { logger } from '../utils/logger';
-import { getPlatformCapabilities } from '../utils/platform';
+import { getPlatformCapabilities, isTauriDesktop } from '../utils/platform';
+import { fetchWithTimeout } from '../utils/home-assistant';
 
 interface FloatingButtonPlugin {
     start(): Promise<{ started: boolean }>;
@@ -293,11 +294,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                     throw new Error(`Kon ${label}-login niet starten (${res.status}): ${errDetail}`);
                 }
             } else {
-                const res = await fetch(`${initEndpoint}?format=json`, {
+                const res = await fetchWithTimeout(`${initEndpoint}?format=json`, {
                     method: 'GET',
                     headers: authHeaders,
                     redirect: 'manual'
-                });
+                }, 10000);
                 const locHeader = res.headers.get('location') || '';
                 if (locHeader) {
                     authUrl = locHeader;
@@ -319,7 +320,10 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                 throw new Error(`${provider === 'google' ? 'GOOGLE_CLIENT_ID' : 'SPOTIFY_CLIENT_ID'} ontbreekt in je Supabase Edge Function secrets.`);
             }
 
-            if (Capacitor.isNativePlatform()) {
+            if (isTauriDesktop()) {
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(authUrl);
+            } else if (Capacitor.isNativePlatform()) {
                 const finishListener = await Browser.addListener('browserFinished', () => {
                     refreshConnectedAccounts(true);
                     finishListener.remove().catch(() => {});
@@ -384,7 +388,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                 refreshConnectedAccounts(true);
             }
         };
+        const onWindowFocus = () => {
+            refreshConnectedAccounts(true);
+        };
         document.addEventListener('visibilitychange', onVisChange);
+        window.addEventListener('focus', onWindowFocus);
 
         const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
             if (session?.user?.id) {
@@ -417,6 +425,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
 
         return () => {
             document.removeEventListener('visibilitychange', onVisChange);
+            window.removeEventListener('focus', onWindowFocus);
             window.removeEventListener('butler-settings-updated', onSettingsSynced);
             authSub?.subscription?.unsubscribe();
             appStateHandle?.remove().catch(() => {});
@@ -527,7 +536,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.0</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.1</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
@@ -1086,11 +1095,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                                     payload.reasoning_effort = 'low';
                                 }
 
-                                const res = await fetch(url, {
+                                const res = await fetchWithTimeout(url, {
                                     method: 'POST',
                                     headers,
                                     body: JSON.stringify(payload)
-                                });
+                                }, 15000);
                                 const elapsed = Date.now() - start;
 
                                 if (res.ok) {
@@ -2369,16 +2378,35 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                 </button>
             </div>
 
-            {/* Widget Info */}
-            <div>
-                <h3 style={{ marginBottom: '12px' }}>📱 Home Screen Widget</h3>
-                <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
-                    Add the Butler widget to your home screen for quick voice access.
-                </p>
-                <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '8px' }}>
-                    Long-press your home screen → Widgets → Butler
-                </p>
-            </div>
+            {/* Platform Quick-Access Info */}
+            {platformCaps.kind === 'windows' ? (
+                <div>
+                    <h3 style={{ marginBottom: '12px' }}>🖥️ Windows Sneltoets & Systeemvak</h3>
+                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                        Roep Butler overal op je pc direct op met <strong>Ctrl + Shift + Spatie</strong> om meteen te spreken.
+                    </p>
+                    <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '8px' }}>
+                        Butler blijft ook bereikbaar via het pictogram in je Windows systeemvak (rechtsonder naast de klok).
+                    </p>
+                </div>
+            ) : platformCaps.kind === 'ios' ? (
+                <div>
+                    <h3 style={{ marginBottom: '12px' }}>🍎 iPadOS & iOS Snelle Toegang</h3>
+                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                        Koppel <code>butler://voice</code> in de Apple Opdrachten-app (Shortcuts) om spraak direct vanaf je beginscherm of Siri te starten.
+                    </p>
+                </div>
+            ) : (
+                <div>
+                    <h3 style={{ marginBottom: '12px' }}>📱 Home Screen Widget</h3>
+                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                        Add the Butler widget to your home screen for quick voice access.
+                    </p>
+                    <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '8px' }}>
+                        Long-press your home screen → Widgets → Butler
+                    </p>
+                </div>
+            )}
         </div>
     );
 };

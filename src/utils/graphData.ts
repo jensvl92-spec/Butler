@@ -9,6 +9,8 @@
  *    or plain numeric arrays such as today/tomorrow without any provider hardcoding)
  */
 
+import { fetchWithTimeout } from './home-assistant';
+
 export interface GraphPoint {
     x: number;
     y: number;
@@ -950,7 +952,7 @@ export async function fetchOpenMeteoWeatherSeries(params: {
         }
 
         try {
-            const res = await fetch(url, { signal: controller.signal });
+            const res = await fetchWithTimeout(url, { signal: controller.signal }, 12000);
             if (!res.ok) {
                 return { seriesByMetric: {}, error: `Open-Meteo HTTP ${res.status}` };
             }
