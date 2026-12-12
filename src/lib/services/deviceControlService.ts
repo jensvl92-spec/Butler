@@ -2,6 +2,12 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { findContactByName } from '../../utils/contactsService';
 import { logger } from '../../utils/logger';
+import { isTauriDesktop, isIOSNative, isAndroidNative } from '../../utils/platform';
+
+async function invokeTauri<T = any>(cmd: string, args?: Record<string, any>): Promise<T> {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<T>(cmd, args);
+}
 
 interface DeviceControlPluginInterface {
     setFlashlight(opts: { mode: 'on' | 'off' | 'toggle' }): Promise<{ enabled: boolean; message: string }>;
@@ -171,8 +177,19 @@ export async function setPhoneFlashlight(mode: 'on' | 'off' | 'toggle' = 'toggle
 }
 
 export async function setPhoneVolume(opts: { stream?: string; percent?: number; direction?: string }) {
+    if (isTauriDesktop()) {
+        try {
+            const res = await invokeTauri<any>('butler_volume_control', {
+                direction: opts.direction || '',
+                percent: typeof opts.percent === 'number' ? opts.percent : null
+            });
+            return { success: true, ...res };
+        } catch (e: any) {
+            return { error: e?.message || 'Kon Windows-volume niet aanpassen.' };
+        }
+    }
     if (!Capacitor.isNativePlatform()) {
-        return { error: 'Volumebediening van het toestel is alleen beschikbaar op Android.' };
+        return { error: 'Volumebediening van het toestel is alleen beschikbaar op Android of de Windows desktop-app.' };
     }
     try {
         const res = await DeviceControlPlugin.setVolume(opts);
@@ -183,7 +200,7 @@ export async function setPhoneVolume(opts: { stream?: string; percent?: number; 
 }
 
 export async function setPhoneRingerMode(mode: 'normal' | 'vibrate' | 'silent') {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { error: 'Geluidsmodus wijzigen is alleen beschikbaar op Android.' };
     }
     try {
@@ -195,6 +212,14 @@ export async function setPhoneRingerMode(mode: 'normal' | 'vibrate' | 'silent') 
 }
 
 export async function getPhoneBatteryStatus() {
+    if (isTauriDesktop()) {
+        try {
+            const res = await invokeTauri<{ percent: number; isCharging: boolean }>('butler_battery_status');
+            return { success: true, ...res };
+        } catch (e: any) {
+            return { error: e?.message || 'Kon laptop-batterijstatus niet uitlezen.' };
+        }
+    }
     if (!Capacitor.isNativePlatform()) {
         try {
             const nav: any = navigator;
@@ -225,6 +250,18 @@ export async function openPhoneApp(
     query?: string,
     videoId?: string
 ): Promise<{ success: boolean; opened?: boolean; playing?: boolean; app?: string; videoId?: string; error?: string }> {
+    if (isTauriDesktop()) {
+        try {
+            const res = await invokeTauri<any>('butler_open_app', {
+                app,
+                query: query || '',
+                videoId: videoId || ''
+            });
+            return { success: true, opened: true, ...res };
+        } catch (e: any) {
+            return { success: false, error: e?.message || `Kon "${app}" niet openen op Windows.` };
+        }
+    }
     if (!Capacitor.isNativePlatform()) {
         if (app.toLowerCase() === 'youtube') {
             const targetUrl = videoId
@@ -235,7 +272,7 @@ export async function openPhoneApp(
             window.open(targetUrl, '_blank', 'noopener,noreferrer');
             return { success: true, opened: true, playing: Boolean(videoId), app: 'youtube', videoId };
         }
-        return { success: false, error: `App "${app}" openen is alleen beschikbaar op Android.` };
+        return { success: false, error: `App "${app}" openen is alleen beschikbaar in de Android-, iOS- of Windows-app.` };
     }
     try {
         const res = await DeviceControlPlugin.openApp({ app, query, videoId });
@@ -297,7 +334,13 @@ export async function openTurnByTurnNavigation(
             : `https://waze.com/ul?q=${encodeURIComponent(cleanDest)}&navigate=yes`;
 
         try {
-            if (Capacitor.isNativePlatform()) {
+            if (isIOSNative()) {
+                try {
+                    await DeviceControlPlugin.openUri({ uri: wazeSchemeUrl });
+                } catch {
+                    await Browser.open({ url: wazeUniversalUrl });
+                }
+            } else if (Capacitor.isNativePlatform()) {
                 try {
                     await DeviceControlPlugin.openUri({ uri: wazeSchemeUrl, packageName: 'com.waze' });
                 } catch {
@@ -307,6 +350,9 @@ export async function openTurnByTurnNavigation(
                         await Browser.open({ url: wazeUniversalUrl });
                     }
                 }
+            } else if (isTauriDesktop()) {
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(wazeUniversalUrl);
             } else {
                 window.open(wazeUniversalUrl, '_blank', 'noopener,noreferrer');
             }
@@ -326,15 +372,30 @@ export async function openTurnByTurnNavigation(
 
     const modeCode = mode === 'walking' ? 'w' : mode === 'bicycling' ? 'b' : 'd';
     const navUrl = `google.navigation:q=${encodeURIComponent(cleanDest)}&mode=${modeCode}`;
+    const iosGoogleMapsUrl = `comgooglemaps://?daddr=${encodeURIComponent(cleanDest)}&directionsmode=${mode}`;
+    const appleMapsUrl = `maps://?daddr=${encodeURIComponent(cleanDest)}&dirflg=${modeCode}`;
     const webMaps = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(cleanDest)}&travelmode=${mode}`;
 
     try {
-        if (Capacitor.isNativePlatform()) {
+        if (isIOSNative()) {
+            try {
+                await DeviceControlPlugin.openUri({ uri: iosGoogleMapsUrl });
+            } catch {
+                try {
+                    await DeviceControlPlugin.openUri({ uri: appleMapsUrl });
+                } catch {
+                    await Browser.open({ url: webMaps });
+                }
+            }
+        } else if (Capacitor.isNativePlatform()) {
             try {
                 await DeviceControlPlugin.openUri({ uri: navUrl, packageName: 'com.google.android.apps.maps' });
             } catch {
                 await Browser.open({ url: webMaps });
             }
+        } else if (isTauriDesktop()) {
+            const { openUrl } = await import('@tauri-apps/plugin-opener');
+            await openUrl(webMaps);
         } else {
             window.open(webMaps, '_blank', 'noopener,noreferrer');
         }
@@ -348,7 +409,10 @@ export async function openExternalUrl(url: string) {
     const clean = (url || '').trim();
     if (!clean) return { error: 'Geen URL opgegeven.' };
     try {
-        if (Capacitor.isNativePlatform()) {
+        if (isTauriDesktop()) {
+            const { openUrl } = await import('@tauri-apps/plugin-opener');
+            await openUrl(clean);
+        } else if (Capacitor.isNativePlatform()) {
             await Browser.open({ url: clean });
         } else {
             window.open(clean, '_blank', 'noopener,noreferrer');
@@ -460,7 +524,13 @@ export async function communicateWithContact(opts: {
         const waSchemeUrl = `whatsapp://send?phone=${cleanDigits}${text ? `&text=${encodedText}` : ''}`;
         const waWebUrl = `https://wa.me/${cleanDigits}${text ? `?text=${encodedText}` : ''}`;
         try {
-            if (Capacitor.isNativePlatform()) {
+            if (isIOSNative()) {
+                try {
+                    await DeviceControlPlugin.openUri({ uri: waSchemeUrl });
+                } catch {
+                    await Browser.open({ url: waWebUrl, presentationStyle: 'popover' });
+                }
+            } else if (Capacitor.isNativePlatform()) {
                 try {
                     await DeviceControlPlugin.openUri({ uri: waSchemeUrl, packageName: 'com.whatsapp' });
                 } catch {
@@ -474,6 +544,9 @@ export async function communicateWithContact(opts: {
                         }
                     }
                 }
+            } else if (isTauriDesktop()) {
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(waWebUrl);
             } else {
                 window.open(waWebUrl, '_blank', 'noopener,noreferrer');
             }
@@ -509,8 +582,16 @@ export async function communicateWithContact(opts: {
 // ============================================================================
 
 export async function controlLocalMediaPlayback(command: 'play_pause' | 'play' | 'pause' | 'next' | 'previous' | 'stop') {
-    if (!Capacitor.isNativePlatform()) {
-        return { error: 'Lokale mediabediening is alleen beschikbaar op Android.' };
+    if (isTauriDesktop()) {
+        try {
+            const res = await invokeTauri<any>('butler_media_control', { command });
+            return { success: true, ...res };
+        } catch (e: any) {
+            return { error: e?.message || 'Kon Windows media niet bedienen.' };
+        }
+    }
+    if (!isAndroidNative()) {
+        return { error: 'Lokale mediabediening is beschikbaar op Android en de Windows desktop-app.' };
     }
     try {
         return await DeviceControlPlugin.controlMediaPlayback({ command });
@@ -624,6 +705,11 @@ export async function openWriteSettingsAccess() {
 
 export async function readPhoneClipboard() {
     try {
+        if (isTauriDesktop()) {
+            const { readText } = await import('@tauri-apps/plugin-clipboard-manager');
+            const text = (await readText()) || '';
+            return { hasText: text.length > 0, text };
+        }
         if (Capacitor.isNativePlatform()) {
             return await DeviceControlPlugin.readClipboard();
         }
@@ -639,6 +725,11 @@ export async function readPhoneClipboard() {
 
 export async function writePhoneClipboard(text: string, label = 'Butler') {
     try {
+        if (isTauriDesktop()) {
+            const { writeText } = await import('@tauri-apps/plugin-clipboard-manager');
+            await writeText(text);
+            return { success: true, length: text.length };
+        }
         if (Capacitor.isNativePlatform()) {
             return await DeviceControlPlugin.writeClipboard({ text, label });
         }
@@ -685,6 +776,13 @@ export async function listPhoneInstalledApps(query?: string) {
 }
 
 export async function getPhoneDeviceContext(): Promise<PhoneDeviceContext | null> {
+    if (isTauriDesktop()) {
+        try {
+            return await invokeTauri<PhoneDeviceContext>('butler_device_context');
+        } catch {
+            return null;
+        }
+    }
     if (!Capacitor.isNativePlatform()) return null;
     try {
         return await DeviceControlPlugin.getDeviceContext();

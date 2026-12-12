@@ -59,6 +59,7 @@ import {
     NfcTagMapping
 } from '../lib/services/deviceControlService';
 import { logger } from '../utils/logger';
+import { getPlatformCapabilities } from '../utils/platform';
 
 interface FloatingButtonPlugin {
     start(): Promise<{ started: boolean }>;
@@ -97,6 +98,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     const [savingFallbackUrl, setSavingFallbackUrl] = useState<boolean>(false);
     const [fallbackUrlNotice, setFallbackUrlNotice] = useState<string | null>(null);
     useEffect(() => { setFallbackUrlInput(fallbackApiUrl || ''); }, [fallbackApiUrl]);
+    const platformCaps = getPlatformCapabilities();
     const [floatingEnabled, setFloatingEnabled] = useState(false);
     const [hasPermission, setHasPermission] = useState(false);
     const [snoozeUntil, setSnoozeUntil] = useState<number | null>(null);
@@ -525,7 +527,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.12.6</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.0</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
@@ -1693,7 +1695,47 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                 </div>
             </div>
 
-            {/* Smartphone Superpowers & Native Permissions Hub */}
+            {/* Platform-Specific Native Superpowers Hub (Android / Windows Desktop / iPhone & iPadOS) */}
+            {platformCaps.kind === 'windows' && (
+                <div style={{
+                    marginBottom: '24px',
+                    padding: '16px',
+                    background: 'rgba(99, 102, 241, 0.08)',
+                    borderRadius: '12px',
+                    border: '1px solid rgba(129, 140, 248, 0.3)'
+                }}>
+                    <h3 style={{ margin: '0 0 8px 0' }}>💻 Windows Desktop Superkrachten</h3>
+                    <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '0 0 10px 0', lineHeight: 1.45 }}>
+                        Butler draait native via <strong>Tauri 2</strong> met directe CORS-vrije Home Assistant-verbinding, systeemvak-icoon en native Windows-bediening:
+                    </p>
+                    <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                        <li><strong>Globale sneltoets:</strong> druk overal in Windows op <code>Ctrl + Shift + Space</code> om Butler direct naar voren te halen en te spreken.</li>
+                        <li><strong>Lokale bediening:</strong> mediatoetsen (pauze/play/volgende/vorige), Windows-volume, laptop-batterijstatus, klembord en apps openen.</li>
+                        <li><strong>Native PDF &amp; OAuth:</strong> sleep/kies PDF&apos;s tot 50 MB en koppel Google/Spotify via <code>butler://</code>.</li>
+                    </ul>
+                </div>
+            )}
+
+            {platformCaps.kind === 'ios' && (
+                <div style={{
+                    marginBottom: '24px',
+                    padding: '16px',
+                    background: 'rgba(56, 189, 248, 0.08)',
+                    borderRadius: '12px',
+                    border: '1px solid rgba(56, 189, 248, 0.3)'
+                }}>
+                    <h3 style={{ margin: '0 0 8px 0' }}>🍎 iPhone &amp; iPadOS Superkrachten</h3>
+                    <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '0 0 10px 0', lineHeight: 1.45 }}>
+                        Butler draait native op iPhone &amp; iPad (incl. iPad Pro Split View &amp; lokaal Home Assistant-netwerk):
+                    </p>
+                    <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                        <li><strong>Siri / Actieknop Shortcut:</strong> maak in de Apple Opdrachten-app een snelkoppeling die URL <code>butler://voice</code> opent om Butler hands-free via Siri of de Actieknop te starten.</li>
+                        <li><strong>Directe apps &amp; hardware:</strong> Waze, Google Maps, Apple Maps, WhatsApp, Contacten, GPS, zaklamp, schermhelderheid, klembord, batterij en native 50 MB PDF-analyse.</li>
+                    </ul>
+                </div>
+            )}
+
+            {platformCaps.kind === 'android' && (
             <div style={{
                 marginBottom: '24px',
                 padding: '16px',
@@ -1853,8 +1895,10 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                     </div>
                 </div>
             </div>
+            )}
 
-            {/* Floating Button Section */}
+            {/* Floating Button Section (Android only) */}
+            {platformCaps.floatingOverlay && (
             <div style={{ marginBottom: '24px' }}>
                 <h3 style={{ marginBottom: '12px' }}>🔵 Floating Button</h3>
                 <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>
@@ -1923,6 +1967,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                     </p>
                 )}
             </div>
+            )}
 
             {/* Account Section */}
             <div style={{ marginBottom: '24px' }}>

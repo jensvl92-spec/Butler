@@ -276,8 +276,37 @@ function App() {
       if (data?.url) handleDeepLink(data.url)
     })
 
+    // Windows Tauri 2: listen for native `butler://` deep-links & global hotkey `Ctrl+Shift+Space` / tray voice triggers!
+    let tauriCleanups: Array<() => void> = []
+    if (typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in (window as any) || '__TAURI__' in (window as any))) {
+      import('@tauri-apps/api/event').then(async ({ listen }) => {
+        const un1 = await listen<string>('butler-deep-link', (ev) => {
+          if (ev?.payload) handleDeepLink(ev.payload)
+        })
+        const un2 = await listen('butler-voice-trigger', () => {
+          logger.info('🎙️ Windows Global Hotkey / Tray Voice Trigger!')
+          setShouldTriggerVoice(true)
+        })
+        tauriCleanups.push(un1, un2)
+      }).catch(() => {})
+
+      import('@tauri-apps/plugin-deep-link').then(async ({ getCurrent, onOpenUrl }) => {
+        const initialUrls = await getCurrent().catch(() => null)
+        if (Array.isArray(initialUrls)) {
+          for (const u of initialUrls) handleDeepLink(u)
+        }
+        const un = await onOpenUrl((urls: string[]) => {
+          for (const u of urls || []) handleDeepLink(u)
+        })
+        tauriCleanups.push(un)
+      }).catch(() => {})
+    }
+
     return () => {
       listener.then(l => l.remove()).catch(() => {})
+      for (const fn of tauriCleanups) {
+        try { fn() } catch { }
+      }
     }
   }, [setShouldTriggerVoice])
 

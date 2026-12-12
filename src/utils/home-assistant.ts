@@ -1,5 +1,20 @@
 /// <reference types="vite/client" />
 import { HADevice } from '../types'
+import { isTauriDesktop } from './platform'
+
+let cachedTauriFetch: typeof fetch | null = null
+async function getPlatformFetch(): Promise<typeof fetch> {
+  if (!isTauriDesktop()) return fetch
+  if (cachedTauriFetch) return cachedTauriFetch
+  try {
+    const mod = await import('@tauri-apps/plugin-http')
+    if (typeof mod?.fetch === 'function') {
+      cachedTauriFetch = mod.fetch as unknown as typeof fetch
+      return cachedTauriFetch
+    }
+  } catch { }
+  return fetch
+}
 
 /**
  * Canonical Home Assistant URL normalizer.
@@ -50,7 +65,8 @@ export async function fetchWithTimeout(
     }, timeoutMs)
   })
 
-  const fetchPromise = fetch(url, { ...init, signal: controller.signal })
+  const activeFetch = await getPlatformFetch()
+  const fetchPromise = activeFetch(url, { ...init, signal: controller.signal })
   // Prevent unhandled rejection when timeoutPromise wins the race and aborts fetch
   fetchPromise.catch(() => {})
 

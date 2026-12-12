@@ -35,3 +35,13 @@ venv/
 .trunk/
 butler_addon/
 supabase/.temp/
+
+# Desktop (Tauri) & iOS Build Outputs
+src-tauri/target/
+src-tauri/gen/
+ios/
+dist-windows/
+dist-ios/
+*.ipa
+*.exe
+*.msi
