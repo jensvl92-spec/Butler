@@ -73,7 +73,9 @@ import {
     openPhoneSystemPanel,
     listPhoneInstalledApps,
     getPhoneDeviceContext,
-    manageNativeClock
+    manageNativeClock,
+    uploadPdfAttachmentToGeminiFileApi,
+    ChatAttachment
 } from './deviceControlService';
 import { findContactDetails, findUpcomingBirthdays } from '../../utils/contactsService';
 import {
@@ -130,7 +132,7 @@ export interface ClientOrchestratorOptions {
     location?: { lat: number; lon: number } | null;
     connectionId?: string;
     settingsAssistantMode?: boolean;
-    attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>;
+    attachments?: ChatAttachment[];
 }
 
 // -------------------------------------------------------------
@@ -2646,6 +2648,241 @@ interface LLMCallContext {
     effectiveEffort: 'low' | 'medium' | 'high';
     candidateModels: string[];
     hasVisionContent: boolean;
+    hasPdfContent?: boolean;
+    useNativeGeminiRest?: boolean;
+}
+
+// =============================================================
+// SOTA Native Gemini REST Adapter (100% Native PDF + Tools + thoughtSignature)
+// Activates automatically when provider === 'gemini' and a PDF is attached:
+// - <= 15 MB PDF -> inline_data { mime_type: 'application/pdf', data }
+// - 15-50 MB PDF -> file_data { mime_type: 'application/pdf', file_uri } (Gemini File API)
+// - Full multi-turn ReAct tool calling + verbatim thoughtSignature preservation!
+// =============================================================
+function sanitizeGeminiSchema(schema: any): any {
+    if (!schema || typeof schema !== 'object') return { type: 'OBJECT', properties: {} };
+    if (Array.isArray(schema)) return schema.map(sanitizeGeminiSchema);
+
+    const out: Record<string, any> = {};
+    const rawType = typeof schema.type === 'string' ? schema.type.toUpperCase() : '';
+    if (rawType && ['OBJECT', 'STRING', 'NUMBER', 'INTEGER', 'BOOLEAN', 'ARRAY'].includes(rawType)) {
+        out.type = rawType;
+    } else if (schema.properties) {
+        out.type = 'OBJECT';
+    } else if (schema.items) {
+        out.type = 'ARRAY';
+    } else {
+        out.type = 'STRING';
+    }
+
+    if (typeof schema.description === 'string' && schema.description) {
+        out.description = schema.description;
+    }
+    if (Array.isArray(schema.enum) && schema.enum.length > 0 && out.type === 'STRING') {
+        out.enum = schema.enum.map((v: any) => String(v));
+    }
+    if (out.type === 'ARRAY' && schema.items) {
+        out.items = sanitizeGeminiSchema(schema.items);
+    }
+    if (out.type === 'OBJECT' && schema.properties && typeof schema.properties === 'object') {
+        const props: Record<string, any> = {};
+        for (const [k, v] of Object.entries(schema.properties)) {
+            props[k] = sanitizeGeminiSchema(v);
+        }
+        if (Object.keys(props).length > 0) {
+            out.properties = props;
+        }
+    }
+    if (Array.isArray(schema.required) && schema.required.length > 0) {
+        out.required = schema.required.filter((r: any) => typeof r === 'string');
+    }
+    return out;
+}
+
+function buildGeminiNativePayload(params: {
+    model: string;
+    messages: any[];
+    tools: any[];
+    includeTools: boolean;
+    effectiveEffort: 'low' | 'medium' | 'high';
+    isDeepTurn: boolean;
+}): Record<string, any> {
+    const systemTexts: string[] = [];
+    const contents: Array<{ role: 'user' | 'model'; parts: any[] }> = [];
+
+    const pushTurn = (role: 'user' | 'model', parts: any[]) => {
+        if (!parts || parts.length === 0) return;
+        const last = contents[contents.length - 1];
+        if (last && last.role === role) {
+            last.parts.push(...parts);
+        } else {
+            contents.push({ role, parts: [...parts] });
+        }
+    };
+
+    for (const msg of params.messages) {
+        if (!msg) continue;
+        if (msg.role === 'system') {
+            if (typeof msg.content === 'string' && msg.content.trim()) {
+                systemTexts.push(msg.content.trim());
+            }
+            continue;
+        }
+
+        if (msg.role === 'user') {
+            const parts: any[] = [];
+            if (typeof msg.content === 'string') {
+                if (msg.content.trim()) parts.push({ text: msg.content });
+            } else if (Array.isArray(msg.content)) {
+                for (const p of msg.content) {
+                    if (!p) continue;
+                    if (p.type === 'text' && p.text) {
+                        parts.push({ text: String(p.text) });
+                    } else if (p.type === 'gemini_inline_pdf' && p.data) {
+                        parts.push({
+                            inline_data: {
+                                mime_type: p.mime_type || 'application/pdf',
+                                data: p.data
+                            }
+                        });
+                    } else if (p.type === 'gemini_file_pdf' && p.file_uri) {
+                        parts.push({
+                            file_data: {
+                                mime_type: p.mime_type || 'application/pdf',
+                                file_uri: p.file_uri
+                            }
+                        });
+                    } else if (p.type === 'image_url' && p.image_url?.url) {
+                        const urlStr = String(p.image_url.url);
+                        const dataMatch = urlStr.match(/^data:([^;]+);base64,(.+)$/s);
+                        if (dataMatch) {
+                            parts.push({
+                                inline_data: {
+                                    mime_type: dataMatch[1],
+                                    data: dataMatch[2]
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            pushTurn('user', parts);
+            continue;
+        }
+
+        if (msg.role === 'assistant') {
+            if (Array.isArray(msg._geminiParts) && msg._geminiParts.length > 0) {
+                // Verbatim model parts preserve Gemini 3.5+/4 thoughtSignature + functionCall IDs!
+                pushTurn('model', msg._geminiParts);
+            } else {
+                const parts: any[] = [];
+                if (typeof msg.content === 'string' && msg.content.trim()) {
+                    parts.push({ text: msg.content });
+                }
+                if (Array.isArray(msg.tool_calls)) {
+                    for (const tc of msg.tool_calls) {
+                        let parsedArgs: any = {};
+                        try { parsedArgs = JSON.parse(tc.function?.arguments || '{}'); } catch { }
+                        parts.push({
+                            functionCall: {
+                                name: tc.function?.name,
+                                args: parsedArgs,
+                                ...(tc.id ? { id: tc.id } : {})
+                            }
+                        });
+                    }
+                }
+                pushTurn('model', parts);
+            }
+            continue;
+        }
+
+        if (msg.role === 'tool') {
+            let parsedResp: any;
+            try {
+                const raw = JSON.parse(msg.content || '{}');
+                parsedResp = (raw && typeof raw === 'object' && !Array.isArray(raw))
+                    ? raw
+                    : { result: raw };
+            } catch {
+                parsedResp = { result: String(msg.content || '') };
+            }
+            pushTurn('user', [{
+                functionResponse: {
+                    name: msg.name || 'tool',
+                    ...(msg.tool_call_id ? { id: msg.tool_call_id } : {}),
+                    response: parsedResp
+                }
+            }]);
+        }
+    }
+
+    const generationConfig: Record<string, any> = {
+        maxOutputTokens: params.isDeepTurn ? 8192 : 4096
+    };
+    if (supportsTemperatureParam(params.model)) {
+        generationConfig.temperature = 0.3;
+    }
+    const isLite = isFlashLiteModel(params.model);
+    if (supportsReasoningEffort(params.model) && !(isLite && params.effectiveEffort === 'low')) {
+        generationConfig.thinkingConfig = {
+            thinkingLevel: params.effectiveEffort.toUpperCase()
+        };
+    }
+
+    const payload: Record<string, any> = {
+        contents,
+        generationConfig
+    };
+    if (systemTexts.length > 0) {
+        payload.system_instruction = { parts: [{ text: systemTexts.join('\n\n') }] };
+    }
+    if (params.includeTools && params.tools.length > 0) {
+        payload.tools = [{
+            functionDeclarations: params.tools.map(t => ({
+                name: t.function.name,
+                description: t.function.description || '',
+                parameters: sanitizeGeminiSchema(t.function.parameters)
+            }))
+        }];
+    }
+    return payload;
+}
+
+function parseGeminiNativeResponse(raw: any): { choices: Array<{ message: any }> } | null {
+    const candidate = raw?.candidates?.[0];
+    const parts: any[] = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    if (parts.length === 0) return null;
+
+    const textChunks: string[] = [];
+    const toolCalls: any[] = [];
+
+    for (let idx = 0; idx < parts.length; idx++) {
+        const part = parts[idx];
+        if (!part) continue;
+        if (part.functionCall && part.functionCall.name) {
+            toolCalls.push({
+                id: part.functionCall.id || `call_gemini_${Date.now()}_${idx}`,
+                type: 'function',
+                function: {
+                    name: part.functionCall.name,
+                    arguments: JSON.stringify(part.functionCall.args || {})
+                }
+            });
+        } else if (typeof part.text === 'string' && !part.thought) {
+            textChunks.push(part.text);
+        }
+    }
+
+    const message: any = {
+        role: 'assistant',
+        content: textChunks.join('').trim() || null,
+        _geminiParts: parts
+    };
+    if (toolCalls.length > 0) {
+        message.tool_calls = toolCalls;
+    }
+    return { choices: [{ message }] };
 }
 
 async function callLLMWithFailover(
@@ -2656,10 +2893,13 @@ async function callLLMWithFailover(
     activeToolsOverride?: any[],
     callContext?: LLMCallContext
 ): Promise<{ data: any; usedModel: string }> {
+    const useNativeGemini = config.provider === 'gemini' && Boolean(callContext?.useNativeGeminiRest);
     const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${config.apiKey}`
+        'Content-Type': 'application/json'
     };
+    if (!useNativeGemini) {
+        headers['Authorization'] = `Bearer ${config.apiKey}`;
+    }
     if (config.provider === 'openrouter') {
         headers['HTTP-Referer'] = 'https://butler.aiha.app';
         headers['X-Title'] = 'Butler AI App';
@@ -2669,6 +2909,7 @@ async function callLLMWithFailover(
     const effectiveEffort: 'low' | 'medium' | 'high' =
         callContext?.effectiveEffort || (config.reasoningEffort === 'auto' ? 'low' : config.reasoningEffort);
     const hasVisionContent = Boolean(callContext?.hasVisionContent);
+    const hasPdfContent = Boolean(callContext?.hasPdfContent);
 
     const activeTools = activeToolsOverride || ORCHESTRATOR_TOOLS;
     const baseCandidates = (callContext?.candidateModels && callContext.candidateModels.length > 0)
@@ -2685,39 +2926,56 @@ async function callLLMWithFailover(
         const candidateModel = candidates[i];
         const isLastCandidate = i === candidates.length - 1;
         const isDeepTurn = tier === 'deep' || effectiveEffort === 'high' || isHeavyReasoningModel(candidateModel);
-        const body: Record<string, any> = {
-            model: candidateModel,
-            messages,
-            // Give deep/high reasoning models ample token headroom so hidden thinking tokens never starve visible output!
-            max_tokens: isDeepTurn ? 8192 : 4096
-        };
 
-        if (includeTools && activeTools.length > 0) {
-            body.tools = activeTools;
-            body.tool_choice = 'auto';
+        let requestUrl = config.endpoint;
+        let body: Record<string, any>;
+
+        if (useNativeGemini) {
+            requestUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent?key=${encodeURIComponent(config.apiKey)}`;
+            body = buildGeminiNativePayload({
+                model: candidateModel,
+                messages,
+                tools: activeTools,
+                includeTools,
+                effectiveEffort,
+                isDeepTurn
+            });
+        } else {
+            body = {
+                model: candidateModel,
+                messages,
+                // Give deep/high reasoning models ample token headroom so hidden thinking tokens never starve visible output!
+                max_tokens: isDeepTurn ? 8192 : 4096
+            };
+
+            if (includeTools && activeTools.length > 0) {
+                body.tools = activeTools;
+                body.tool_choice = 'auto';
+            }
+
+            // Gemini 3.5+/3.6+/3.8/4.x deprecate temperature and use reasoning_effort instead!
+            if (supportsTemperatureParam(candidateModel)) {
+                body.temperature = 0.3;
+            }
+            // Omit reasoning_effort on ultra-fast flash-lite in low mode -> cuts ~400ms latency!
+            const isLite = isFlashLiteModel(candidateModel);
+            if (supportsReasoningEffort(candidateModel) && !(isLite && effectiveEffort === 'low')) {
+                body.reasoning_effort = effectiveEffort;
+            }
+
+            // On OpenRouter, also supply native fallback models array on the first attempt
+            if (config.provider === 'openrouter' && i === 0 && candidates.length > 1) {
+                body.models = candidates;
+            }
         }
 
-        // Gemini 3.5+/3.6+/3.8/4.x deprecate temperature and use reasoning_effort instead!
-        if (supportsTemperatureParam(candidateModel)) {
-            body.temperature = 0.3;
-        }
-        // Omit reasoning_effort on ultra-fast flash-lite in low mode -> cuts ~400ms latency!
-        const isLite = isFlashLiteModel(candidateModel);
-        if (supportsReasoningEffort(candidateModel) && !(isLite && effectiveEffort === 'low')) {
-            body.reasoning_effort = effectiveEffort;
-        }
-
-        // On OpenRouter, also supply native fallback models array on the first attempt
-        if (config.provider === 'openrouter' && i === 0 && candidates.length > 1) {
-            body.models = candidates;
-        }
-
-        // SOTA Adaptive Timeout: snappy 8s for fast Flash-Lite, 18-30s for smart/vision/Flash, 45-60s for deep/high/Hydrogen!
+        // SOTA Adaptive Timeout: snappy 8s for fast Flash-Lite, 18-30s for smart/vision/Flash, 45-60s for deep/high/Hydrogen/PDF!
         const timeoutMs = getAdaptiveTimeoutMs({
             model: candidateModel,
             effort: effectiveEffort,
             tier,
             hasAttachments: hasVisionContent,
+            hasPdf: hasPdfContent,
             isLastCandidate
         });
 
@@ -2730,10 +2988,10 @@ async function callLLMWithFailover(
             if (Capacitor.isNativePlatform()) {
                 // Native Android socket-level timeout (actually closes hung sockets unlike AbortController on CapacitorHttp!)
                 const capRes = await CapacitorHttp.post({
-                    url: config.endpoint,
+                    url: requestUrl,
                     headers,
                     data: body,
-                    connectTimeout: 6000,
+                    connectTimeout: 8000,
                     readTimeout: timeoutMs
                 });
                 httpStatus = capRes.status;
@@ -2743,7 +3001,7 @@ async function callLLMWithFailover(
                     errText = typeof capRes.data === 'string' ? capRes.data : JSON.stringify(capRes.data || '');
                 }
             } else {
-                const res = await fetchWithTimeout(config.endpoint, {
+                const res = await fetchWithTimeout(requestUrl, {
                     method: 'POST',
                     headers,
                     body: JSON.stringify(body)
@@ -2758,9 +3016,10 @@ async function callLLMWithFailover(
 
             if (httpStatus >= 200 && httpStatus < 300) {
                 clearModelDegraded(candidateModel);
-                if (data?.choices?.[0]?.message) {
-                    log(`⚡ ${candidateModel} [${tier}/${effectiveEffort}] antwoordde in ${Date.now() - startedMs}ms`);
-                    return { data, usedModel: candidateModel };
+                const normalizedData = useNativeGemini ? parseGeminiNativeResponse(data) : data;
+                if (normalizedData?.choices?.[0]?.message) {
+                    log(`⚡ ${candidateModel}${useNativeGemini ? ' [native-PDF]' : ''} [${tier}/${effectiveEffort}] antwoordde in ${Date.now() - startedMs}ms`);
+                    return { data: normalizedData, usedModel: candidateModel };
                 }
                 lastError = `Leeg of ongeldig API-antwoord van ${candidateModel}: ${JSON.stringify(data).slice(0, 200)}`;
             } else {
@@ -2786,11 +3045,12 @@ async function callLLMWithFailover(
                 throw err;
             }
             // Context-aware circuit breaker: ONLY blacklist on connect failures or fast-interactive timeouts.
-            // NEVER penalize a model for taking longer during legitimate deep/smart/medium/high/vision thinking!
+            // NEVER penalize a model for taking longer during legitimate deep/smart/medium/high/vision/PDF thinking!
             const isFastSimpleTurn =
                 tier === 'fast' &&
                 effectiveEffort === 'low' &&
                 !hasVisionContent &&
+                !hasPdfContent &&
                 !isHeavyReasoningModel(candidateModel);
 
             if (isConnectTimeout || (isTimeout && isFastSimpleTurn)) {
@@ -2813,7 +3073,17 @@ export async function runClientReActOrchestrator(
         throw new Error('NO_API_KEY');
     }
 
+    const actionsTaken: Action[] = [];
+    const executionLogs: string[] = [];
+    const log = (msg: string) => {
+        executionLogs.push(msg);
+        logger.info(`[ClientOrchestrator] ${msg}`);
+    };
+
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
+    const hasPdfAttachment = hasAttachments && options.attachments!.some(a => a?.kind === 'pdf');
+    const useNativeGeminiRest = config.provider === 'gemini' && hasPdfAttachment;
+
     const includeSettingsTools = shouldLoadSettingsTools(
         options.userMessage,
         options.recentHistory,
@@ -2868,26 +3138,53 @@ export async function runClientReActOrchestrator(
         ];
         for (const att of options.attachments!) {
             if (!att) continue;
-            if (att.kind === 'pdf' && Array.isArray(att.pageDataUrls) && att.pageDataUrls.length > 0) {
-                const pageNote = att.totalPages && att.totalPages > att.pageDataUrls.length
-                    ? `PDF "${att.fileName || 'document.pdf'}" (${att.pageDataUrls.length} van ${att.totalPages} pagina's gerenderd als beeld):`
-                    : `PDF "${att.fileName || 'document.pdf'}" (${att.pageDataUrls.length} pagina's):`;
-                parts.push({ type: 'text', text: pageNote });
-                for (const pageUrl of att.pageDataUrls) {
-                    parts.push({
-                        type: 'image_url',
-                        image_url: { url: pageUrl }
-                    });
-                }
-            } else if (att.kind === 'pdf' && att.dataUrl) {
-                // Non-Android / web fallback: use standard OpenAI/Gemini file part instead of broken image_url for PDF
-                parts.push({
-                    type: 'file',
-                    file: {
-                        filename: att.fileName || 'document.pdf',
-                        file_data: att.dataUrl
+            if (att.kind === 'pdf') {
+                if (useNativeGeminiRest) {
+                    // SOTA Native Gemini PDF:
+                    // - <= 15 MB inline base64 -> single-request `inline_data`
+                    // - 15-50 MB -> Gemini Resumable File API `file_data` (0 MB WebView RAM on Android!)
+                    if (att.fileUri) {
+                        parts.push({
+                            type: 'gemini_file_pdf',
+                            mime_type: 'application/pdf',
+                            file_uri: att.fileUri
+                        });
+                    } else if (att.nativeFilePath || att.rawFile || (att.sizeBytes && att.sizeBytes > 15 * 1024 * 1024)) {
+                        log(`📤 Uploading large PDF "${att.fileName || 'document.pdf'}" to Gemini File API...`);
+                        const uploaded = await uploadPdfAttachmentToGeminiFileApi(att, config.apiKey);
+                        att.fileUri = uploaded.fileUri;
+                        log(`✅ Gemini File API ready: ${uploaded.fileUri}`);
+                        parts.push({
+                            type: 'gemini_file_pdf',
+                            mime_type: uploaded.mimeType || 'application/pdf',
+                            file_uri: uploaded.fileUri
+                        });
+                    } else if (att.dataUrl) {
+                        const rawB64 = att.dataUrl.includes('base64,') ? att.dataUrl.split('base64,')[1] : att.dataUrl;
+                        parts.push({
+                            type: 'gemini_inline_pdf',
+                            mime_type: 'application/pdf',
+                            data: rawB64
+                        });
                     }
-                });
+                } else {
+                    // OpenRouter natively supports `{ type: 'file', file: { filename, file_data } }` for PDFs
+                    if (att.dataUrl) {
+                        parts.push({
+                            type: 'file',
+                            file: {
+                                filename: att.fileName || 'document.pdf',
+                                file_data: att.dataUrl
+                            }
+                        });
+                    } else if (Array.isArray(att.pageDataUrls) && att.pageDataUrls.length > 0) {
+                        for (const pageUrl of att.pageDataUrls) {
+                            parts.push({ type: 'image_url', image_url: { url: pageUrl } });
+                        }
+                    } else {
+                        throw new Error('PDF\'s groter dan 15 MB vereisen Google Gemini als directe AI-provider (voor de Gemini File API).');
+                    }
+                }
             } else if (att.dataUrl) {
                 parts.push({
                     type: 'image_url',
@@ -2902,15 +3199,8 @@ export async function runClientReActOrchestrator(
         messages.push({ role: 'user', content: options.userMessage });
     }
 
-    const actionsTaken: Action[] = [];
-    const executionLogs: string[] = [];
-    const log = (msg: string) => {
-        executionLogs.push(msg);
-        logger.info(`[ClientOrchestrator] ${msg}`);
-    };
-
     log(
-        `🚀 ReAct v2 [${config.provider.toUpperCase()}] Tier: ${activeTier.toUpperCase()} (${complexity.reason}) → ${adaptiveCandidates[0]} (effort: ${effectiveEffort}, tools: ${activeTools.length})`
+        `🚀 ReAct v2 [${config.provider.toUpperCase()}${useNativeGeminiRest ? '/NATIVE-PDF' : ''}] Tier: ${activeTier.toUpperCase()} (${complexity.reason}) → ${adaptiveCandidates[0]} (effort: ${effectiveEffort}, tools: ${activeTools.length})`
     );
 
     const MAX_TURNS = 5;
@@ -2931,7 +3221,9 @@ export async function runClientReActOrchestrator(
                 tier: activeTier,
                 effectiveEffort,
                 candidateModels: adaptiveCandidates,
-                hasVisionContent: hasVisionInConversation
+                hasVisionContent: hasVisionInConversation,
+                hasPdfContent: hasPdfAttachment,
+                useNativeGeminiRest
             }
         );
         if (turn === 1 && usedModel !== adaptiveCandidates[0]) {
@@ -4203,7 +4495,9 @@ export async function runClientReActOrchestrator(
                     tier: activeTier,
                     effectiveEffort,
                     candidateModels: adaptiveCandidates,
-                    hasVisionContent: hasVisionInConversation
+                    hasVisionContent: hasVisionInConversation,
+                    hasPdfContent: hasPdfAttachment,
+                    useNativeGeminiRest
                 }
             );
             finalResponseText = (data?.choices?.[0]?.message?.content || '').trim();

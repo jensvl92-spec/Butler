@@ -525,7 +525,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.12.5</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.12.6</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>

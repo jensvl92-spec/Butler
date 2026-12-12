@@ -270,7 +270,7 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
   const [expandedYaml, setExpandedYaml] = useState<Record<string, boolean>>({})
   const [expandedIngredients, setExpandedIngredients] = useState<Record<string, boolean>>({})
   const [startedTimers, setStartedTimers] = useState<Record<string, boolean>>({})
-  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>>([])
+  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl?: string; nativeFilePath?: string; rawFile?: File; sizeBytes?: number; fileUri?: string; pageDataUrls?: string[]; totalPages?: number }>>([])
   const [unmappedNfcTag, setUnmappedNfcTag] = useState<ScannedNfcTag | null>(null)
   const [nfcCommandInput, setNfcCommandInput] = useState('')
   const [nfcLabelInput, setNfcLabelInput] = useState('')
@@ -382,14 +382,16 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
       if (!share) return;
       if (share.kind === 'text' && share.text) {
         setInputText(prev => (prev ? `${prev}\n${share.text}` : share.text || ''));
-      } else if ((share.kind === 'image' || share.kind === 'pdf') && share.dataUrl) {
+      } else if ((share.kind === 'image' || share.kind === 'pdf') && (share.dataUrl || share.nativeFilePath)) {
         setPendingAttachments(prev => [
           ...prev.slice(-2),
           {
             kind: share.kind as 'image' | 'pdf',
             mimeType: share.mimeType,
             fileName: share.fileName || (share.kind === 'pdf' ? 'document.pdf' : 'foto.jpg'),
-            dataUrl: share.dataUrl!,
+            ...(share.dataUrl ? { dataUrl: share.dataUrl } : {}),
+            ...(share.nativeFilePath ? { nativeFilePath: share.nativeFilePath } : {}),
+            ...(typeof share.sizeBytes === 'number' ? { sizeBytes: share.sizeBytes } : {}),
             ...(Array.isArray(share.pageDataUrls) && share.pageDataUrls.length > 0
               ? { pageDataUrls: share.pageDataUrls, totalPages: share.totalPages }
               : {})

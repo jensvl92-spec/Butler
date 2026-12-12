@@ -57,6 +57,12 @@ interface ShareAndNfcPluginInterface {
     consumePendingNfc(): Promise<{ hasNfc: boolean; nfc?: ScannedNfcTag }>;
     isNfcSupported(): Promise<{ supported: boolean; enabled: boolean }>;
     renderPdfToImages(options: { base64: string; maxPages?: number }): Promise<{ pages: string[]; totalPages: number }>;
+    uploadPdfToGeminiFileApi(options: {
+        nativeFilePath: string;
+        apiKey: string;
+        displayName?: string;
+        mimeType?: string;
+    }): Promise<{ fileUri: string; mimeType: string; fileName: string; state: string }>;
     addListener(eventName: 'shareReceived', listenerFunc: (data: SharedPayload) => void): Promise<{ remove: () => Promise<void> }>;
     addListener(eventName: 'nfcTagScanned', listenerFunc: (data: ScannedNfcTag) => void): Promise<{ remove: () => Promise<void> }>;
 }
@@ -106,6 +112,19 @@ export interface PhoneDeviceContext {
     writeSettingsGranted: boolean;
 }
 
+export interface ChatAttachment {
+    kind: 'image' | 'pdf';
+    mimeType: string;
+    fileName?: string;
+    dataUrl?: string;
+    nativeFilePath?: string;
+    rawFile?: File;
+    sizeBytes?: number;
+    fileUri?: string;
+    pageDataUrls?: string[];
+    totalPages?: number;
+}
+
 export interface SharedPayload {
     kind: 'text' | 'image' | 'pdf';
     mimeType: string;
@@ -113,6 +132,8 @@ export interface SharedPayload {
     subject?: string;
     fileName?: string;
     dataUrl?: string;
+    nativeFilePath?: string;
+    sizeBytes?: number;
     pageDataUrls?: string[];
     totalPages?: number;
     timestamp: number;
@@ -749,21 +770,112 @@ export function deleteNfcMapping(uid: string): NfcTagMapping[] {
     return next;
 }
 
+export const MAX_INLINE_PDF_BYTES = 15 * 1024 * 1024;
+export const MAX_TOTAL_PDF_BYTES = 50 * 1024 * 1024;
+
 /**
- * Compresses any browser/camera File (image -> <=1280px JPEG dataUrl; PDF -> bounded <=4MB dataUrl)
- * for direct Gemini Multimodal Vision analysis in Butler AI Chat.
+ * Uploads a large PDF (15-50 MB) to Google's Gemini Resumable File API:
+ * - On Android shared files (`nativeFilePath`): streams directly from Kotlin disk (0 MB WebView RAM!).
+ * - On in-app picked files (`rawFile`) or base64 `dataUrl`: uploads binary Blob via Resumable File API.
  */
-export async function prepareAttachmentFromFile(file: File): Promise<{
-    kind: 'image' | 'pdf';
-    mimeType: string;
-    fileName: string;
-    dataUrl: string;
-    pageDataUrls?: string[];
-    totalPages?: number;
-}> {
+export async function uploadPdfAttachmentToGeminiFileApi(
+    att: ChatAttachment,
+    apiKey: string
+): Promise<{ fileUri: string; mimeType: string }> {
+    if (att.fileUri) {
+        return { fileUri: att.fileUri, mimeType: att.mimeType || 'application/pdf' };
+    }
+    const displayName = att.fileName || 'document.pdf';
+    const mimeType = att.mimeType || 'application/pdf';
+
+    if (att.nativeFilePath && Capacitor.isNativePlatform()) {
+        const res = await ShareAndNfcPlugin.uploadPdfToGeminiFileApi({
+            nativeFilePath: att.nativeFilePath,
+            apiKey,
+            displayName,
+            mimeType
+        });
+        return { fileUri: res.fileUri, mimeType: res.mimeType || mimeType };
+    }
+
+    let blob: Blob;
+    if (att.rawFile) {
+        blob = att.rawFile;
+    } else if (att.dataUrl) {
+        const b64 = att.dataUrl.includes('base64,') ? att.dataUrl.split('base64,')[1] : att.dataUrl;
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        blob = new Blob([bytes], { type: mimeType });
+    } else {
+        throw new Error('Geen PDF-inhoud beschikbaar om te uploaden.');
+    }
+
+    // Step 1: Start resumable upload session
+    const initRes = await fetch(
+        `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
+        {
+            method: 'POST',
+            headers: {
+                'X-Goog-Upload-Protocol': 'resumable',
+                'X-Goog-Upload-Command': 'start',
+                'X-Goog-Upload-Header-Content-Length': String(blob.size),
+                'X-Goog-Upload-Header-Content-Type': mimeType,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ file: { display_name: displayName } })
+        }
+    );
+    if (!initRes.ok) {
+        const errTxt = await initRes.text().catch(() => '');
+        throw new Error(`Gemini File API init fout (${initRes.status}): ${errTxt.slice(0, 200)}`);
+    }
+    const uploadUrl = initRes.headers.get('x-goog-upload-url') || initRes.headers.get('X-Goog-Upload-URL');
+    if (!uploadUrl) {
+        throw new Error('Gemini File API gaf geen upload-URL terug.');
+    }
+
+    // Step 2: Upload & finalize binary PDF
+    const upRes = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+            'X-Goog-Upload-Offset': '0',
+            'X-Goog-Upload-Command': 'upload, finalize'
+        },
+        body: blob
+    });
+    if (!upRes.ok) {
+        const errTxt = await upRes.text().catch(() => '');
+        throw new Error(`Gemini File API upload fout (${upRes.status}): ${errTxt.slice(0, 200)}`);
+    }
+    const data = await upRes.json();
+    const fileObj = data?.file || data;
+    if (!fileObj?.uri) {
+        throw new Error('Gemini File API gaf geen geldige file URI terug.');
+    }
+    return { fileUri: fileObj.uri, mimeType: fileObj.mimeType || mimeType };
+}
+
+/**
+ * Prepares any browser/camera File:
+ * - Images -> <=1280px JPEG dataUrl
+ * - PDFs <= 15 MB -> native inline PDF dataUrl (zero JPEG quality loss, full document!)
+ * - PDFs 15-50 MB -> binary File reference uploaded via Gemini Resumable File API (0 MB base64 bloat!)
+ */
+export async function prepareAttachmentFromFile(file: File): Promise<ChatAttachment> {
     if (file.type === 'application/pdf') {
-        if (file.size > 4 * 1024 * 1024) {
-            throw new Error('PDF is groter dan 4 MB. Kies een compacter document.');
+        if (file.size > MAX_TOTAL_PDF_BYTES) {
+            throw new Error('PDF is groter dan 50 MB. Kies een compacter document.');
+        }
+        if (file.size > MAX_INLINE_PDF_BYTES) {
+            // 15-50 MB: keep binary File object for Gemini Resumable File API streaming!
+            return {
+                kind: 'pdf',
+                mimeType: 'application/pdf',
+                fileName: file.name || 'document.pdf',
+                rawFile: file,
+                sizeBytes: file.size
+            };
         }
         const dataUrl = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
@@ -771,25 +883,12 @@ export async function prepareAttachmentFromFile(file: File): Promise<{
             reader.onerror = () => reject(new Error('Kon PDF niet lezen.'));
             reader.readAsDataURL(file);
         });
-        let pageDataUrls: string[] | undefined;
-        let totalPages: number | undefined;
-        if (Capacitor.isNativePlatform()) {
-            try {
-                const rendered = await ShareAndNfcPlugin.renderPdfToImages({ base64: dataUrl, maxPages: 4 });
-                if (Array.isArray(rendered?.pages) && rendered.pages.length > 0) {
-                    pageDataUrls = rendered.pages;
-                    totalPages = rendered.totalPages;
-                }
-            } catch (err: any) {
-                logger.warn('[DeviceControl] Native PDF page rendering fallback:', err?.message);
-            }
-        }
         return {
             kind: 'pdf',
             mimeType: 'application/pdf',
             fileName: file.name || 'document.pdf',
             dataUrl,
-            ...(pageDataUrls ? { pageDataUrls, totalPages } : {})
+            sizeBytes: file.size
         };
     }
 

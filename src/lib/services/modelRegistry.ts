@@ -365,17 +365,18 @@ export function getAdaptiveTimeoutMs(params: {
     effort: 'low' | 'medium' | 'high';
     tier: QueryComplexityTier;
     hasAttachments: boolean;
+    hasPdf?: boolean;
     isLastCandidate: boolean;
 }): number {
     const heavy = isHeavyReasoningModel(params.model);
     const lite = isFlashLiteModel(params.model);
 
-    // Deep reasoning or explicit high effort -> generous thinking window (45s primary / 60s last)
-    if (params.effort === 'high' || params.tier === 'deep' || heavy) {
+    // Deep reasoning, explicit high effort, or native multi-page PDF document analysis -> generous thinking window (45s / 60s)
+    if (params.effort === 'high' || params.tier === 'deep' || heavy || params.hasPdf) {
         return params.isLastCandidate ? 60000 : 45000;
     }
 
-    // Smart interactive, medium effort, multimodal vision/PDF, or full Flash -> balanced 18s / 30s
+    // Smart interactive, medium effort, multimodal vision, or full Flash -> balanced 18s / 30s
     if (params.effort === 'medium' || params.tier === 'smart' || params.hasAttachments || !lite) {
         return params.isLastCandidate ? 30000 : 18000;
     }

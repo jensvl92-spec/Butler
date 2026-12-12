@@ -726,7 +726,7 @@ export function useAIChatLogic() {
             gpsUnavailable?: boolean;
             isWhisper?: boolean;
             settingsAssistantMode?: boolean;
-            attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl: string; pageDataUrls?: string[]; totalPages?: number }>;
+            attachments?: Array<{ kind: 'image' | 'pdf'; mimeType: string; fileName?: string; dataUrl?: string; nativeFilePath?: string; rawFile?: File; sizeBytes?: number; fileUri?: string; pageDataUrls?: string[]; totalPages?: number }>;
         }
     ) => {
         const hasAtt = Array.isArray(options?.attachments) && options!.attachments!.length > 0;
