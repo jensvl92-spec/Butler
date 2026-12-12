@@ -47,7 +47,8 @@ function normalize(s: string): string {
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9\s._-]/g, ' ')
+        .replace(/(\d),(\d)/g, '$1.$2')
+        .replace(/[^a-z0-9%\s._-]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 }
