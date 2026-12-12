@@ -20,8 +20,10 @@ import {
     fetchHACameraSnapshot,
     fetchHATodoItems,
     manageHATodoItem,
-    fetchHACalendarEvents
+    fetchHACalendarEvents,
+    saveHAAutomation
 } from '../../utils/ha-api';
+import { normalizeAndValidateHAAutomation } from '../../utils/haAutomationValidator';
 import {
     validateFormula,
     extractAttributeTimeSeries,
@@ -645,16 +647,31 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'create_home_assistant_automation',
-            description: 'Ontwerpt een volledige Home Assistant automatisering (alias, trigger, condition, action) die de gebruiker met één klik kan activeren.',
+            description: 'Maakt, valideert én slaat een Home Assistant automatisering direct live op in Home Assistant (inclusief reload). Gebruik deze tool ALTIJD wanneer de gebruiker vraagt om iets automatisch, op een tijdstip, bij thuiskomst/vertrek, bij een voorwaarde of eenmalig ("enkel voor vanavond") te laten gebeuren. Zoek eerst de echte entity_ids op (bv. person.xxx, light.xxx) met search_home_entities. Gebruik één enkele automatisering; zet one_time=true (en optioneel expires_at) voor eenmalige regels zodat ze zichzelf automatisch uitschakelen.',
             parameters: {
                 type: 'object',
                 properties: {
-                    alias: { type: 'string', description: 'Naam van de automatisering.' },
-                    description: { type: 'string', description: 'Korte uitleg.' },
-                    trigger: { type: 'array', items: { type: 'object' }, description: 'Lijst van HA triggers.' },
-                    condition: { type: 'array', items: { type: 'object' }, description: 'Optionele HA voorwaarden.' },
-                    action: { type: 'array', items: { type: 'object' }, description: 'Lijst van HA acties.' },
-                    mode: { type: 'string', enum: ['single', 'restart', 'queued', 'parallel'], description: 'Uitvoeringsmodus (standaard single).' }
+                    alias: { type: 'string', description: 'Heldere naam van de automatisering.' },
+                    description: { type: 'string', description: 'Korte uitleg wat de automatisering doet.' },
+                    trigger: {
+                        type: 'array',
+                        items: { type: 'object' },
+                        description: 'Lijst van standaard HA triggers met "platform" ("state", "numeric_state", "time", "sun", "zone", "template"). Voorbeeld thuiskomst: [{"platform":"state","entity_id":"person.jens","to":"home"}]. Voorbeeld tijdstip: [{"platform":"time","at":"22:30:00"}].'
+                    },
+                    condition: {
+                        type: 'array',
+                        items: { type: 'object' },
+                        description: 'Optionele HA voorwaarden met "condition" ("state", "numeric_state", "time", "sun", "template"). Voorbeeld: [{"condition":"time","after":"18:00:00","before":"05:00:00"}].'
+                    },
+                    action: {
+                        type: 'array',
+                        items: { type: 'object' },
+                        description: 'Lijst van geldige HA acties. Elke service-actie MOET het volledige formaat <domein>.<service> in "action" hebben en echte entity_ids in "target.entity_id". Voorbeeld: [{"action":"light.turn_on","target":{"entity_id":"light.lamp_gastentoilet"}}]. Zet NOOIT een tweede automatisering in action[].'
+                    },
+                    mode: { type: 'string', enum: ['single', 'restart', 'queued', 'parallel'], description: 'Uitvoeringsmodus (standaard single).' },
+                    one_time: { type: 'boolean', description: 'Zet op true als de regel eenmalig is (bv. "enkel voor vanavond"): Butler voegt dan automatisch een veilige zelf-uitschakeling (automation.turn_off op {{ this.entity_id }}) toe.' },
+                    expires_at: { type: 'string', description: 'Optioneel ISO-8601 tijdstip waarop een eenmalige regel vervalt (bv. "2026-12-13T05:00:00+01:00").' },
+                    save_immediately: { type: 'boolean', description: 'Standaard true: slaat direct live op in Home Assistant en verifieert HTTP 200. Zet alleen op false als de gebruiker expliciet enkel een concept/voorstel vroeg.' }
                 },
                 required: ['alias', 'trigger', 'action']
             }
@@ -2131,6 +2148,9 @@ ${storedMems}
 8. Voor een camera-snapshot analyseer je het meegestuurde beeld nauwkeurig en beschrijf je wat je ziet.
 9. **Adaptief redeneren**: Behandel snelle dagelijkse vragen direct zelf. Alleen bij complexe vragen (meerstaps-optimalisatie, complexe automatiseringen, programmeren, wiskunde/logica, diepe analyse of hoog-risico advies) roep je \`consult_deep_reasoner\` aan met alle relevante context (nadat je eventuele live data eerst hebt opgehaald).
 10. **Interactieve Multi-Source & Berekende Grafieken (\`create_graph\`)**: Gebruik nooit verzonnen Home Assistant \`entity_id\`s. Je KUNT wél moeiteloos **Home Assistant sensoren (\`source: "history"\` / \`"attribute"\`) én lokaal buitenweer via Open-Meteo (\`source: "weather"\`, met \`weather_metric\`: \`temperature_2m\`, \`relative_humidity_2m\`, \`dew_point_2m\`, \`precipitation\`, \`wind_speed_10m\`, \`cloud_cover\`, \`surface_pressure\`, \`shortwave_radiation\`) op dezelfde grafiek combineren**! Gebruik daarbij \`yAxis: "left"\` (bv. voor \`°C\`) en \`yAxis: "right"\` (bv. voor \`%\`) zodat temperatuur en luchtvochtigheid (binnen én buiten) haarscherp op één dual-axis grafiek verschijnen. Voor uurprijzen of vooruitzichten uit HA-attributen zoek je eerst de echte bronentiteit op en geef je \`source: "attribute"\`, \`attribute_paths\`, \`formula\` en \`chart_type: "stepline"\` mee.
+11. **Home Assistant Automatiseringen (\`create_home_assistant_automation\`) — STRENGE WAARHEIDSREGEL**:
+    - Wanneer de gebruiker vraagt om een regel, schema, voorwaarde of eenmalige actie (zoals *"zorg ervoor dat de lamp aangaat als ik thuiskom, enkel voor vanavond"*), zoek je eerst de echte \`entity_id\`s op met \`search_home_entities\` (bv. \`person.xxx\`, \`light.xxx\`) en roep je DIRECT \`create_home_assistant_automation\` aan (met \`one_time: true\` en \`expires_at\` als het eenmalig is!).
+    - **VERBOD:** Beweer NOOIT dat een automatisering is opgeslagen, ingesteld of actief is (en toon NOOIT een \`"Actief"\`-badge in \`<card>\`) tenzij \`create_home_assistant_automation\` letterlijk \`verified_in_ha: true\` heeft teruggegeven! Vraag de gebruiker ook NOOIT om zelf YAML uit een analyse over te plakken. Als de tool een validatie- of Home Assistant-fout teruggeeft, los de fout dan direct op en probeer de tool opnieuw; mislukt het definitief, zeg dat dan eerlijk met de exacte oorzaak.
 
 ### ANTWOORDSTIJL (DUBBEL KANAAL: MENSELIJKE SPRAAK + VISUEEL OVERZICHT):
 Geef altijd een natuurlijk, vlot antwoord zonder stijf taalgebruik. Gebruik daarbij twee gescheiden kanalen in je uiteindelijke antwoord:
@@ -2444,7 +2464,7 @@ async function executeDeepReasonerTool(
 Lever een foutloos, grondig doordacht en direct bruikbaar resultaat in taal: ${language}.
 - Gebruik uitsluitend echte entity_ids en feiten uit de aangeleverde context; verzin niets.
 - Bij berekeningen of optimalisaties: controleer elke stap zorgvuldig.
-- Bij Home Assistant-automatiseringen: lever zuivere, uitvoerbare structuur (triggers, conditions, actions).`;
+- Bij Home Assistant-automatiseringen: lever altijd precies één geldige JSON-structuur compatibel met create_home_assistant_automation (trigger met "platform", condition met "condition", action met "<domein>.<service>" en "target.entity_id", en one_time=true + expires_at voor eenmalige regels). Zeg NOOIT dat de gebruiker zelf YAML moet plakken.`;
 
     const userPrompt = args.context?.trim()
         ? `TAAK:\n${task}\n\nACTUELE CONTEXT & DATA:\n${args.context.trim()}`
@@ -2577,11 +2597,12 @@ function selectRelevantTools(
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const hasActiveRecipe = Boolean(getActiveRecipeSession());
 
-    // Core always-available tools (fast smart-home, phone hardware/media/apps, live search)
+    // Core always-available tools (fast smart-home, automations, phone hardware/media/apps, live search)
     const selectedNames = new Set<string>([
         'control_home_device',
         'search_home_entities',
         'get_entity_state',
+        'create_home_assistant_automation',
         'control_phone',
         'google_search'
     ]);
@@ -3911,24 +3932,82 @@ export async function runClientReActOrchestrator(
                                 executedLocally: true
                             });
                         } else if (fnName === 'create_home_assistant_automation') {
-                            const draft = {
-                                id: `butler_auto_${Date.now()}`,
-                                alias: fnArgs.alias || 'Butler Automatisering',
-                                description: fnArgs.description || '',
-                                trigger: Array.isArray(fnArgs.trigger) ? fnArgs.trigger : [],
-                                condition: Array.isArray(fnArgs.condition) ? fnArgs.condition : [],
-                                action: Array.isArray(fnArgs.action) ? fnArgs.action : [],
-                                mode: fnArgs.mode || 'single'
-                            };
-                            toolResult = { ...draft, ready_for_user_review: true };
-                            actionsTaken.push({
-                                type: 'automation',
-                                entity_id: draft.id,
-                                service: 'automation.create',
-                                data: draft,
-                                result: 'pending',
-                                executedLocally: true
-                            });
+                            const validation = normalizeAndValidateHAAutomation(fnArgs, options.devices);
+                            if (!validation.valid || !validation.config) {
+                                logger.warn('⚠️ Automation validation failed before HA POST:', validation.errors);
+                                toolResult = {
+                                    success: false,
+                                    saved: false,
+                                    verified_in_ha: false,
+                                    error: `Automatisering ongeldig: ${validation.errors.join(' | ')}`,
+                                    validation_errors: validation.errors,
+                                    instruction: 'Corrigeer alle bovenstaande validatiefouten en roep create_home_assistant_automation opnieuw aan. Beweer NIET dat de automatisering actief is.'
+                                };
+                            } else {
+                                const cleanConfig = validation.config;
+                                const shouldSaveNow = fnArgs.save_immediately !== false && Boolean(options.haUrl && options.haToken);
+
+                                if (shouldSaveNow) {
+                                    try {
+                                        const saved = await saveHAAutomation(options.haUrl!, options.haToken!, cleanConfig);
+                                        const cardData = {
+                                            ...saved.config,
+                                            verified_in_ha: true,
+                                            saved_in_ha: true,
+                                            repairs: saved.repairs
+                                        };
+                                        toolResult = {
+                                            success: true,
+                                            saved: true,
+                                            verified_in_ha: true,
+                                            automation_id: saved.automation_id,
+                                            alias: saved.alias,
+                                            config: saved.config,
+                                            repairs: saved.repairs,
+                                            message: saved.message
+                                        };
+                                        actionsTaken.push({
+                                            type: 'automation',
+                                            entity_id: saved.automation_id,
+                                            service: 'automation.create',
+                                            data: cardData,
+                                            result: 'success',
+                                            executedLocally: true
+                                        });
+                                    } catch (haErr: any) {
+                                        const errMsg = haErr?.message || String(haErr);
+                                        logger.error('❌ Live saveHAAutomation rejected by HA:', errMsg);
+                                        toolResult = {
+                                            success: false,
+                                            saved: false,
+                                            verified_in_ha: false,
+                                            error: errMsg,
+                                            attempted_config: cleanConfig,
+                                            instruction: 'Home Assistant weigerde deze configuratie. Lees de exacte foutmelding hierboven, corrigeer de structuur/entity_id/action en roep create_home_assistant_automation opnieuw aan. Beweer NOOIT dat het gelukt is zolang verified_in_ha niet true is!'
+                                        };
+                                    }
+                                } else {
+                                    const draftData = {
+                                        ...cleanConfig,
+                                        verified_in_ha: false,
+                                        saved_in_ha: false,
+                                        ready_for_user_review: true
+                                    };
+                                    toolResult = {
+                                        ...draftData,
+                                        saved: false,
+                                        message: 'Concept-automatisering gevalideerd en klaargezet voor activatie door de gebruiker (nog NIET actief in Home Assistant totdat de gebruiker op Activeer klikt).'
+                                    };
+                                    actionsTaken.push({
+                                        type: 'automation',
+                                        entity_id: cleanConfig.id,
+                                        service: 'automation.create',
+                                        data: draftData,
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                }
+                            }
                         } else if (fnName === 'set_timer_or_alarm') {
                             if (fnArgs.kind === 'timer') {
                                 const secs = Math.max(1, Number(fnArgs.duration_seconds) || 60);

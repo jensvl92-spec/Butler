@@ -867,10 +867,15 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                           );
                         }
 
-                        // F. Automation Preview Card Widget
+                        // F. Automation Preview / Verified Live Card Widget
                         if (a.type === 'automation' && a.data) {
                           const isActivating = !!activatingAutomations[a.data.id];
-                          const isActivated = !!activatedAutomations[a.data.id];
+                          const isActivated = Boolean(
+                            activatedAutomations[a.data.id] ||
+                            a.data.verified_in_ha === true ||
+                            a.data.saved_in_ha === true ||
+                            a.result === 'success'
+                          );
                           return (
                             <div key={i} className="chat-widget-card automation-widget">
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>

@@ -4,6 +4,7 @@ import { HADevice } from '../types'
 import { supabase } from '../lib/supabase'
 import { buildHAUrl, sanitizeHAToken, fetchWithTimeout } from './home-assistant'
 import { logger } from './logger'
+import { normalizeAndValidateHAAutomation } from './haAutomationValidator'
 
 export interface HAArea {
     area_id: string
@@ -1073,24 +1074,23 @@ export async function fetchHACalendarEvents(
     };
 }
 
-/** 7. Save and reload Home Assistant Automation (strips non-HA metadata keys) */
+/** 7. Save and reload Home Assistant Automation (strictly normalizes, repairs & validates before POST) */
 export async function saveHAAutomation(
     apiUrl: string,
     apiToken: string,
-    automationConfig: { id?: string; alias: string; description?: string; trigger: any[]; condition?: any[]; action: any[]; mode?: string; [key: string]: any }
+    automationConfig: { id?: string; alias: string; description?: string; trigger?: any[]; triggers?: any[]; condition?: any[]; conditions?: any[]; action?: any[]; actions?: any[]; mode?: string; one_time?: boolean; expires_at?: string; [key: string]: any }
 ) {
-    const autoId = automationConfig.id || `butler_auto_${Date.now()}`;
+    const validation = normalizeAndValidateHAAutomation(automationConfig);
+    if (!validation.valid || !validation.config) {
+        throw new Error(`Ongeldige automatisering-configuratie: ${validation.errors.join(' | ')}`);
+    }
 
-    // Strip non-HA metadata fields (ready_for_user_review, message, etc.) so Voluptuous never returns HTTP 400
-    const payload: Record<string, any> = {
-        id: autoId,
-        alias: automationConfig.alias || 'Butler Automatisering',
-        description: automationConfig.description || '',
-        trigger: Array.isArray(automationConfig.trigger) ? automationConfig.trigger : [automationConfig.trigger].filter(Boolean),
-        condition: Array.isArray(automationConfig.condition) ? automationConfig.condition : [],
-        action: Array.isArray(automationConfig.action) ? automationConfig.action : [automationConfig.action].filter(Boolean),
-        mode: automationConfig.mode || 'single'
-    };
+    const payload = validation.config;
+    const autoId = payload.id;
+
+    if (validation.repairs.length > 0) {
+        logger.info(`saveHAAutomation: Auto-repaired ${validation.repairs.length} field(s):`, validation.repairs.join('; '));
+    }
 
     logger.info(`saveHAAutomation: Creating automation ${autoId} (${payload.alias})`);
     const saveUrl = getUrl(`/api/config/automation/config/${encodeURIComponent(autoId)}`, apiUrl);
@@ -1114,8 +1114,11 @@ export async function saveHAAutomation(
 
     return {
         success: true,
+        verified_in_ha: true,
         automation_id: autoId,
         alias: payload.alias,
+        config: payload,
+        repairs: validation.repairs,
         message: `Automatisering "${payload.alias}" succesvol opgeslagen en geactiveerd in Home Assistant!`
     };
 }
