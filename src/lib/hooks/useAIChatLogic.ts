@@ -12,7 +12,13 @@ import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { runClientReActOrchestrator, resolveAIConfig } from '../services/clientOrchestrator';
 import { tryLocalFastPath } from '../services/localFastPath';
-import { communicateWithContact } from '../services/deviceControlService';
+import {
+    communicateWithContact,
+    startNativeTimer,
+    startNativeAlarm,
+    openExternalUrl,
+    openTurnByTurnNavigation
+} from '../services/deviceControlService';
 import {
     sanitizeTextForSpeech,
     synthesizeGeminiTTS,
@@ -80,14 +86,11 @@ export function useAIChatLogic() {
 
                 logger.info(`⏰ Setting Timer: ${label} for ${minutes} mins (${seconds}s)`);
 
-                // Use native Capacitor plugin for reliable timer setting
-                try {
-                    const { registerPlugin } = await import('@capacitor/core');
-                    const TimerPlugin = registerPlugin<{ setTimer: (opts: { seconds: number; message: string }) => Promise<void> }>('TimerPlugin');
-                    await TimerPlugin.setTimer({ seconds, message: label });
-                    logger.info("✅ Timer Set via Native Plugin");
-                } catch (e: any) {
-                    logger.error("❌ Failed to set timer via plugin", e);
+                const timerRes = await startNativeTimer(seconds, label);
+                if ((timerRes as any)?.error) {
+                    logger.error("❌ Failed to set timer", (timerRes as any).error);
+                } else {
+                    logger.info("✅ Timer Set", timerRes);
                 }
                 continue;
             }
@@ -116,13 +119,11 @@ export function useAIChatLogic() {
 
                 logger.info(`⏰ Setting Alarm: ${hour}:${minute.toString().padStart(2, '0')} - ${message}`);
 
-                try {
-                    const { registerPlugin } = await import('@capacitor/core');
-                    const TimerPlugin = registerPlugin<{ setAlarm: (opts: { hour: number; minute: number; message: string; days?: number[] }) => Promise<void> }>('TimerPlugin');
-                    await TimerPlugin.setAlarm({ hour, minute, message, days });
-                    logger.info("✅ Alarm Set via Native Plugin");
-                } catch (e: any) {
-                    logger.error("❌ Failed to set alarm via plugin", e);
+                const alarmRes = await startNativeAlarm(hour, minute, message, days);
+                if ((alarmRes as any)?.error) {
+                    logger.error("❌ Failed to set alarm", (alarmRes as any).error);
+                } else {
+                    logger.info("✅ Alarm Set", alarmRes);
                 }
                 continue;
             }
@@ -312,48 +313,21 @@ export function useAIChatLogic() {
                 const url = action.url || action.parameters?.url;
                 if (url) {
                     logger.info(`🌐 Opening URL: ${url}`);
-
-                    // Use _system for Google apps and YouTube to open in native apps
-                    // Android will fall back to browser if app is not installed
-                    const isGoogleApp = url.includes('docs.google.com') ||
-                        url.includes('sheets.google.com') ||
-                        url.includes('drive.google.com');
-                    const isYouTube = url.includes('youtube.com') || url.includes('youtu.be');
-
-                    if (Capacitor.isNativePlatform()) {
-                        await Browser.open({ url });
-                    } else {
-                        window.open(url, '_blank', 'noopener,noreferrer');
-                    }
+                    await openExternalUrl(url);
                 } else {
                     logger.warn("⚠️ open_url action missing URL");
                 }
             } else if (action.action === 'open_navigation' || action.type === 'open_navigation') {
-                // Open Google Maps app in turn-by-turn navigation mode
                 const destination = action.destination || action.parameters?.destination;
-                const mode = action.mode || action.parameters?.mode || 'driving';
-
+                const mode = (action.mode || action.parameters?.mode || 'driving') as 'driving' | 'walking' | 'bicycling';
                 if (destination) {
-                    const modeCode = mode === 'walking' ? 'w' : mode === 'bicycling' ? 'b' : 'd';
-                    const navUrl = `google.navigation:q=${encodeURIComponent(destination)}&mode=${modeCode}`;
-                    const webMaps = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(destination)}&travelmode=${mode}`;
-
                     logger.info(`🗺️ Opening Navigation to: ${destination} (mode: ${mode})`);
-                    if (Capacitor.isNativePlatform()) {
-                        try {
-                            await Browser.open({ url: navUrl });
-                        } catch {
-                            await Browser.open({ url: webMaps });
-                        }
-                    } else {
-                        window.open(webMaps, '_blank', 'noopener,noreferrer');
-                    }
+                    await openTurnByTurnNavigation(destination, mode, 'google_maps');
                 } else {
                     logger.warn("⚠️ open_navigation action missing destination");
                 }
             } else if (action.action === 'open_whatsapp' || action.type === 'open_whatsapp') {
                 // Open WhatsApp with pre-filled message
-                // Extract from action.parameters (LLM format) or direct properties
                 const params = action.parameters || action.data || action;
                 const phone = params.phone || action.phone || '';
                 const name = params.name || action.name || '';
@@ -397,48 +371,24 @@ export function useAIChatLogic() {
                     logger.warn(`❌ No phone number available for WhatsApp action (name was: "${name}")`);
                 }
             } else if (action.action === 'open_sms' || action.type === 'open_sms') {
-                // Open SMS app with pre-filled message
                 const phone = action.phone || action.parameters?.phone || '';
                 const name = action.name || action.parameters?.name || '';
                 const text = action.text || action.parameters?.text || '';
-
-                let finalPhone = phone.replace(/[^0-9+]/g, '');
-
-                if (!finalPhone && name) {
-                    logger.info(`🔍 Searching for contact for SMS: ${name}`);
-                    const contact = await findContactByName(name);
-                    if (contact && contact.phone) {
-                        finalPhone = contact.phone.replace(/[^0-9+]/g, '');
-                    }
-                }
-
-                if (finalPhone) {
-                    logger.info(`📱 Opening SMS to: ${finalPhone} with message: "${text}"`);
-                    const smsUrl = `sms:${finalPhone}?body=${encodeURIComponent(text)}`;
-                    window.open(smsUrl, '_system');
+                const smsRes = await communicateWithContact({
+                    channel: 'sms',
+                    contact_name: name || undefined,
+                    phone: phone || undefined,
+                    message: text
+                });
+                if (smsRes?.error) {
+                    logger.error(`❌ Failed to open SMS: ${smsRes.error}`);
                 }
             } else if (action.action === 'open_line' || action.type === 'open_line') {
-                // Open Line app with pre-filled message
                 const text = action.text || action.parameters?.text || '';
-
-                // Line deep link format: https://line.me/R/share?text=...
-                // Use Browser.open for better Android intent handling
-                const lineUrl = `https://line.me/R/share?text=${encodeURIComponent(text)}`;
-
-                // Fallback scheme
-                const lineScheme = `line://msg/text/${encodeURIComponent(text)}`;
-
                 logger.info(`💬 Opening Line with message: "${text}"`);
-
-                try {
-                    await Browser.open({ url: lineUrl, presentationStyle: 'popover' });
-                } catch (e) {
-                    logger.warn('Standard Line URL failed, trying scheme...');
-                    try {
-                        await Browser.open({ url: lineScheme });
-                    } catch (e2) {
-                        logger.error('❌ Failed to open Line');
-                    }
+                const lineRes = await communicateWithContact({ channel: 'line', message: text });
+                if (lineRes?.error) {
+                    logger.error(`❌ Failed to open Line: ${lineRes.error}`);
                 }
             } else {
                 logger.warn("⚠️ Action missing entity_id and not a recognized action, skipping:", action);

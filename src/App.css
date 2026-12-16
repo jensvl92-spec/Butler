@@ -85,13 +85,46 @@
   --bg-card: #ffffff;
   --bg-card-hover: #f9fafb;
   --bg-elevated: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.88);
   --text-primary: #1f2937;
-  --text-secondary: #6b7280;
-  --text-muted: #9ca3af;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
   --border: #e2e8f0;
   --border-light: #cbd5e1;
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.1);
   --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+}
+
+/* Midnight Blue */
+.theme-midnight {
+  --bg-primary: #060b19;
+  --bg-secondary: #0b132b;
+  --bg-card: rgba(17, 27, 54, 0.78);
+  --bg-card-hover: rgba(24, 38, 74, 0.9);
+  --bg-elevated: #111c3a;
+  --bg-glass: rgba(10, 18, 40, 0.82);
+  --accent: #38bdf8;
+  --accent-light: #7dd3fc;
+  --accent-dark: #0284c7;
+  --accent-glow: rgba(56, 189, 248, 0.35);
+  --accent-gradient: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+  --border: rgba(148, 163, 184, 0.14);
+  --border-light: rgba(148, 163, 184, 0.24);
+}
+
+/* Pure AMOLED Black */
+.theme-amoled {
+  --bg-primary: #000000;
+  --bg-secondary: #050507;
+  --bg-card: #0a0b10;
+  --bg-card-hover: #12141e;
+  --bg-elevated: #0d0f17;
+  --bg-glass: rgba(0, 0, 0, 0.88);
+  --border: rgba(255, 255, 255, 0.1);
+  --border-light: rgba(255, 255, 255, 0.18);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.7);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.85);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.95);
 }
 
 /* Pastel Mint */
@@ -277,21 +310,37 @@ button:disabled {
   overflow: hidden;
 }
 
-/* Sidebar / Assistant Area (Left) */
+/* Sidebar / Assistant Area (Left on Desktop) */
 .ai-section {
-  width: 320px;
-  /* Fixed width */
-  min-width: 320px;
-  /* Prevent resizing */
+  width: 420px;
+  min-width: 350px;
+  max-width: 620px;
+  height: 100%;
   padding: var(--spacing-md);
-  /* Reduced from 20px */
   display: flex;
   flex-direction: column;
   background: var(--bg-secondary);
   border-right: 1px solid var(--border);
   z-index: 10;
   box-shadow: var(--shadow-lg);
-  /* Add subtle shadow */
+  position: relative;
+  flex-shrink: 0;
+}
+
+.ai-resize-handle-x {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+  z-index: 20;
+  transition: background 0.18s ease;
+}
+
+.ai-resize-handle-x:hover,
+.ai-resize-handle-x:active {
+  background: rgba(99, 102, 241, 0.45);
 }
 
 /* Main Dashboard Area (Right) */
@@ -1105,7 +1154,7 @@ button:disabled {
   100% { transform: scaleY(1.3); }
 }
 
-/* iOS / iPadOS Safe-Area Insets & Desktop Wide-Screen Polish */
+/* iOS / iPadOS Safe-Area Insets */
 @supports (padding-top: env(safe-area-inset-top)) {
   body {
     padding-top: env(safe-area-inset-top);
@@ -1115,11 +1164,112 @@ button:disabled {
   }
 }
 
+/* Full-bleed Desktop Wide-Screen Support (Windows / macOS / Linux / iPad Landscape) */
 @media (min-width: 960px) {
-  .app-container,
-  .chat-container {
-    max-width: 1080px;
-    margin-left: auto;
-    margin-right: auto;
+  .app-container {
+    max-width: 100%;
+    margin-left: 0;
+    margin-right: 0;
+  }
+
+  .input-group button[type="submit"] {
+    padding: 0 14px;
   }
 }
+
+/* ==================== Auth & BYOK Setup Screen ==================== */
+.auth-container {
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: radial-gradient(circle at top, rgba(99, 102, 241, 0.14), transparent 55%), var(--bg-primary);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+}
+
+.auth-card h1 {
+  font-size: 1.75rem;
+  font-weight: 800;
+  margin-bottom: 18px;
+  letter-spacing: -0.02em;
+  background: linear-gradient(135deg, #ffffff 30%, #a5b4fc 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.auth-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-card input {
+  width: 100%;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-light);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  outline: none;
+  font-size: 0.94rem;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.auth-card input:focus {
+  border-color: var(--accent);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.auth-card button {
+  width: 100%;
+  padding: 11px 16px;
+  border-radius: 10px;
+  font-size: 0.94rem;
+  font-weight: 600;
+}
+
+.auth-card .error {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 0.84rem;
+  text-align: left;
+}
+
+.auth-card .toggle-auth {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+
+.auth-card .toggle-auth:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  box-shadow: none;
+  transform: none;
+}
+
+.auth-card code {
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.86em;
+}
+

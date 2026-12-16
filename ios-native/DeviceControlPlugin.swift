@@ -24,14 +24,8 @@ public class DeviceControlPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func openURLOnMain(_ url: URL, completion: @escaping (Bool) -> Void) {
         DispatchQueue.main.async {
-            if UIApplication.shared.canOpenURL(url) {
-                UIApplication.shared.open(url, options: [:]) { ok in
-                    completion(ok)
-                }
-            } else {
-                UIApplication.shared.open(url, options: [:]) { ok in
-                    completion(ok)
-                }
+            UIApplication.shared.open(url, options: [:]) { ok in
+                completion(ok)
             }
         }
     }

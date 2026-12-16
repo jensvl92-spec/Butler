@@ -45,6 +45,8 @@ const GEMINI_TTS_MODELS = [
     'gemini-3.8-flash-tts',
     'gemini-2.5-flash-preview-tts'
 ];
+const unavailableGeminiTtsModels = new Set<string>();
+let preferredGeminiTtsModel: string | null = null;
 
 export function getTTSConfig(): TTSConfig {
     try {
@@ -220,7 +222,13 @@ export async function synthesizeGeminiTTS(
 
     const isDutch = !options?.language || options.language.toLowerCase().startsWith('nl');
 
-    for (const model of GEMINI_TTS_MODELS) {
+    const orderedModels = preferredGeminiTtsModel
+        ? [preferredGeminiTtsModel, ...GEMINI_TTS_MODELS.filter(m => m !== preferredGeminiTtsModel)]
+        : GEMINI_TTS_MODELS;
+    const candidateModels = orderedModels.filter(m => !unavailableGeminiTtsModels.has(m));
+    const modelsToTry = candidateModels.length > 0 ? candidateModels : GEMINI_TTS_MODELS;
+
+    for (const model of modelsToTry) {
         try {
             const isV38 = model.startsWith('gemini-3.8');
             const part: Record<string, any> = { text: textToSpeak };
@@ -264,6 +272,10 @@ export async function synthesizeGeminiTTS(
                 const errText = await res.text().catch(() => '');
                 logger.warn(`[TTS] Gemini ${model} HTTP ${res.status}: ${errText.slice(0, 160)}`);
                 if (res.status === 401 || res.status === 403) return null;
+                if (res.status === 404 || (res.status === 400 && /not found|not supported|invalid model|unknown name/i.test(errText))) {
+                    unavailableGeminiTtsModels.add(model);
+                    if (preferredGeminiTtsModel === model) preferredGeminiTtsModel = null;
+                }
                 continue;
             }
 
@@ -300,6 +312,7 @@ export async function synthesizeGeminiTTS(
                 blob = pcm16ToWavBlob(rawBytes, sampleRate, 1);
             }
 
+            preferredGeminiTtsModel = model;
             logger.info(`🔊 [TTS] Gemini neural audio ready via ${model} (${voiceName}, ${Math.round(blob.size / 1024)} KB)`);
             return { blob, modelUsed: model };
         } catch (err: any) {

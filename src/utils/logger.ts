@@ -151,12 +151,34 @@ class LoggerService {
         const content = this.logs
             .map(l => `[${l.timestamp}] [${l.level}] ${l.message}${l.data ? '\nData: ' + l.data : ''}`)
             .join('\n\n-------------------\n\n');
+        const fileName = `butler_debug_logs_${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+
+        if (typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in (window as any) || '__TAURI__' in (window as any))) {
+            try {
+                const { invoke } = await import('@tauri-apps/api/core');
+                const res = await invoke<{ saved: boolean; path?: string }>('butler_save_logs', {
+                    filename: fileName,
+                    content
+                });
+                if (res?.saved) {
+                    alert(`✅ Debug logs opgeslagen:\n${res.path || fileName}`);
+                    return;
+                }
+            } catch (e) {
+                console.error('Tauri native log export failed, falling back to clipboard/blob:', e);
+                try {
+                    const { writeText } = await import('@tauri-apps/plugin-clipboard-manager');
+                    await writeText(content);
+                    alert('📋 Kon bestand niet opslaan, maar de volledige debug-logs zijn naar je klembord gekopieerd.');
+                    return;
+                } catch { }
+            }
+        }
 
         if (Capacitor.isNativePlatform()) {
             try {
-                const fileName = `debug_logs_${Date.now()}.txt`;
                 const result = await Filesystem.writeFile({
-                    path: fileName,
+                    path: `debug_logs_${Date.now()}.txt`,
                     data: content,
                     directory: Directory.Cache,
                     encoding: Encoding.UTF8
@@ -177,7 +199,7 @@ class LoggerService {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `debug_logs_${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+            a.download = fileName;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);

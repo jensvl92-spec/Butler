@@ -28,7 +28,8 @@ import { Capacitor, registerPlugin, PluginListenerHandle } from '@capacitor/core
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
 import { supabase, supabaseUrl, isSupabaseConfigured } from '../supabase';
 import { logger } from '../../utils/logger';
-import { isAndroidNative } from '../../utils/platform';
+import { isAndroidNative, isTauriDesktop } from '../../utils/platform';
+import { fetchWithTimeout } from '../../utils/home-assistant';
 import {
     getSTTConfig,
     createSpeakerLockState,
@@ -177,6 +178,8 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
     const nativeWatchdogRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const audioLevelIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const webRecognitionRef = useRef<any>(null);
+    const desktopRecorderRef = useRef<MediaRecorder | null>(null);
+    const desktopRecorderCancelRef = useRef<boolean>(false);
 
     const callbacksRef = useRef({ onTranscript, onFinalTranscript });
     const effectiveLang = language && language.toLowerCase().startsWith('en') ? 'en-US' : 'nl-NL';
@@ -331,6 +334,15 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
             await stopAudioCaptureOnly();
             closeDeepgramSocket(true);
 
+            if (desktopRecorderRef.current) {
+                desktopRecorderCancelRef.current = true;
+                const rec = desktopRecorderRef.current;
+                desktopRecorderRef.current = null;
+                try {
+                    if (rec.state !== 'inactive') rec.stop();
+                } catch { }
+            }
+
             if (prevEngine === 'native' || (!prevEngine && Capacitor.isNativePlatform())) {
                 if (Capacitor.isNativePlatform()) {
                     await raceTimeout(SpeechRecognition.removeAllListeners(), 250);
@@ -354,8 +366,8 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
         }
     }, [clearTimers, closeDeepgramSocket, emitFinalOnce, getCombinedTranscript, stopAudioCaptureOnly]);
 
-    // Soft stop: flushes Deepgram (`{ type: 'finalize' }`) or Android SpeechRecognizer (`stop()`)
-    // so the very last spoken word is ALWAYS captured before closing!
+    // Soft stop: flushes Deepgram (`{ type: 'finalize' }`), Windows MediaRecorder Gemini STT,
+    // or Android SpeechRecognizer (`stop()`) so the very last spoken word is ALWAYS captured!
     const stopListening = useCallback(async (reason = 'manual') => {
         if (reason === 'cleanup' || reason === 'error' || reason === 'cancel') {
             await finalizeAndCleanup(reason);
@@ -364,6 +376,18 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
 
         holdModeRef.current = false;
         setIsHoldModeState(false);
+
+        if (desktopRecorderRef.current && desktopRecorderRef.current.state !== 'inactive' && !awaitingFinalResultsRef.current) {
+            awaitingFinalResultsRef.current = true;
+            setIsFinalizing(true);
+            desktopRecorderCancelRef.current = false;
+            try {
+                desktopRecorderRef.current.stop();
+            } catch {
+                await finalizeAndCleanup(reason);
+            }
+            return;
+        }
 
         if (activeEngineRef.current === 'deepgram' && isListeningRef.current && !awaitingFinalResultsRef.current) {
             const activeSessionId = sessionIdRef.current;
@@ -628,6 +652,164 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
                 if (sessionIdRef.current !== currentSessionId || awaitingFinalResultsRef.current) return;
                 finalizeAndCleanup('no_speech_timeout');
             }, 15000);
+        } else if (isTauriDesktop()) {
+            // Edge WebView2 in Tauri does not include Chromium's Google Web Speech backend.
+            // Use MediaRecorder + live RMS voice-activity detection + Gemini Audio transcription!
+            const geminiKey =
+                (localStorage.getItem('butler.gemini_api_key') || (import.meta as any).env?.VITE_GEMINI_API_KEY || '').trim();
+            if (!geminiKey) {
+                throw new Error('Windows WebView2 ondersteunt geen browser-spraakherkenning. Zet Deepgram Nova-3 aan (Instellingen → Spraak) of vul je Gemini API-sleutel in.');
+            }
+            if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+                throw new Error('Microfoonopname wordt niet ondersteund op dit systeem.');
+            }
+
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+            });
+            if (sessionIdRef.current !== currentSessionId) {
+                stream.getTracks().forEach(t => t.stop());
+                return;
+            }
+            webAudioStreamRef.current = stream;
+
+            const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                ? 'audio/webm;codecs=opus'
+                : MediaRecorder.isTypeSupported('audio/webm')
+                    ? 'audio/webm'
+                    : '';
+            const recorder = preferredMime
+                ? new MediaRecorder(stream, { mimeType: preferredMime })
+                : new MediaRecorder(stream);
+            desktopRecorderRef.current = recorder;
+            desktopRecorderCancelRef.current = false;
+
+            const chunks: BlobPart[] = [];
+            recorder.ondataavailable = (ev) => {
+                if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+            };
+
+            // Live RMS metering + automatic end-of-speech detection (1.6s silence after speech)
+            const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+            const audioCtx = AudioCtx ? new AudioCtx() : null;
+            webAudioCtxRef.current = audioCtx;
+            let heardSpeech = false;
+            let lastSpeechAt = Date.now();
+            if (audioCtx) {
+                const src = audioCtx.createMediaStreamSource(stream);
+                const analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 1024;
+                src.connect(analyser);
+                const dataArr = new Float32Array(analyser.fftSize);
+                if (audioLevelIntervalRef.current) clearInterval(audioLevelIntervalRef.current);
+                audioLevelIntervalRef.current = setInterval(() => {
+                    if (sessionIdRef.current !== currentSessionId || awaitingFinalResultsRef.current) return;
+                    analyser.getFloatTimeDomainData(dataArr);
+                    let sumSq = 0;
+                    for (let i = 0; i < dataArr.length; i++) sumSq += dataArr[i] * dataArr[i];
+                    const rms = Math.sqrt(sumSq / dataArr.length);
+                    const db = rms > 1e-6 ? 20 * Math.log10(rms) : -90;
+                    const level = Math.max(0, Math.min(100, Math.round(((db + 55) / 45) * 100)));
+                    setAudioLevel(level);
+                    if (db > -36) {
+                        heardSpeech = true;
+                        lastSpeechAt = Date.now();
+                    } else if (heardSpeech && !holdModeRef.current && Date.now() - lastSpeechAt > 1650) {
+                        stopListening('silence');
+                    }
+                }, 120);
+            }
+
+            recorder.onstop = async () => {
+                desktopRecorderRef.current = null;
+                await stopAudioCaptureOnly();
+                if (desktopRecorderCancelRef.current || sessionIdRef.current !== currentSessionId) {
+                    return;
+                }
+                const audioBlob = new Blob(chunks, { type: preferredMime || 'audio/webm' });
+                if (audioBlob.size < 1200) {
+                    await finalizeAndCleanup('empty_audio');
+                    return;
+                }
+                try {
+                    const arrBuf = await audioBlob.arrayBuffer();
+                    const bytes = new Uint8Array(arrBuf);
+                    let bin = '';
+                    for (let i = 0; i < bytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                    }
+                    const base64Audio = btoa(bin);
+                    const cleanMime = (preferredMime || 'audio/webm').split(';')[0];
+                    const sttModels = ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
+                    let transcript = '';
+
+                    for (const model of sttModels) {
+                        const res = await fetchWithTimeout(
+                            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+                            {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'x-goog-api-key': geminiKey
+                                },
+                                body: JSON.stringify({
+                                    contents: [{
+                                        role: 'user',
+                                        parts: [
+                                            {
+                                                text: `Transcribe the spoken audio verbatim in ${effectiveLang.startsWith('nl') ? 'Dutch' : 'English'}. Return ONLY the spoken transcript with natural punctuation, no commentary or quotes. If there is no speech, return an empty string.`
+                                            },
+                                            {
+                                                inlineData: {
+                                                    mimeType: cleanMime,
+                                                    data: base64Audio
+                                                }
+                                            }
+                                        ]
+                                    }]
+                                })
+                            },
+                            20000
+                        );
+                        if (!res.ok) continue;
+                        const data = await res.json();
+                        const text = (data?.candidates?.[0]?.content?.parts || [])
+                            .map((p: any) => p?.text || '')
+                            .join('')
+                            .trim();
+                        if (text) {
+                            transcript = text;
+                            break;
+                        }
+                    }
+
+                    if (sessionIdRef.current !== currentSessionId) return;
+                    if (transcript) {
+                        latestTranscriptRef.current = transcript;
+                        interimTranscriptRef.current = transcript;
+                        setPartialTranscript(transcript);
+                        callbacksRef.current.onTranscript(transcript);
+                    }
+                    await finalizeAndCleanup('desktop_gemini_stt');
+                } catch (transErr: any) {
+                    logger.error('🎤 [DesktopGeminiSTT] Transcription failed:', transErr);
+                    setError(transErr?.message || 'Kon spraak niet transcriberen.');
+                    await finalizeAndCleanup('error');
+                }
+            };
+
+            recorder.start(250);
+            isConnectingRef.current = false;
+            isListeningRef.current = true;
+            setIsConnecting(false);
+            setIsListening(true);
+
+            noSpeechTimerRef.current = setTimeout(() => {
+                if (sessionIdRef.current !== currentSessionId || awaitingFinalResultsRef.current || holdModeRef.current) return;
+                if (!heardSpeech) {
+                    finalizeAndCleanup('no_speech_timeout');
+                }
+            }, 12000);
         } else {
             const SpeechRecognitionClass = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
             if (!SpeechRecognitionClass) {
@@ -679,7 +861,7 @@ export function useDeepgramVoice({ onTranscript, onFinalTranscript, language }: 
 
             recognition.start();
         }
-    }, [effectiveLang, finalizeAndCleanup, getCombinedTranscript, stopListening]);
+    }, [effectiveLang, finalizeAndCleanup, getCombinedTranscript, stopAudioCaptureOnly, stopListening]);
 
     // Primary SOTA Engine: Continuous 16kHz PCM16 Streaming to Deepgram Nova-3
     const startDeepgramStreamingEngine = useCallback(async (currentSessionId: number, backgroundFilter: boolean): Promise<boolean> => {

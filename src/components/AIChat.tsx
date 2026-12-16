@@ -23,6 +23,7 @@ import { SettingsProposalCard, SecureSetupCard } from './SettingsProposalCard'
 import { SetupSuggestionBanner } from './SetupSuggestionBanner'
 import { NotificationReplyProposalCard, PhonePermissionCard } from './PhoneActionCards'
 
+import { isAndroidNative } from '../utils/platform'
 // @ts-ignore
 import { logger } from '../utils/logger'
 
@@ -327,9 +328,9 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
     return () => clearTimeout(timer);
   }, [messages, partialTranscript, loading])
 
-  // Check for pending voice input on mount (from floating button tap)
+  // Check for pending voice input on mount (from Android floating button tap)
   useEffect(() => {
-    if (disableGlobalVoiceListeners || !activeConnection) return;
+    if (disableGlobalVoiceListeners || !activeConnection || !isAndroidNative()) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const checkPendingVoice = async () => {
       try {

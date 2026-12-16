@@ -21,6 +21,7 @@ import {
     OPENROUTER_MODEL_PRESETS
 } from './modelRegistry';
 import { GEMINI_TTS_VOICES, DEEPGRAM_TTS_VOICES_NL } from '../../utils/speechUtils';
+import { isAndroidNative } from '../../utils/platform';
 
 export type SettingCategory =
     | 'ai_brain'
@@ -645,7 +646,7 @@ export function shouldLoadSettingsTools(
  * allowed values, explanations, and honest cost notes without bloating normal prompts.
  */
 export function getCatalogSummaryForLLM(filterCategory?: string, query?: string) {
-    let items = SETTINGS_CATALOG;
+    let items = SETTINGS_CATALOG.filter(s => isAndroidNative() || s.id !== 'floating_button_enabled');
     if (filterCategory && filterCategory !== 'all') {
         items = items.filter(s => s.category === filterCategory);
     }

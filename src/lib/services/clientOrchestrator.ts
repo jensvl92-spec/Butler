@@ -12,6 +12,7 @@
 
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { logger } from '../../utils/logger';
+import { getPlatformKind, getPlatformCapabilities } from '../../utils/platform';
 import { Action, HADevice, LLMResponse } from '../../types';
 import { callHAService, buildHAUrl, sanitizeHAToken, fetchWithTimeout } from '../../utils/home-assistant';
 import {
@@ -447,7 +448,7 @@ const ORCHESTRATOR_TOOLS = [
                     flashlight_mode: { type: 'string', enum: ['on', 'off', 'toggle'], description: 'Bij action="flashlight": on, off of toggle.' },
                     volume_stream: { type: 'string', enum: ['media', 'ring', 'alarm', 'notification', 'call'], description: 'Bij action="volume": geluidskanaal.' },
                     volume_percent: { type: 'number', description: 'Bij action="volume": exact percentage 0-100.' },
-                    volume_direction: { type: 'string', enum: ['up', 'down', 'mute'], description: 'Bij action="volume": harder, zachter of dempen.' },
+                    volume_direction: { type: 'string', enum: ['up', 'down', 'mute', 'unmute'], description: 'Bij action="volume": harder, zachter, dempen of geluid weer aanzetten.' },
                     ringer_mode: { type: 'string', enum: ['normal', 'vibrate', 'silent'], description: 'Bij action="ringer_mode": normaal, trillen of stil.' },
                     dnd_mode: { type: 'string', enum: ['on', 'off', 'priority', 'alarms', 'total'], description: 'Bij action="do_not_disturb": on/priority, alarms, total of off.' },
                     brightness_percent: { type: 'number', description: 'Bij action="brightness": percentage 1-100.' },
@@ -2113,9 +2114,41 @@ function buildSystemPrompt(options: ClientOrchestratorOptions, includeSettingsTo
         ? `\n### ACTIEVE KOOKSESSIE (scherm blijft aan):\n- Gerecht: "${activeRecipe.title}" (${activeRecipe.servings} pers.)\n- Huidige stap: ${activeRecipe.currentStepIndex + 1} van ${activeRecipe.steps.length}: ${activeRecipe.steps[activeRecipe.currentStepIndex]?.instruction || ''}\n- Gebruik \`cooking_assistant\` (next_step, previous_step, repeat_step, goto_step, scale_servings, list_ingredients, finish_recipe) bij vervolgvragen zoals "volgende stap", "terug", "herhaal", "voor 4 personen" of "klaar".\n`
         : '';
 
-    return `Je bent Butler, een intelligente, snelle en betrouwbare persoonlijke AI-assistent voor zowel Home Assistant als het hele dagelijks leven (telefoon, agenda, documenten, boodschappen, navigatie, koken, media en live internet).
+    const platformKind = getPlatformKind();
+    const platformLabel =
+        platformKind === 'windows'
+            ? 'Windows Desktop PC (Tauri 2)'
+            : platformKind === 'ios'
+                ? 'iPhone / iPad (iOS)'
+                : platformKind === 'android'
+                    ? 'Android-telefoon'
+                    : 'Webbrowser';
+
+    const deviceGuideline =
+        platformKind === 'windows'
+            ? `3. **Windows Desktop & Lokale Bediening (\`control_phone\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
+   - Je draait op een **Windows Desktop PC/laptop**. Je kunt hier direct: Windows-mastervolume (exact percentage, harder/zachter, mute/unmute), universele mediabediening (play/pause/volgende/vorige/stop), klembord lezen/kopiëren, laptop-batterijstatus uitlezen, Windows-apps en web-URLs openen (bv. Chrome, Edge, Spotify, WhatsApp, Verkenner, Rekenmachine, Instellingen, Word/Excel), en in-app timers & wekkers zetten, bekijken of annuleren.
+   - Bied GEEN Android-only functies aan op Windows (zoals zaklamp, schermhelderheid, Niet Storen/DND, telefoonmeldingen uitlezen, NFC-tags, zwevende knop of lokaal telefoonboek). Vraag voor e-mail/WhatsApp zonder adres of nummer gewoon kort naar het adres/nummer (of zoek in Gmail).
+   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen.`
+            : platformKind === 'ios'
+                ? `3. **iPhone / iPad & Lokale Bediening (\`control_phone\`, \`lookup_phone_contact\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
+   - Je draait op **iOS / iPadOS**. Je kunt hier direct: zaklamp, schermhelderheid, batterijstatus, klembord lezen/kopiëren, apps en URLs openen, bellen/SMS/WhatsApp starten, contacten opzoeken via \`lookup_phone_contact\`, en in-app timers & wekkers zetten/beheren.
+   - Bied GEEN Android-only functies aan op iOS (zoals systeemvolume via app, Niet Storen/DND, notificaties lezen/beantwoorden, systeempaneel, zwevende knop of NFC-achtergrondacties).
+   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen.`
+                : platformKind === 'android'
+                    ? `3. **Telefoon, Meldingen & Lokale Superkrachten (\`control_phone\`, \`manage_phone_notifications\`, \`lookup_phone_contact\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
+   - Je kunt op de Android-telefoon direct: zaklamp, volume, belmodus, **Niet Storen (DND)**, **schermhelderheid**, **universele mediabediening** (pauze/play/volgende/vorige voor elke muziek/podcast-app, ook zonder Spotify Premium!) + **Now Playing**, **klembord lezen/kopiëren**, moderne **systeempanelen** (Wi-Fi/Internet/Volume/NFC), **alle geïnstalleerde apps openen**, **toestelcontext** (batterij, opladen, Bluetooth/Auto/oortjes, Wi-Fi), en wekkers/timers zetten, tonen of annuleren.
+   - Met \`manage_phone_notifications\` kun je ongelezen meldingen samenvatten, ruis/promomeldingen opruimen, of via \`propose_reply\` een direct antwoord op WhatsApp/SMS/Telegram voorstellen met een veilige bevestigingskaart (stuur nooit blind zonder kaartje!).
+   - Met \`lookup_phone_contact\` zoek je e-mailadressen, telefoonnummers en aankomende verjaardagen op uit het telefoonboek (gebruik dit altijd wanneer de gebruiker zegt "mail Jan" zonder e-mailadres!).
+   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen (bv. afspraak in agenda zetten, ingrediënten op boodschappenlijst of uitgave in Google Sheets).`
+                    : `3. **Lokale Browser-functies (\`control_phone\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
+   - Je draait in een webbrowser. Je kunt klembord lezen/schrijven, web-URLs openen, en in-app timers & wekkers zetten. Telefoonhardware (zaklamp, DND, meldingen, telefoonboek) is niet beschikbaar in de browser.
+   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen.`;
+
+    return `Je bent Butler, een intelligente, snelle en betrouwbare persoonlijke AI-assistent voor zowel Home Assistant als het hele dagelijks leven (${platformLabel}, agenda, documenten, boodschappen, navigatie, koken, media en live internet).
 
 ### CONTEXT:
+- Platform: ${platformLabel}
 - Datum & Tijd: ${dateStr}, ${timeStr}
 - Locatie: ${locationContext}
 - Voorkeurstaal: ${language} (Antwoord in de taal van de gebruiker; standaard Nederlands)
@@ -2130,11 +2163,7 @@ ${storedMems}
 ### RICHTLIJNEN:
 1. Gebruik altijd je tools om actuele data op te halen of acties uit te voeren — verzin nooit waarden en beweer nooit dat een functie of sensor ontbreekt zonder eerst \`search_home_entities\` (en eventueel zonder filters voor een volledige apparaatinventaris) te raadplegen. Je hebt toegang tot ALLE Home Assistant-data inclusief diagnostische sensoren (zoals printer-toner/inkt, batterijpercentages, signaalsterkte, firmware, tellers en attributen).
 2. **Live Google Search (\`google_search\`)**: Voor elke vraag over actuele publieke informatie buiten Home Assistant (zoals Belgische/Nederlandse brandstof- en dieselprijzen vandaag/morgen/gisteren, nieuws, verkeer, openingsuren, sportuitslagen, koersen, authentieke recepten of feiten) MOET je direct \`google_search\` aanroepen.
-3. **Telefoon, Meldingen & Lokale Superkrachten (\`control_phone\`, \`manage_phone_notifications\`, \`lookup_phone_contact\`, \`set_timer_or_alarm\`, \`communicate_with_contact\`)**:
-   - Je kunt op de Android-telefoon direct: zaklamp, volume, belmodus, **Niet Storen (DND)**, **schermhelderheid**, **universele mediabediening** (pauze/play/volgende/vorige voor elke muziek/podcast-app, ook zonder Spotify Premium!) + **Now Playing**, **klembord lezen/kopiëren**, moderne **systeempanelen** (Wi-Fi/Internet/Volume/NFC), **alle geïnstalleerde apps openen**, **toestelcontext** (batterij, opladen, Bluetooth/Auto/oortjes, Wi-Fi), en wekkers/timers zetten, tonen of annuleren.
-   - Met \`manage_phone_notifications\` kun je ongelezen meldingen samenvatten, ruis/promomeldingen opruimen, of via \`propose_reply\` een direct antwoord op WhatsApp/SMS/Telegram voorstellen met een veilige bevestigingskaart (stuur nooit blind zonder kaartje!).
-   - Met \`lookup_phone_contact\` zoek je e-mailadressen, telefoonnummers en aankomende verjaardagen op uit het telefoonboek (gebruik dit altijd wanneer de gebruiker zegt "mail Jan" zonder e-mailadres!).
-   - Bij bijgevoegde foto's, bonnetjes, screenshots of PDF-documenten analyseer je de inhoud direct visueel en kun je meteen vervolgacties voorstellen (bv. afspraak in agenda zetten, ingrediënten op boodschappenlijst of uitgave in Google Sheets).
+${deviceGuideline}
 4. **Agenda, Taken, Documenten, Mail & Media**:
    - \`manage_calendar\` leest zowel Home Assistant-kalenders als Google Calendar tegelijk, en kan afspraken aanmaken/aanpassen/verwijderen in Google Calendar.
    - \`manage_todo_list\` ondersteunt Home Assistant boodschappenlijsten én Google Tasks, inclusief \`action="add_many"\` om alle ingrediënten van een recept in één keer toe te voegen.
@@ -2614,10 +2643,17 @@ function selectRelevantTools(
         selectedNames.add('set_timer_or_alarm');
     }
 
-    // 2. Notifications, Contacts & Messaging
+    const caps = getPlatformCapabilities();
+    const canAccessContacts = caps.kind === 'android' || caps.kind === 'ios';
+
+    // 2. Notifications, Contacts & Messaging (only attach platform-supported tools!)
     if (/\b(melding|meldingen|notificatie|notificaties|gemist|bericht|berichten|whatsapp|sms|bel|bellen|stuur|antwoord|beantwoord|reageer|contact|telefoonnummer|e-?mailadres|verjaardag|jarig|line)\b/i.test(combined)) {
-        selectedNames.add('manage_phone_notifications');
-        selectedNames.add('lookup_phone_contact');
+        if (caps.notificationListener) {
+            selectedNames.add('manage_phone_notifications');
+        }
+        if (canAccessContacts) {
+            selectedNames.add('lookup_phone_contact');
+        }
         selectedNames.add('communicate_with_contact');
     }
 
@@ -2629,7 +2665,9 @@ function selectRelevantTools(
         selectedNames.add('manage_google_sheets');
         selectedNames.add('manage_email');
         selectedNames.add('control_media_services');
-        selectedNames.add('lookup_phone_contact');
+        if (canAccessContacts) {
+            selectedNames.add('lookup_phone_contact');
+        }
     }
 
     // 4. Advanced Smart Home (Energy, History, Logbook, Cameras, Automations, Graphs, Memory, Proactive)
@@ -2660,7 +2698,49 @@ function selectRelevantTools(
         selectedNames.add('consult_deep_reasoner');
     }
 
-    const filtered = ORCHESTRATOR_TOOLS.filter(t => selectedNames.has(t.function.name));
+    const allowedControlActions: string[] = [];
+    if (caps.kind === 'android' || caps.kind === 'ios') allowedControlActions.push('flashlight');
+    if (caps.kind === 'android' || caps.kind === 'windows') allowedControlActions.push('volume');
+    if (caps.kind === 'android') allowedControlActions.push('ringer_mode');
+    if (caps.systemDnd) allowedControlActions.push('do_not_disturb');
+    if (caps.systemBrightness) allowedControlActions.push('brightness');
+    if (caps.kind === 'android' || caps.kind === 'windows') allowedControlActions.push('media_control');
+    if (caps.notificationListener) allowedControlActions.push('now_playing');
+    allowedControlActions.push('read_clipboard', 'write_clipboard');
+    if (caps.kind === 'android') allowedControlActions.push('open_system_panel');
+    if (caps.kind === 'android' || caps.kind === 'ios' || caps.kind === 'windows') allowedControlActions.push('battery', 'device_context', 'open_app');
+    if (caps.kind === 'android') allowedControlActions.push('list_installed_apps');
+    allowedControlActions.push('open_url', 'clock_manage');
+
+    const filtered = ORCHESTRATOR_TOOLS
+        .filter(t => selectedNames.has(t.function.name))
+        .map(t => {
+            if (t.function.name !== 'control_phone' || caps.kind === 'android') return t;
+            const fn = t.function as any;
+            const desc =
+                caps.kind === 'windows'
+                    ? 'Bedient deze Windows PC: mastervolume (exact %, harder/zachter/mute/unmute), universele mediatoetsen (play/pause/volgende/vorige/stop), klembord lezen/schrijven, laptop-batterijstatus, Windows-apps en web-URLs openen, en in-app timers/wekkers bekijken of annuleren.'
+                    : caps.kind === 'ios'
+                        ? 'Bedient deze iPhone/iPad: zaklamp, schermhelderheid, klembord lezen/schrijven, batterijstatus, apps en web-URLs openen, en in-app timers/wekkers bekijken of annuleren.'
+                        : 'Bedient klembord, web-URLs en in-app timers/wekkers in de browser.';
+            return {
+                ...t,
+                function: {
+                    ...fn,
+                    description: desc,
+                    parameters: {
+                        ...fn.parameters,
+                        properties: {
+                            ...fn.parameters.properties,
+                            action: {
+                                ...fn.parameters.properties.action,
+                                enum: allowedControlActions
+                            }
+                        }
+                    }
+                }
+            };
+        });
     return includeSettingsTools ? [...filtered, ...BUTLER_SETTINGS_TOOLS] : filtered;
 }
 

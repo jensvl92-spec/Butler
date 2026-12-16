@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Browser } from '@capacitor/browser'
-import { Capacitor, registerPlugin } from '@capacitor/core'
+import { Capacitor } from '@capacitor/core'
 import { useApp } from './lib/AppContext'
 import { Auth } from './components/Auth'
 import { ConnectionSetup } from './components/ConnectionSetup'
@@ -12,6 +12,7 @@ import { SuggestionPopup } from './components/SuggestionPopup'
 import { Settings } from './components/Settings'
 import { Graphs } from './components/Graphs'
 import { ButlerOnboardingWizard } from './components/ButlerOnboardingWizard'
+import { ActiveTimersBar } from './components/ActiveTimersBar'
 import { SecureSetupTarget } from './lib/services/settingsCatalog'
 import { registerPushNotifications, setActionListener, setSuggestionsListener } from './utils/pushNotifications'
 import { setGraphCreateCallback } from './lib/hooks/useAIChatLogic'
@@ -19,13 +20,10 @@ import { supabase } from './lib/supabase'
 import { syncGoogleTokens } from './utils/auth'
 import { normalizeHAUrl, sanitizeHAToken, callHAService, fetchWithTimeout } from './utils/home-assistant'
 import { saveHAAutomation } from './utils/ha-api'
+import { startNativeAlarm } from './lib/services/deviceControlService'
+import { isTauriDesktop } from './utils/platform'
 import { logger } from './utils/logger'
 import './App.css'
-
-interface TimerPluginInterface {
-  setAlarm(options: { hour: number; minute: number; message?: string; days?: number[] }): Promise<{ success: boolean }>
-}
-const TimerPlugin = registerPlugin<TimerPluginInterface>('TimerPlugin')
 
 // Global state for shared text (kept for backwards compatibility)
 export let sharedTextForTranslation: string | null = null
@@ -42,13 +40,48 @@ function App() {
   const dashboardRef = useRef<DashboardRef>(null)
   const [pendingSuggestions, setPendingSuggestions] = useState<any[]>([])
   const userDisconnectedRef = useRef(false)
+  const handledDeepLinksRef = useRef<Map<string, number>>(new Map())
 
   // Theme State (guarded localStorage)
   const [theme, setTheme] = useState(() => {
     try { return localStorage.getItem('app-theme') || 'dark' } catch { return 'dark' }
   })
 
-  // AI Section Resize State - Default to ~35% of screen height
+  // Responsive desktop (> 768px) vs mobile stacked layout
+  const [isDesktopLayout, setIsDesktopLayout] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 768 : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(min-width: 769px)')
+    const onChange = (e: MediaQueryListEvent) => setIsDesktopLayout(e.matches)
+    setIsDesktopLayout(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  // Desktop AI Sidebar Horizontal Width (persisted)
+  const [aiSidebarWidth, setAiSidebarWidth] = useState(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('butler.desktop_sidebar_width') || '', 10)
+      if (Number.isFinite(saved) && saved >= 350 && saved <= 620) return saved
+    } catch { }
+    return 420
+  })
+  const isResizingSidebarX = useRef(false)
+  const startX = useRef(0)
+  const startWidth = useRef(420)
+
+  const handleSidebarResizeStart = (clientX: number) => {
+    isResizingSidebarX.current = true
+    startX.current = clientX
+    startWidth.current = aiSidebarWidth
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'ew-resize'
+  }
+
+  // Mobile AI Section Vertical Height - Default to ~35% of screen height
   const [aiSectionHeight, setAiSectionHeight] = useState(() => {
     if (typeof window !== 'undefined') {
       return Math.floor(window.innerHeight * 0.35)
@@ -67,19 +100,32 @@ function App() {
   }
 
   useEffect(() => {
-    const onMove = (clientY: number) => {
+    const onMoveY = (clientY: number) => {
       if (!isResizingAi.current) return
       const delta = clientY - startY.current
       const newHeight = Math.max(200, Math.min(window.innerHeight * 0.8, startHeight.current + delta))
       setAiSectionHeight(newHeight)
     }
-    const onMouseMove = (e: MouseEvent) => onMove(e.clientY)
+    const onMoveX = (clientX: number) => {
+      if (!isResizingSidebarX.current) return
+      const delta = clientX - startX.current
+      const maxW = Math.min(620, Math.floor(window.innerWidth * 0.55))
+      const newWidth = Math.max(350, Math.min(maxW, startWidth.current + delta))
+      setAiSidebarWidth(newWidth)
+      try { localStorage.setItem('butler.desktop_sidebar_width', String(newWidth)) } catch { }
+    }
+    const onMouseMove = (e: MouseEvent) => {
+      onMoveY(e.clientY)
+      onMoveX(e.clientX)
+    }
     const onTouchMove = (e: TouchEvent) => {
-      if (e.touches && e.touches.length > 0) onMove(e.touches[0].clientY)
+      if (e.touches && e.touches.length > 0) onMoveY(e.touches[0].clientY)
     }
     const onEnd = () => {
       isResizingAi.current = false
+      isResizingSidebarX.current = false
       document.body.style.userSelect = ''
+      document.body.style.cursor = ''
     }
 
     window.addEventListener('mousemove', onMouseMove)
@@ -90,6 +136,7 @@ function App() {
 
     return () => {
       document.body.style.userSelect = ''
+      document.body.style.cursor = ''
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', onEnd)
       window.removeEventListener('touchmove', onTouchMove)
@@ -99,7 +146,7 @@ function App() {
   }, [])
 
   useEffect(() => {
-    document.body.classList.remove('theme-light', 'theme-midnight', 'theme-amoled')
+    document.body.classList.remove('theme-light', 'theme-midnight', 'theme-amoled', 'theme-white', 'theme-pastel-mint', 'theme-pastel-rose')
     if (theme !== 'dark') document.body.classList.add(`theme-${theme}`)
     try { localStorage.setItem('app-theme', theme) } catch { }
   }, [theme])
@@ -135,7 +182,7 @@ function App() {
     const onAskSettingsHelp = () => {
       setShowSettings(false)
       setSettingsFocusSection(null)
-      if (typeof window !== 'undefined') {
+      if (typeof window !== 'undefined' && window.innerWidth <= 768) {
         setAiSectionHeight(prev => Math.max(prev, Math.floor(window.innerHeight * 0.52)))
       }
     }
@@ -186,9 +233,30 @@ function App() {
     }
   }, [loading, user?.id, connections.length])
 
-  // Deep Link Listener (Widget Support & Auth Callback — redacts OAuth tokens from logs & supports PKCE + Implicit)
+  // Deep Link Listener (Widget Support & Auth Callback — deduplicated across Windows, iOS & Android)
   useEffect(() => {
-    const handleDeepLink = async (url: string) => {
+    const handleDeepLink = async (rawUrl: string) => {
+      const url = (rawUrl || '').trim()
+      if (!url) return
+
+      // Deduplicate identical URLs & single-use PKCE codes within 15s (prevents double OAuth exchange!)
+      const now = Date.now()
+      const seen = handledDeepLinksRef.current
+      for (const [k, ts] of seen.entries()) {
+        if (now - ts > 15000) seen.delete(k)
+      }
+      let dedupKey = url
+      try {
+        const parsedCheck = new URL(url.replace(/^butler:\/\//, 'https://butler.local/'))
+        const codeCheck = parsedCheck.searchParams.get('code')
+        if (codeCheck) dedupKey = `pkce:${codeCheck}`
+      } catch { }
+      if (seen.has(dedupKey)) {
+        logger.info('📱 Duplicate Deep Link ignored:', url.split('#')[0].split('?')[0])
+        return
+      }
+      seen.set(dedupKey, now)
+
       const safeLogUrl = url.split('#')[0].split('?')[0]
       logger.info('📱 Deep Link Opened:', safeLogUrl)
 
@@ -268,17 +336,22 @@ function App() {
       }
     }
 
-    CapacitorApp.getLaunchUrl().then(launchUrl => {
-      if (launchUrl?.url) handleDeepLink(launchUrl.url)
-    }).catch(() => {})
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.getLaunchUrl().then(launchUrl => {
+        if (launchUrl?.url) handleDeepLink(launchUrl.url)
+      }).catch(() => {})
+    }
 
-    const listener = CapacitorApp.addListener('appUrlOpen', (data: any) => {
-      if (data?.url) handleDeepLink(data.url)
-    })
+    const listener = Capacitor.isNativePlatform()
+      ? CapacitorApp.addListener('appUrlOpen', (data: any) => {
+          if (data?.url) handleDeepLink(data.url)
+        })
+      : null
 
-    // Windows Tauri 2: listen for native `butler://` deep-links & global hotkey `Ctrl+Shift+Space` / tray voice triggers!
-    let tauriCleanups: Array<() => void> = []
-    if (typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in (window as any) || '__TAURI__' in (window as any))) {
+    // Windows Tauri 2: listen to Rust's single deduplicated `butler-deep-link` event + cold-start `getCurrent()`
+    // (Never attach a second live `onOpenUrl` listener, which caused duplicate PKCE code exchanges!)
+    const tauriCleanups: Array<() => void> = []
+    if (isTauriDesktop()) {
       import('@tauri-apps/api/event').then(async ({ listen }) => {
         const un1 = await listen<string>('butler-deep-link', (ev) => {
           if (ev?.payload) handleDeepLink(ev.payload)
@@ -290,20 +363,16 @@ function App() {
         tauriCleanups.push(un1, un2)
       }).catch(() => {})
 
-      import('@tauri-apps/plugin-deep-link').then(async ({ getCurrent, onOpenUrl }) => {
+      import('@tauri-apps/plugin-deep-link').then(async ({ getCurrent }) => {
         const initialUrls = await getCurrent().catch(() => null)
         if (Array.isArray(initialUrls)) {
           for (const u of initialUrls) handleDeepLink(u)
         }
-        const un = await onOpenUrl((urls: string[]) => {
-          for (const u of urls || []) handleDeepLink(u)
-        })
-        tauriCleanups.push(un)
       }).catch(() => {})
     }
 
     return () => {
-      listener.then(l => l.remove()).catch(() => {})
+      listener?.then(l => l.remove()).catch(() => {})
       for (const fn of tauriCleanups) {
         try { fn() } catch { }
       }
@@ -413,9 +482,11 @@ function App() {
               logger.error('Invalid alarm data', action.data)
               return
             }
-            if (Capacitor.isNativePlatform()) {
-              await TimerPlugin.setAlarm({ hour, minute, message: message || 'Butler Wekker', days })
-              logger.info('✅ Native Alarm Set via TimerPlugin')
+            const alarmRes = await startNativeAlarm(hour, minute, message || 'Butler Wekker', days)
+            if ((alarmRes as any)?.error) {
+              logger.error('❌ Alarm failed', (alarmRes as any).error)
+            } else {
+              logger.info('✅ Alarm set', alarmRes)
             }
             return
           }
@@ -552,7 +623,13 @@ function App() {
           <div className="connection-capsule" onClick={() => setShowConnectionDropdown(!showConnectionDropdown)}>
             <div
               className={`status-dot ${activeConnection ? '' : 'disconnected'}`}
-              style={activeConnection && haSyncSource === 'cache' ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' } : undefined}
+              style={
+                activeConnection && haSyncSource === 'cache'
+                  ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' }
+                  : activeConnection && haSyncSource === 'none' && haLastError
+                    ? { background: '#ef4444', boxShadow: '0 0 8px rgba(239, 68, 68, 0.7)' }
+                    : undefined
+              }
             />
             <span className="name">{activeConnection ? activeConnection.name : 'Geen verbinding'}</span>
             <span style={{ fontSize: '0.7rem', opacity: 0.6 }}>▼</span>
@@ -571,6 +648,7 @@ function App() {
               {connections.map(c => {
                 const isActive = activeConnection?.id === c.id
                 const isOfflineCache = isActive && haSyncSource === 'cache'
+                const isConnectionError = isActive && haSyncSource === 'none' && Boolean(haLastError)
                 const statusLabel = !isActive
                   ? ''
                   : haSyncSource === 'websocket'
@@ -579,7 +657,9 @@ function App() {
                       ? 'Live (REST)'
                       : haSyncSource === 'cache'
                         ? 'Offline (cache)'
-                        : 'Verbinden...'
+                        : haLastError
+                          ? 'Verbinding mislukt'
+                          : 'Verbinden...'
                 return (
                   <div key={c.id} onClick={() => { userDisconnectedRef.current = false; setActiveConnection(c); setShowConnectionDropdown(false); }}
                     style={{
@@ -592,7 +672,13 @@ function App() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <div
                           className="status-dot"
-                          style={isOfflineCache ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' } : undefined}
+                          style={
+                            isOfflineCache
+                              ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' }
+                              : isConnectionError
+                                ? { background: '#ef4444', boxShadow: '0 0 8px rgba(239, 68, 68, 0.7)' }
+                                : undefined
+                          }
                         />
                         <span style={{ fontWeight: 600 }}>{c.name}</span>
                         {statusLabel && (
@@ -600,8 +686,16 @@ function App() {
                             fontSize: '0.68rem',
                             padding: '1px 6px',
                             borderRadius: '999px',
-                            background: isOfflineCache ? 'rgba(245, 158, 11, 0.2)' : 'rgba(16, 185, 129, 0.2)',
-                            color: isOfflineCache ? '#fbbf24' : '#34d399',
+                            background: isConnectionError
+                              ? 'rgba(239, 68, 68, 0.2)'
+                              : isOfflineCache
+                                ? 'rgba(245, 158, 11, 0.2)'
+                                : 'rgba(16, 185, 129, 0.2)',
+                            color: isConnectionError
+                              ? '#fca5a5'
+                              : isOfflineCache
+                                ? '#fbbf24'
+                                : '#34d399',
                             fontWeight: 600
                           }}>
                             {statusLabel}
@@ -611,8 +705,8 @@ function App() {
                       <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isActive && resolvedApiUrl ? resolvedApiUrl : c.api_url}
                       </div>
-                      {isOfflineCache && haLastError && (
-                        <div style={{ fontSize: '0.68rem', color: '#fbbf24', lineHeight: 1.3 }}>
+                      {(isOfflineCache || isConnectionError) && haLastError && (
+                        <div style={{ fontSize: '0.68rem', color: isConnectionError ? '#fca5a5' : '#fbbf24', lineHeight: 1.3 }}>
                           ⚠️ {haLastError}
                         </div>
                       )}
@@ -664,8 +758,17 @@ function App() {
         </div>
       </header>
 
+      <ActiveTimersBar />
+
       <div className="main-content">
-        <div className="ai-section" style={{ height: activeConnection ? aiSectionHeight : 'auto' }}>
+        <div
+          className="ai-section"
+          style={
+            isDesktopLayout
+              ? { width: `${aiSidebarWidth}px`, minWidth: `${aiSidebarWidth}px`, height: '100%' }
+              : { height: activeConnection ? aiSectionHeight : 'auto' }
+          }
+        >
           <div style={{
             background: 'var(--bg-card)',
             borderRadius: '16px',
@@ -683,16 +786,25 @@ function App() {
             <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
               <AIChat />
             </div>
-            <div
-              className="ai-resize-handle"
-              onMouseDown={(e) => handleResizeStart(e.clientY)}
-              onTouchStart={(e) => {
-                if (e.touches && e.touches.length > 0) handleResizeStart(e.touches[0].clientY)
-              }}
-            >
-              <div className="handle-bar" />
-            </div>
+            {!isDesktopLayout && (
+              <div
+                className="ai-resize-handle"
+                onMouseDown={(e) => handleResizeStart(e.clientY)}
+                onTouchStart={(e) => {
+                  if (e.touches && e.touches.length > 0) handleResizeStart(e.touches[0].clientY)
+                }}
+              >
+                <div className="handle-bar" />
+              </div>
+            )}
           </div>
+          {isDesktopLayout && (
+            <div
+              className="ai-resize-handle-x"
+              title="Sleep om de breedte van Butler AI aan te passen"
+              onMouseDown={(e) => handleSidebarResizeStart(e.clientX)}
+            />
+          )}
         </div>
 
         <div className="dashboard">

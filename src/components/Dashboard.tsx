@@ -2635,10 +2635,16 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
                     <div className="connection-status">
                         <span
                             className={`status-dot ${activeConnection ? 'connected' : ''}`}
-                            style={activeConnection && haSyncSource === 'cache' ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' } : undefined}
+                            style={
+                                activeConnection && haSyncSource === 'cache'
+                                    ? { background: '#f59e0b', boxShadow: '0 0 8px rgba(245, 158, 11, 0.7)' }
+                                    : activeConnection && haSyncSource === 'none' && haLastError
+                                        ? { background: '#ef4444', boxShadow: '0 0 8px rgba(239, 68, 68, 0.7)' }
+                                        : undefined
+                            }
                         ></span>
                         {activeConnection
-                            ? `${activeConnection.name} • ${availableEntities.length} entiteiten${isSyncingLayout ? ' • Synchroniseren...' : haSyncSource === 'websocket' ? ' • Live (WS)' : haSyncSource === 'rest' ? ' • Live (REST)' : haSyncSource === 'cache' ? ' • Offline (cache)' : ''}`
+                            ? `${activeConnection.name} • ${availableEntities.length} entiteiten${isSyncingLayout ? ' • Synchroniseren...' : haSyncSource === 'websocket' ? ' • Live (WS)' : haSyncSource === 'rest' ? ' • Live (REST)' : haSyncSource === 'cache' ? ' • Offline (cache)' : haLastError ? ' • Verbinding mislukt' : ''}`
                             : 'Disconnected'}
                     </div>
                 </div>
@@ -2673,18 +2679,18 @@ export const Dashboard = forwardRef<DashboardRef>((_props, ref) => {
                 )}
             </div>
 
-            {activeConnection && haSyncSource === 'cache' && haLastError && (
+            {activeConnection && (haSyncSource === 'cache' || haSyncSource === 'none') && haLastError && (
                 <div style={{
                     marginBottom: '10px',
                     padding: '9px 12px',
                     borderRadius: '12px',
-                    background: 'rgba(245, 158, 11, 0.12)',
-                    border: '1px solid rgba(245, 158, 11, 0.35)',
-                    color: '#fde68a',
+                    background: haSyncSource === 'cache' ? 'rgba(245, 158, 11, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+                    border: haSyncSource === 'cache' ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(239, 68, 68, 0.35)',
+                    color: haSyncSource === 'cache' ? '#fde68a' : '#fecaca',
                     fontSize: '0.78rem',
                     lineHeight: 1.4
                 }}>
-                    <strong>⚠️ Offline (oude cache):</strong> {haLastError}. Controleer Wi-Fi/Tailscale of stel een <strong>2e URL</strong> in via <strong>⚙️ Instellingen</strong>.
+                    <strong>{haSyncSource === 'cache' ? '⚠️ Offline (oude cache):' : '⚠️ Verbinding mislukt:'}</strong> {haLastError}. Controleer Wi-Fi/Tailscale of stel een <strong>2e URL</strong> in via <strong>⚙️ Instellingen</strong>.
                 </div>
             )}
 

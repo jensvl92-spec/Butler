@@ -4,9 +4,9 @@
  */
 
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { registerPlugin } from '@capacitor/core';
 import { GeminiLiveClient, GeminiLiveState, GeminiLiveToolCall } from '../services/geminiLiveService';
 import { resolveAIConfig } from '../services/clientOrchestrator';
+import { startNativeTimer } from '../services/deviceControlService';
 import { useApp } from '../AppContext';
 
 export function useGeminiLive() {
@@ -20,13 +20,11 @@ export function useGeminiLive() {
         if (call.name === 'set_timer') {
             const seconds = Math.max(1, Number(call.args?.seconds || 60));
             const label = String(call.args?.label || 'Timer');
-            try {
-                const TimerPlugin = registerPlugin<{ setTimer: (opts: { seconds: number; message: string }) => Promise<void> }>('TimerPlugin');
-                await TimerPlugin.setTimer({ seconds, message: label });
-                return { success: true, message: `Timer '${label}' gezet op ${seconds} seconden.` };
-            } catch (e: any) {
-                return { success: false, error: e?.message || 'Native timer niet beschikbaar.' };
+            const res = await startNativeTimer(seconds, label);
+            if ((res as any)?.error) {
+                return { success: false, error: (res as any).error };
             }
+            return { success: true, message: (res as any)?.note || `Timer '${label}' gezet op ${seconds} seconden.` };
         }
 
         if (call.name === 'control_home_assistant') {
@@ -64,6 +62,7 @@ export function useGeminiLive() {
 
         const aiConfig = resolveAIConfig();
         const geminiKey =
+            localStorage.getItem('butler.gemini_api_key')?.trim() ||
             localStorage.getItem('gemini_api_key')?.trim() ||
             (aiConfig.provider === 'gemini' ? aiConfig.apiKey : '');
 

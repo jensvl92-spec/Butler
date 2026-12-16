@@ -15,6 +15,7 @@
  */
 
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { isAndroidNative } from '../../utils/platform';
 import { supabase } from '../supabase';
 import { getTTSConfig, saveTTSConfig, TTSProviderPreference } from '../../utils/speechUtils';
 import { getSTTConfig, saveSTTConfig, STTProviderPreference } from '../../utils/turnDetector';
@@ -600,26 +601,28 @@ export async function applyConfirmedSettingsChanges(
                     localStorage.setItem('settings.voiceAlerts', String(Boolean(item.value)));
                     break;
                 case 'floating_button_enabled': {
+                    if (!isAndroidNative()) {
+                        // Floating overlay button is Android-only; ignore cleanly on Windows/iOS/Web
+                        break;
+                    }
                     const enable = Boolean(item.value);
                     localStorage.setItem('floatingButton.enabled', String(enable));
                     if (enable) localStorage.removeItem('floatingButton.snoozeUntil');
-                    if (Capacitor.isNativePlatform()) {
-                        try {
-                            if (enable) {
-                                const perm = await FloatingButton.hasOverlayPermission();
-                                if (!perm.hasPermission) await FloatingButton.requestOverlayPermission();
-                                else await FloatingButton.start();
-                            } else {
-                                await FloatingButton.stop();
-                            }
-                        } catch { }
-                    }
+                    try {
+                        if (enable) {
+                            const perm = await FloatingButton.hasOverlayPermission();
+                            if (!perm.hasPermission) await FloatingButton.requestOverlayPermission();
+                            else await FloatingButton.start();
+                        } else {
+                            await FloatingButton.stop();
+                        }
+                    } catch { }
                     break;
                 }
                 case 'theme': {
                     const themeVal = String(item.value);
                     localStorage.setItem('app-theme', themeVal);
-                    document.body.classList.remove('theme-light', 'theme-midnight', 'theme-amoled');
+                    document.body.classList.remove('theme-light', 'theme-midnight', 'theme-amoled', 'theme-white', 'theme-pastel-mint', 'theme-pastel-rose');
                     if (themeVal !== 'dark') document.body.classList.add(`theme-${themeVal}`);
                     if (themeVal === 'light' || themeVal === 'dark') {
                         userSettingsPatch.theme = themeVal;

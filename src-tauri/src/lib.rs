@@ -1,8 +1,10 @@
 use serde::Serialize;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager,
+    AppHandle, Emitter, Manager, WindowEvent,
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -11,11 +13,47 @@ use tauri_plugin_opener::OpenerExt;
 #[cfg(windows)]
 use windows_sys::Win32::{
     System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-    UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    UI::{
+        Input::KeyboardAndMouse::{
+            keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+            VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+        },
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::SW_SHOWNORMAL,
     },
 };
+
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::BOOL,
+    Media::Audio::{
+        eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
+    },
+    System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    },
+};
+
+static LAST_DEEP_LINK: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Emits a `butler-deep-link` event to the WebView at most once per unique URL within 4 seconds.
+/// Prevents duplicate PKCE OAuth code exchange when both `single_instance` and `deep_link::on_open_url`
+/// fire for the same Windows `butler://` callback.
+fn emit_deep_link_dedup(app: &AppHandle, raw_url: &str) {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = LAST_DEEP_LINK.lock() {
+        if let Some((ref prev_url, prev_time)) = *guard {
+            if prev_url == url && prev_time.elapsed() < Duration::from_secs(4) {
+                return;
+            }
+        }
+        *guard = Some((url.to_string(), Instant::now()));
+    }
+    let _ = app.emit("butler-deep-link", url.to_string());
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +88,97 @@ fn send_vk(vk: u16) {
 
 #[cfg(not(windows))]
 fn send_vk(_vk: u16) {}
+
+/// Launches an executable name, Registry `App Paths` binary (e.g. `chrome.exe`, `msedge.exe`),
+/// absolute file path, or URI scheme (`spotify:`, `whatsapp:`, `ms-settings:`) via Win32 `ShellExecuteW`.
+#[cfg(windows)]
+fn shell_execute_open(target: &str) -> Result<(), String> {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW foutcode {} voor '{}'", code, target))
+    }
+}
+
+/// Controls the Windows master audio endpoint directly via Core Audio (`IAudioEndpointVolume`):
+/// - Idempotent mute/unmute (never accidentally unmutes on repeated "mute" or "0%")
+/// - Exact scalar volume percentage without `keybd_event` storms or OSD flicker
+/// - Smooth ±10% step up/down with automatic unmute on volume increase
+#[cfg(windows)]
+fn control_windows_core_audio(dir: &str, percent: Option<i32>) -> Result<(i32, bool), String> {
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = init_hr.is_ok();
+
+        let result: Result<(i32, bool), String> = (|| {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("MMDeviceEnumerator: {}", e))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("GetDefaultAudioEndpoint: {}", e))?;
+            let endpoint: IAudioEndpointVolume = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Activate IAudioEndpointVolume: {}", e))?;
+
+            if dir == "mute" || dir == "stil" || dir == "dempen" {
+                endpoint
+                    .SetMute(BOOL::from(true), std::ptr::null())
+                    .map_err(|e| format!("SetMute(true): {}", e))?;
+            } else if dir == "unmute" || dir == "aan" || dir == "geluid aan" {
+                endpoint
+                    .SetMute(BOOL::from(false), std::ptr::null())
+                    .map_err(|e| format!("SetMute(false): {}", e))?;
+            } else if let Some(target_pct) = percent {
+                let clamped = target_pct.clamp(0, 100);
+                let scalar = (clamped as f32) / 100.0;
+                endpoint
+                    .SetMasterVolumeLevelScalar(scalar, std::ptr::null())
+                    .map_err(|e| format!("SetMasterVolumeLevelScalar: {}", e))?;
+                endpoint
+                    .SetMute(BOOL::from(clamped == 0), std::ptr::null())
+                    .map_err(|e| format!("SetMute: {}", e))?;
+            } else if dir == "up" || dir == "hoger" || dir == "harder" {
+                let cur = endpoint.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                let next = (cur + 0.10).clamp(0.0, 1.0);
+                endpoint
+                    .SetMute(BOOL::from(false), std::ptr::null())
+                    .map_err(|e| format!("SetMute(false): {}", e))?;
+                endpoint
+                    .SetMasterVolumeLevelScalar(next, std::ptr::null())
+                    .map_err(|e| format!("SetMasterVolumeLevelScalar: {}", e))?;
+            } else if dir == "down" || dir == "lager" || dir == "zachter" {
+                let cur = endpoint.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                let next = (cur - 0.10).clamp(0.0, 1.0);
+                endpoint
+                    .SetMasterVolumeLevelScalar(next, std::ptr::null())
+                    .map_err(|e| format!("SetMasterVolumeLevelScalar: {}", e))?;
+            }
+
+            let final_pct = (endpoint.GetMasterVolumeLevelScalar().unwrap_or(0.0) * 100.0).round() as i32;
+            let final_muted = endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            Ok((final_pct, final_muted))
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
 
 fn read_battery() -> BatteryStatus {
     #[cfg(windows)]
@@ -95,25 +224,30 @@ fn butler_volume_control(direction: String, percent: Option<i32>) -> Result<serd
     let dir = direction.trim().to_lowercase();
     #[cfg(windows)]
     {
-        if dir == "mute" || dir == "stil" || percent == Some(0) {
-            send_vk(VK_VOLUME_MUTE);
-        } else if dir == "up" || dir == "hoger" || dir == "harder" {
-            for _ in 0..4 {
-                send_vk(VK_VOLUME_UP);
+        match control_windows_core_audio(&dir, percent) {
+            Ok((final_pct, final_muted)) => {
+                return Ok(serde_json::json!({
+                    "success": true,
+                    "direction": dir,
+                    "percent": final_pct,
+                    "muted": final_muted,
+                    "engine": "core_audio",
+                    "platform": "windows"
+                }));
             }
-        } else if dir == "down" || dir == "lager" || dir == "zachter" {
-            for _ in 0..4 {
-                send_vk(VK_VOLUME_DOWN);
-            }
-        } else if let Some(target_pct) = percent {
-            let clamped = target_pct.clamp(0, 100);
-            // Reset to 0 then step up in 2% Win32 increments
-            for _ in 0..50 {
-                send_vk(VK_VOLUME_DOWN);
-            }
-            let steps = (clamped + 1) / 2;
-            for _ in 0..steps {
-                send_vk(VK_VOLUME_UP);
+            Err(_) => {
+                // Safe fallback if Core Audio endpoint is unavailable
+                if dir == "mute" || dir == "stil" || dir == "dempen" || percent == Some(0) {
+                    send_vk(VK_VOLUME_MUTE);
+                } else if dir == "up" || dir == "hoger" || dir == "harder" {
+                    for _ in 0..4 {
+                        send_vk(VK_VOLUME_UP);
+                    }
+                } else if dir == "down" || dir == "lager" || dir == "zachter" {
+                    for _ in 0..4 {
+                        send_vk(VK_VOLUME_DOWN);
+                    }
+                }
             }
         }
     }
@@ -146,6 +280,51 @@ fn butler_device_context() -> DeviceContext {
         dnd_access_granted: false,
         write_settings_granted: false,
     }
+}
+
+/// Saves Butler debug logs natively to the user's Downloads (or Desktop / App Log) folder
+/// so log export works reliably in Tauri WebView2 without relying on `<a download>` blobs.
+#[tauri::command]
+fn butler_save_logs(
+    app_handle: AppHandle,
+    filename: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let final_name = if safe_name.is_empty() {
+        "butler_debug_logs.txt".to_string()
+    } else if safe_name.ends_with(".txt") || safe_name.ends_with(".log") {
+        safe_name
+    } else {
+        format!("{}.txt", safe_name)
+    };
+
+    let target_dir = app_handle
+        .path()
+        .download_dir()
+        .or_else(|_| app_handle.path().desktop_dir())
+        .or_else(|_| app_handle.path().app_log_dir())
+        .map_err(|e| format!("Kon doelmap voor logs niet bepalen: {}", e))?;
+
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Kon doelmap niet aanmaken: {}", e))?;
+
+    let full_path = target_dir.join(&final_name);
+    std::fs::write(&full_path, content.as_bytes())
+        .map_err(|e| format!("Kon logbestand niet schrijven: {}", e))?;
+
+    let path_str = full_path.to_string_lossy().to_string();
+    // Open the saved log file or folder politely so the user sees it immediately
+    let _ = app_handle.opener().reveal_item_in_dir(&full_path);
+
+    Ok(serde_json::json!({
+        "saved": true,
+        "path": path_str,
+        "filename": final_name
+    }))
 }
 
 fn sanitize_url_encode(input: &str) -> String {
@@ -196,8 +375,16 @@ fn butler_open_app(
         "calculator" | "rekenmachine" => "calc.exe".to_string(),
         "notepad" | "kladblok" => "notepad.exe".to_string(),
         "explorer" | "verkenner" => "explorer.exe".to_string(),
-        "edge" => "msedge.exe".to_string(),
-        "chrome" => "chrome.exe".to_string(),
+        "edge" | "microsoft edge" => "msedge.exe".to_string(),
+        "chrome" | "google chrome" => "chrome.exe".to_string(),
+        "firefox" => "firefox.exe".to_string(),
+        "word" | "microsoft word" => "winword.exe".to_string(),
+        "excel" | "microsoft excel" => "excel.exe".to_string(),
+        "powerpoint" => "powerpnt.exe".to_string(),
+        "outlook" => "outlook.exe".to_string(),
+        "teams" | "microsoft teams" => "msteams:".to_string(),
+        "vscode" | "vs code" | "code" => "code".to_string(),
+        "terminal" | "powershell" => "wt.exe".to_string(),
         "gmail" | "mail" => "https://mail.google.com".to_string(),
         "calendar" | "agenda" => "https://calendar.google.com".to_string(),
         "docs" | "google docs" => "https://docs.google.com".to_string(),
@@ -232,6 +419,7 @@ fn butler_open_app(
     let is_uri = target.contains("://")
         || target.starts_with("spotify:")
         || target.starts_with("whatsapp:")
+        || target.starts_with("msteams:")
         || target.starts_with("ms-settings:");
 
     if is_uri {
@@ -239,10 +427,33 @@ fn butler_open_app(
             .opener()
             .open_url(&target, None::<&str>)
             .map_err(|e| format!("Kon '{}' niet openen: {}", app, e))?;
-    } else if app_handle.opener().open_path(&target, None::<&str>).is_err() {
-        std::process::Command::new(&target)
-            .spawn()
-            .map_err(|e| format!("Kon '{}' niet starten: {}", app, e))?;
+    } else {
+        #[cfg(windows)]
+        {
+            // ShellExecuteW natively resolves Windows Registry App Paths (chrome.exe, msedge.exe,
+            // winword.exe, excel.exe, etc.), System32 tools, and PATH executables with no cmd flash!
+            let exe_target = if target.ends_with(".exe") {
+                target.clone()
+            } else {
+                format!("{}.exe", target)
+            };
+            if shell_execute_open(&target).is_err()
+                && (exe_target == target || shell_execute_open(&exe_target).is_err())
+                && app_handle.opener().open_path(&target, None::<&str>).is_err()
+            {
+                std::process::Command::new(&target)
+                    .spawn()
+                    .map_err(|e| format!("Kon '{}' niet starten: {}", app, e))?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if app_handle.opener().open_path(&target, None::<&str>).is_err() {
+                std::process::Command::new(&target)
+                    .spawn()
+                    .map_err(|e| format!("Kon '{}' niet starten: {}", app, e))?;
+            }
+        }
     }
 
     Ok(serde_json::json!({
@@ -271,7 +482,7 @@ pub fn run() {
             focus_main_window(app, false);
             for arg in argv {
                 if arg.starts_with("butler://") {
-                    let _ = app.emit("butler-deep-link", arg);
+                    emit_deep_link_dedup(app, &arg);
                 }
             }
         }))
@@ -285,8 +496,17 @@ pub fn run() {
             butler_volume_control,
             butler_battery_status,
             butler_device_context,
-            butler_open_app
+            butler_open_app,
+            butler_save_logs
         ])
+        .on_window_event(|window, event| {
+            // Keep Butler running in the Windows System Tray when the user clicks X
+            // so Ctrl+Shift+Space and tray voice remain active. Tray "Afsluiten" calls app.exit(0).
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             // 1. Register `butler://` URL scheme for Windows OAuth & voice deep-links
             #[cfg(desktop)]
@@ -296,7 +516,7 @@ pub fn run() {
                 app.deep_link().on_open_url(move |event| {
                     focus_main_window(&handle_dl, false);
                     for url in event.urls() {
-                        let _ = handle_dl.emit("butler-deep-link", url.to_string());
+                        emit_deep_link_dedup(&handle_dl, url.as_str());
                     }
                 });
             }

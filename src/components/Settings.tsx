@@ -55,11 +55,12 @@ import {
     openDefaultAssistantSettings,
     getNfcMappings,
     deleteNfcMapping,
+    openExternalUrl,
     PhoneDeviceContext,
     NfcTagMapping
 } from '../lib/services/deviceControlService';
 import { logger } from '../utils/logger';
-import { getPlatformCapabilities, isTauriDesktop } from '../utils/platform';
+import { getPlatformCapabilities, isTauriDesktop, isAndroidNative } from '../utils/platform';
 import { fetchWithTimeout } from '../utils/home-assistant';
 
 interface FloatingButtonPlugin {
@@ -453,6 +454,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     }, [focusSection]);
 
     const checkPermission = async () => {
+        if (!isAndroidNative()) return;
         try {
             const result = await FloatingButton.hasOverlayPermission();
             setHasPermission(result.hasPermission);
@@ -462,6 +464,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     };
 
     const handleToggle = async () => {
+        if (!isAndroidNative()) return;
         if (!floatingEnabled) {
             // Turning ON
             if (!hasPermission) {
@@ -487,6 +490,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     };
 
     const stopFloatingButton = async () => {
+        if (!isAndroidNative()) return;
         try {
             await FloatingButton.stop();
             setFloatingEnabled(false);
@@ -536,7 +540,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.2</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.3</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
@@ -945,9 +949,11 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                         {aiProvider === 'gemini' && (
                             <a
                                 href="https://aistudio.google.com/app/apikey"
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ fontSize: '0.75rem', color: '#818cf8', textDecoration: 'none' }}
+                                onClick={(e) => {
+                                    e.preventDefault();
+                                    openExternalUrl('https://aistudio.google.com/app/apikey');
+                                }}
+                                style={{ fontSize: '0.75rem', color: '#818cf8', textDecoration: 'none', cursor: 'pointer' }}
                             >
                                 🔗 Gratis ophalen bij Google
                             </a>
@@ -1433,6 +1439,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                     haSyncSource === 'websocket' ? { text: '🟢 Live (WS)', bg: '#dcfce7', color: '#15803d' } :
                     haSyncSource === 'rest' ? { text: '🔵 Live (REST)', bg: '#dbeafe', color: '#1d4ed8' } :
                     haSyncSource === 'cache' ? { text: '🟠 Offline (cache)', bg: '#fef3c7', color: '#92400e' } :
+                    haLastError ? { text: '🔴 Verbinding mislukt', bg: '#fee2e2', color: '#b91c1c' } :
                     { text: '⚪ Wachten...', bg: '#e5e7eb', color: '#374151' };
 
                 const handleSaveFallbackUrl = async () => {
@@ -1484,15 +1491,15 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                                 </>
                             )}
                         </p>
-                        {haSyncSource === 'cache' && haLastError && (
+                        {(haSyncSource === 'cache' || haSyncSource === 'none') && haLastError && (
                             <div style={{
                                 marginBottom: '10px',
                                 padding: '8px 10px',
                                 borderRadius: '8px',
-                                background: 'rgba(245, 158, 11, 0.14)',
-                                border: '1px solid rgba(245, 158, 11, 0.35)',
+                                background: haSyncSource === 'cache' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                                border: haSyncSource === 'cache' ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(239, 68, 68, 0.35)',
                                 fontSize: '0.75rem',
-                                color: '#fde68a'
+                                color: haSyncSource === 'cache' ? '#fde68a' : '#fecaca'
                             }}>
                                 ⚠️ {haLastError}
                             </div>

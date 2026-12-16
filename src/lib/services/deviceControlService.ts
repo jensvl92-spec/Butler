@@ -1,8 +1,16 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { findContactByName } from '../../utils/contactsService';
+import { fetchWithTimeout } from '../../utils/home-assistant';
 import { logger } from '../../utils/logger';
 import { isTauriDesktop, isIOSNative, isAndroidNative } from '../../utils/platform';
+import {
+    addInAppTimer,
+    addInAppAlarm,
+    dismissInAppTimersByKind,
+    getActiveTimersAndAlarms,
+    formatRemainingTime
+} from './desktopTimerService';
 
 async function invokeTauri<T = any>(cmd: string, args?: Record<string, any>): Promise<T> {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -165,7 +173,7 @@ const ShareAndNfcPlugin = registerPlugin<ShareAndNfcPluginInterface>('ShareAndNf
 
 export async function setPhoneFlashlight(mode: 'on' | 'off' | 'toggle' = 'toggle') {
     if (!Capacitor.isNativePlatform()) {
-        return { error: 'Zaklamp-bediening is alleen beschikbaar op de Android-app.' };
+        return { error: 'Zaklamp-bediening is alleen beschikbaar op Android of iOS.' };
     }
     try {
         const res = await DeviceControlPlugin.setFlashlight({ mode });
@@ -188,8 +196,8 @@ export async function setPhoneVolume(opts: { stream?: string; percent?: number; 
             return { error: e?.message || 'Kon Windows-volume niet aanpassen.' };
         }
     }
-    if (!Capacitor.isNativePlatform()) {
-        return { error: 'Volumebediening van het toestel is alleen beschikbaar op Android of de Windows desktop-app.' };
+    if (!isAndroidNative()) {
+        return { error: 'Volumebediening van het toestel is beschikbaar op Android en de Windows desktop-app (iOS staat systeemvolume via apps niet toe).' };
     }
     try {
         const res = await DeviceControlPlugin.setVolume(opts);
@@ -283,24 +291,46 @@ export async function openPhoneApp(
 }
 
 export async function startNativeTimer(seconds: number, message: string) {
-    if (!Capacitor.isNativePlatform()) {
-        return { success: true, note: `Timer van ${Math.round(seconds / 60)} min (${message}) geregistreerd (webmodus).` };
+    const safeSec = Math.max(1, Math.round(seconds));
+    const label = message || 'Butler Timer';
+    if (!isAndroidNative()) {
+        const item = addInAppTimer(safeSec, label);
+        const minsText = safeSec >= 60 ? `${Math.round(safeSec / 60)} min` : `${safeSec} sec`;
+        return {
+            success: true,
+            id: item.id,
+            seconds: safeSec,
+            message: label,
+            engine: 'in_app',
+            note: `Timer van ${minsText} (${label}) loopt nu in Butler met melding & geluidssignaal.`
+        };
     }
     try {
-        await TimerPlugin.setTimer({ seconds: Math.max(1, Math.round(seconds)), message: message || 'Butler Timer' });
-        return { success: true, seconds, message };
+        await TimerPlugin.setTimer({ seconds: safeSec, message: label });
+        return { success: true, seconds: safeSec, message: label };
     } catch (e: any) {
         return { error: e?.message || 'Kon timer niet instellen.' };
     }
 }
 
 export async function startNativeAlarm(hour: number, minute: number, message: string, days?: number[]) {
-    if (!Capacitor.isNativePlatform()) {
-        return { success: true, note: `Wekker om ${hour}:${String(minute).padStart(2, '0')} geregistreerd (webmodus).` };
+    const label = message || 'Butler Wekker';
+    if (!isAndroidNative()) {
+        const item = addInAppAlarm(hour, minute, label, days);
+        const hhmm = `${String(item.hour ?? hour).padStart(2, '0')}:${String(item.minute ?? minute).padStart(2, '0')}`;
+        return {
+            success: true,
+            id: item.id,
+            hour,
+            minute,
+            message: label,
+            engine: 'in_app',
+            note: `Wekker om ${hhmm} (${label}) is actief in Butler (houd Butler op de achtergrond/systeemvak actief voor het weksignaal).`
+        };
     }
     try {
-        await TimerPlugin.setAlarm({ hour, minute, message: message || 'Butler Wekker', days });
-        return { success: true, hour, minute, message };
+        await TimerPlugin.setAlarm({ hour, minute, message: label, days });
+        return { success: true, hour, minute, message: label };
     } catch (e: any) {
         return { error: e?.message || 'Kon wekker niet instellen.' };
     }
@@ -474,7 +504,10 @@ export async function communicateWithContact(opts: {
     if (channel === 'line') {
         const lineUrl = `https://line.me/R/share?text=${encodeURIComponent(text)}`;
         try {
-            if (Capacitor.isNativePlatform()) {
+            if (isTauriDesktop()) {
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(lineUrl);
+            } else if (Capacitor.isNativePlatform()) {
                 await Browser.open({ url: lineUrl, presentationStyle: 'popover' });
             } else {
                 window.open(lineUrl, '_blank', 'noopener,noreferrer');
@@ -506,6 +539,15 @@ export async function communicateWithContact(opts: {
     }
 
     if (channel === 'call') {
+        if (isTauriDesktop()) {
+            try {
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(`tel:${finalPhone}`);
+                return { success: true, channel: 'call', recipient: resolvedName || finalPhone, phone: finalPhone };
+            } catch (e: any) {
+                return { error: e?.message || 'Kon bel-app niet openen op Windows.' };
+            }
+        }
         if (Capacitor.isNativePlatform()) {
             try {
                 await DeviceControlPlugin.dialNumber({ phone: finalPhone });
@@ -566,7 +608,10 @@ export async function communicateWithContact(opts: {
     // SMS
     const smsUrl = `sms:${finalPhone}?body=${encodeURIComponent(text)}`;
     try {
-        if (Capacitor.isNativePlatform()) {
+        if (isTauriDesktop()) {
+            const { openUrl } = await import('@tauri-apps/plugin-opener');
+            await openUrl(smsUrl);
+        } else if (Capacitor.isNativePlatform()) {
             await DeviceControlPlugin.sendSms({ phone: finalPhone, message: text });
         } else {
             window.open(smsUrl, '_self');
@@ -601,7 +646,7 @@ export async function controlLocalMediaPlayback(command: 'play_pause' | 'play' |
 }
 
 export async function getLocalNowPlaying(): Promise<LocalNowPlaying> {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { available: false, reason: 'Alleen beschikbaar op Android.' };
     }
     try {
@@ -612,7 +657,7 @@ export async function getLocalNowPlaying(): Promise<LocalNowPlaying> {
 }
 
 export async function getNotificationAccessStatus() {
-    if (!Capacitor.isNativePlatform()) return { enabled: false, connected: false };
+    if (!isAndroidNative()) return { enabled: false, connected: false };
     try {
         return await NotificationAssistantPlugin.isNotificationAccessEnabled();
     } catch {
@@ -621,7 +666,7 @@ export async function getNotificationAccessStatus() {
 }
 
 export async function openNotificationAccessSettings() {
-    if (!Capacitor.isNativePlatform()) return { error: 'Alleen beschikbaar op Android.' };
+    if (!isAndroidNative()) return { error: 'Alleen beschikbaar op Android.' };
     try {
         return await NotificationAssistantPlugin.openNotificationAccessSettings();
     } catch (e: any) {
@@ -630,7 +675,7 @@ export async function openNotificationAccessSettings() {
 }
 
 export async function getActivePhoneNotifications(opts?: { limit?: number; appFilter?: string }) {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { accessRequired: false, notifications: [] as ActivePhoneNotification[], message: 'Meldingen lezen is alleen beschikbaar op Android.' };
     }
     try {
@@ -641,7 +686,7 @@ export async function getActivePhoneNotifications(opts?: { limit?: number; appFi
 }
 
 export async function replyToNotificationDirect(key: string, message: string) {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { success: false, error: 'Direct antwoorden is alleen beschikbaar op Android.' };
     }
     try {
@@ -653,7 +698,7 @@ export async function replyToNotificationDirect(key: string, message: string) {
 }
 
 export async function dismissPhoneNotifications(opts: { keys?: string[]; promoOnly?: boolean }) {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { success: false, dismissed: 0, error: 'Alleen beschikbaar op Android.' };
     }
     try {
@@ -664,7 +709,7 @@ export async function dismissPhoneNotifications(opts: { keys?: string[]; promoOn
 }
 
 export async function setPhoneDoNotDisturb(mode: 'on' | 'off' | 'priority' | 'alarms' | 'total') {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { success: false, error: 'Niet Storen is alleen beschikbaar op Android.' };
     }
     try {
@@ -675,7 +720,7 @@ export async function setPhoneDoNotDisturb(mode: 'on' | 'off' | 'priority' | 'al
 }
 
 export async function openDndAccessSettings() {
-    if (!Capacitor.isNativePlatform()) return { error: 'Alleen beschikbaar op Android.' };
+    if (!isAndroidNative()) return { error: 'Alleen beschikbaar op Android.' };
     try {
         return await DeviceControlPlugin.openDndAccessSettings();
     } catch (e: any) {
@@ -685,7 +730,7 @@ export async function openDndAccessSettings() {
 
 export async function setPhoneScreenBrightness(opts: { percent?: number; auto?: boolean }) {
     if (!Capacitor.isNativePlatform()) {
-        return { success: false, error: 'Schermhelderheid is alleen beschikbaar op Android.' };
+        return { success: false, error: 'Schermhelderheid is alleen beschikbaar op Android of iOS.' };
     }
     try {
         return await DeviceControlPlugin.setScreenBrightness(opts);
@@ -695,7 +740,7 @@ export async function setPhoneScreenBrightness(opts: { percent?: number; auto?: 
 }
 
 export async function openWriteSettingsAccess() {
-    if (!Capacitor.isNativePlatform()) return { error: 'Alleen beschikbaar op Android.' };
+    if (!isAndroidNative()) return { error: 'Alleen beschikbaar op Android.' };
     try {
         return await DeviceControlPlugin.openWriteSettingsAccess();
     } catch (e: any) {
@@ -744,7 +789,7 @@ export async function writePhoneClipboard(text: string, label = 'Butler') {
 }
 
 export async function openPhoneSystemPanel(panel: 'internet' | 'wifi' | 'volume' | 'nfc' | 'bluetooth') {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { error: 'Systeempaneel is alleen beschikbaar op Android.' };
     }
     try {
@@ -756,7 +801,7 @@ export async function openPhoneSystemPanel(panel: 'internet' | 'wifi' | 'volume'
 }
 
 export async function openDefaultAssistantSettings() {
-    if (!Capacitor.isNativePlatform()) return { error: 'Alleen beschikbaar op Android.' };
+    if (!isAndroidNative()) return { error: 'Alleen beschikbaar op Android.' };
     try {
         return await DeviceControlPlugin.openDefaultAssistantSettings();
     } catch (e: any) {
@@ -765,7 +810,7 @@ export async function openDefaultAssistantSettings() {
 }
 
 export async function listPhoneInstalledApps(query?: string) {
-    if (!Capacitor.isNativePlatform()) {
+    if (!isAndroidNative()) {
         return { count: 0, apps: [] as Array<{ name: string; packageName: string }> };
     }
     try {
@@ -792,8 +837,43 @@ export async function getPhoneDeviceContext(): Promise<PhoneDeviceContext | null
 }
 
 export async function manageNativeClock(action: 'show_alarms' | 'show_timers' | 'dismiss_alarm' | 'dismiss_timer', message?: string) {
-    if (!Capacitor.isNativePlatform()) {
-        return { error: 'Klokbeheer is alleen beschikbaar op Android.' };
+    if (!isAndroidNative()) {
+        if (action === 'show_timers') {
+            const timers = getActiveTimersAndAlarms().filter(t => t.kind === 'timer');
+            return {
+                success: true,
+                action,
+                count: timers.length,
+                timers: timers.map(t => ({
+                    id: t.id,
+                    label: t.label,
+                    remaining: formatRemainingTime(t.endsAt),
+                    ringing: t.ringing
+                }))
+            };
+        }
+        if (action === 'show_alarms') {
+            const alarms = getActiveTimersAndAlarms().filter(t => t.kind === 'alarm');
+            return {
+                success: true,
+                action,
+                count: alarms.length,
+                alarms: alarms.map(a => ({
+                    id: a.id,
+                    label: a.label,
+                    time: `${String(a.hour ?? 0).padStart(2, '0')}:${String(a.minute ?? 0).padStart(2, '0')}`,
+                    ringing: a.ringing
+                }))
+            };
+        }
+        if (action === 'dismiss_timer') {
+            const dismissed = dismissInAppTimersByKind('timer', message);
+            return { success: true, action, dismissed };
+        }
+        if (action === 'dismiss_alarm') {
+            const dismissed = dismissInAppTimersByKind('alarm', message);
+            return { success: true, action, dismissed };
+        }
     }
     try {
         if (action === 'show_alarms') await TimerPlugin.showAlarms();
@@ -807,7 +887,7 @@ export async function manageNativeClock(action: 'show_alarms' | 'show_timers' | 
 }
 
 export async function consumePendingShare(): Promise<SharedPayload | null> {
-    if (!Capacitor.isNativePlatform()) return null;
+    if (!isAndroidNative()) return null;
     try {
         const res = await ShareAndNfcPlugin.consumePendingShare();
         return res.hasShare && res.share ? res.share : null;
@@ -817,7 +897,7 @@ export async function consumePendingShare(): Promise<SharedPayload | null> {
 }
 
 export async function consumePendingNfc(): Promise<ScannedNfcTag | null> {
-    if (!Capacitor.isNativePlatform()) return null;
+    if (!isAndroidNative()) return null;
     try {
         const res = await ShareAndNfcPlugin.consumePendingNfc();
         return res.hasNfc && res.nfc ? res.nfc : null;
@@ -830,7 +910,7 @@ export async function addShareAndNfcListeners(
     onShare: (payload: SharedPayload) => void,
     onNfc: (tag: ScannedNfcTag) => void
 ): Promise<() => void> {
-    if (!Capacitor.isNativePlatform()) return () => {};
+    if (!isAndroidNative()) return () => {};
     const handles: Array<{ remove: () => Promise<void> }> = [];
     try {
         handles.push(await ShareAndNfcPlugin.addListener('shareReceived', onShare));
@@ -874,7 +954,8 @@ export const MAX_TOTAL_PDF_BYTES = 50 * 1024 * 1024;
 /**
  * Uploads a large PDF (15-50 MB) to Google's Gemini Resumable File API:
  * - On Android shared files (`nativeFilePath`): streams directly from Kotlin disk (0 MB WebView RAM!).
- * - On in-app picked files (`rawFile`) or base64 `dataUrl`: uploads binary Blob via Resumable File API.
+ * - On in-app picked files (`rawFile`) or base64 `dataUrl`: uploads binary payload via `fetchWithTimeout`
+ *   (uses Tauri native HTTP on Windows to bypass WebView2 CORS header restrictions on `x-goog-upload-url`).
  */
 export async function uploadPdfAttachmentToGeminiFileApi(
     att: ChatAttachment,
@@ -886,7 +967,7 @@ export async function uploadPdfAttachmentToGeminiFileApi(
     const displayName = att.fileName || 'document.pdf';
     const mimeType = att.mimeType || 'application/pdf';
 
-    if (att.nativeFilePath && Capacitor.isNativePlatform()) {
+    if (att.nativeFilePath && isAndroidNative()) {
         const res = await ShareAndNfcPlugin.uploadPdfToGeminiFileApi({
             nativeFilePath: att.nativeFilePath,
             apiKey,
@@ -896,33 +977,34 @@ export async function uploadPdfAttachmentToGeminiFileApi(
         return { fileUri: res.fileUri, mimeType: res.mimeType || mimeType };
     }
 
-    let blob: Blob;
+    let payloadBytes: Uint8Array;
     if (att.rawFile) {
-        blob = att.rawFile;
+        payloadBytes = new Uint8Array(await att.rawFile.arrayBuffer());
     } else if (att.dataUrl) {
         const b64 = att.dataUrl.includes('base64,') ? att.dataUrl.split('base64,')[1] : att.dataUrl;
         const binStr = atob(b64);
         const bytes = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-        blob = new Blob([bytes], { type: mimeType });
+        payloadBytes = bytes;
     } else {
         throw new Error('Geen PDF-inhoud beschikbaar om te uploaden.');
     }
 
-    // Step 1: Start resumable upload session
-    const initRes = await fetch(
+    // Step 1: Start resumable upload session (uses Tauri HTTP on Windows -> zero CORS header stripping!)
+    const initRes = await fetchWithTimeout(
         `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
         {
             method: 'POST',
             headers: {
                 'X-Goog-Upload-Protocol': 'resumable',
                 'X-Goog-Upload-Command': 'start',
-                'X-Goog-Upload-Header-Content-Length': String(blob.size),
+                'X-Goog-Upload-Header-Content-Length': String(payloadBytes.byteLength),
                 'X-Goog-Upload-Header-Content-Type': mimeType,
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({ file: { display_name: displayName } })
-        }
+        },
+        30000
     );
     if (!initRes.ok) {
         const errTxt = await initRes.text().catch(() => '');
@@ -933,15 +1015,20 @@ export async function uploadPdfAttachmentToGeminiFileApi(
         throw new Error('Gemini File API gaf geen upload-URL terug.');
     }
 
-    // Step 2: Upload & finalize binary PDF
-    const upRes = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: {
-            'X-Goog-Upload-Offset': '0',
-            'X-Goog-Upload-Command': 'upload, finalize'
+    // Step 2: Upload & finalize binary PDF (with generous 120s timeout for 15-50 MB files)
+    const upRes = await fetchWithTimeout(
+        uploadUrl,
+        {
+            method: 'POST',
+            headers: {
+                'X-Goog-Upload-Offset': '0',
+                'X-Goog-Upload-Command': 'upload, finalize',
+                'Content-Type': mimeType
+            },
+            body: payloadBytes as unknown as BodyInit
         },
-        body: blob
-    });
+        120000
+    );
     if (!upRes.ok) {
         const errTxt = await upRes.text().catch(() => '');
         throw new Error(`Gemini File API upload fout (${upRes.status}): ${errTxt.slice(0, 200)}`);
