@@ -920,6 +920,51 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                           );
                         }
 
+                        // F2. Graph Created Confirmation Pill (instant jump to graph when chatting on Graphs page)
+                        if (a.type === 'create_graph' && a.data) {
+                          return (
+                            <div
+                              key={i}
+                              className="chat-widget-card"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '10px',
+                                padding: '10px 12px',
+                                borderRadius: '12px',
+                                background: 'rgba(99, 102, 241, 0.14)',
+                                border: '1px solid rgba(99, 102, 241, 0.35)'
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#e0e7ff' }}>
+                                  📊 {a.data.title || 'Grafiek toegevoegd'}
+                                </div>
+                                <div style={{ fontSize: '0.72rem', color: '#a5b4fc', marginTop: '2px' }}>
+                                  {a.data.period || '24h'}{a.data.highResolution ? ' • ⚡ Live 1s' : ''}
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                                style={{
+                                  padding: '6px 10px',
+                                  borderRadius: '8px',
+                                  border: '1px solid rgba(165, 180, 252, 0.4)',
+                                  background: 'rgba(99, 102, 241, 0.28)',
+                                  color: '#f8fafc',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  whiteSpace: 'nowrap'
+                                }}
+                              >
+                                ⬆️ Bekijk
+                              </button>
+                            </div>
+                          );
+                        }
+
                         // G0. Glanceable Visual Summary Card (KPI highlights, key-value rows, compact tables)
                         if (a.type === 'visual_card' && a.data) {
                           const card = a.data;

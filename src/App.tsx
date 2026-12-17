@@ -390,11 +390,11 @@ function App() {
 
         const newGraph = {
           ...config,
-          id: `graph_${Date.now()}`,
+          id: `graph_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           createdAt: Date.now()
         }
 
-        const updated = safeGraphs.length >= 5
+        const updated = safeGraphs.length >= 8
           ? [...safeGraphs.slice(1), newGraph]
           : [...safeGraphs, newGraph]
 

@@ -27,6 +27,7 @@ import {
 import { normalizeAndValidateHAAutomation } from '../../utils/haAutomationValidator';
 import {
     validateFormula,
+    resolvePeriodMs,
     extractAttributeTimeSeries,
     applyFormulaToPoints,
     listTimeSeriesAttributeKeys,
@@ -739,7 +740,7 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'create_graph',
-            description: 'Maakt en opent een interactieve, automatisch bijwerkende grafiek (ook met dubbele Y-as, bv. °C links + % rechts). Ondersteunt DRIE databronnen op dezelfde grafiek: (1) source="history" voor Home Assistant sensor-historie, (2) source="attribute" voor live/toekomstige HA tijdreeks-attributen (bv. uurprijzen vandaag+morgen), en (3) source="weather" voor LIVE lokaal buitenweer via Open-Meteo (buitentemperatuur, buitenluchtvochtigheid, dauwpunt, neerslag, wind, luchtdruk, zonnestraling — verleden én optioneel voorspelling). Zo kun je moeiteloos bv. binnensensor temperatuur & luchtvochtigheid samen met buitentemperatuur & buitenluchtvochtigheid op één dual-axis grafiek zetten!',
+            description: 'Maakt en opent een interactieve, automatisch bijwerkende grafiek (ook met dubbele Y-as, bv. °C links + % rechts, én live 1-seconde hoge resolutie voor korte periodes zoals 5m/15m/30m). Ondersteunt DRIE databronnen: (1) source="history" voor Home Assistant sensor-historie (bv. P1-meter 24h én 15m 1s live!), (2) source="attribute" voor live/toekomstige HA tijdreeks-attributen (bv. uurprijzen vandaag+morgen), en (3) source="weather" voor LIVE lokaal buitenweer via Open-Meteo. Je mag create_graph gerust meerdere keren parallel aanroepen wanneer de gebruiker om meerdere grafieken vraagt (bv. 1× 24h en 1× 15m met high_resolution=true).',
             parameters: {
                 type: 'object',
                 properties: {
@@ -778,8 +779,9 @@ const ORCHESTRATOR_TOOLS = [
                             }
                         }
                     },
-                    period: { type: 'string', enum: ['1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d'], description: 'Tijdsperiode voor historische + weer-grafieken (standaard 24h).' },
-                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar'], description: 'Grafiektype: "stepline" voor uurtarieven/kwartierprijzen, "line" voor vloeiende sensoren/weer, "bar" voor balken.' }
+                    period: { type: 'string', enum: ['5m', '15m', '30m', '1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d'], description: 'Tijdsperiode voor historische + weer-grafieken (standaard 24h). Gebruik "5m", "15m" of "30m" voor korte hoge-resolutie / live grafieken.' },
+                    high_resolution: { type: 'boolean', description: 'Zet op true voor 1-seconde hoge resolutie met live WebSocket-streaming (ideaal voor 5m/15m/30m P1-meter of vermogen).' },
+                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar'], description: 'Grafiektype: "stepline" voor uurtarieven/kwartierprijzen, "line" voor vloeiende sensoren/weer/P1, "bar" voor balken.' }
                 },
                 required: ['title']
             }
@@ -2626,12 +2628,13 @@ function selectRelevantTools(
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const hasActiveRecipe = Boolean(getActiveRecipeSession());
 
-    // Core always-available tools (fast smart-home, automations, phone hardware/media/apps, live search)
+    // Core always-available tools (fast smart-home, automations, graphs, phone hardware/media/apps, live search)
     const selectedNames = new Set<string>([
         'control_home_device',
         'search_home_entities',
         'get_entity_state',
         'create_home_assistant_automation',
+        'create_graph',
         'control_phone',
         'google_search'
     ]);
@@ -2671,7 +2674,7 @@ function selectRelevantTools(
     }
 
     // 4. Advanced Smart Home (Energy, History, Logbook, Cameras, Automations, Graphs, Memory, Proactive)
-    if (/\b(stroom|stroomprijs|energie|epex|kwh|gas|zonnepanelen|batterij|laadpaal|wasmachine|droogkast|goedkoopst|duurst|geschiedenis|historiek|statistiek|gemiddeld|logboek|wanneer\s+was|camera|babyfoon|baby|deurbel|kijk|beeld|live|stream|automatisering|automation|regel|yaml|grafiek|chart|plot|curve|onthoud|geheugen|memory|vergeet|analyseer|anomalie|gewoonte|briefing|proactief)\b/i.test(combined)) {
+    if (/\b(stroom|stroomprijs|energie|epex|kwh|gas|zonnepanelen|batterij|laadpaal|wasmachine|droogkast|goedkoopst|duurst|p1|meter|watt|vermogen|verbruik|geschiedenis|historiek|statistiek|gemiddeld|logboek|wanneer\s+was|camera|babyfoon|baby|deurbel|kijk|beeld|live|stream|automatisering|automation|regel|yaml|grafiek(?:en)?|chart|plot|curve|resolutie|onthoud|geheugen|memory|vergeet|analyseer|anomalie|gewoonte|briefing|proactief)\b/i.test(combined)) {
         selectedNames.add('get_energy_prices');
         selectedNames.add('get_ha_history_and_statistics');
         selectedNames.add('get_ha_logbook');
@@ -4166,6 +4169,7 @@ export async function runClientReActOrchestrator(
                                     entity_id: typeof s.entity_id === 'string' ? s.entity_id.trim() : ''
                                 }));
                             const period = fnArgs.period || '24h';
+                            const highResolution = fnArgs.high_resolution === true || resolvePeriodMs(period) <= 30 * 60 * 1000;
                             const chartType: 'line' | 'stepline' | 'bar' =
                                 fnArgs.chart_type === 'stepline' || fnArgs.chart_type === 'bar' ? fnArgs.chart_type : 'line';
 
@@ -4419,6 +4423,7 @@ export async function runClientReActOrchestrator(
                                         data: {
                                             title: fnArgs.title || 'Grafiek',
                                             period,
+                                            highResolution,
                                             chartType,
                                             series: validatedSeries
                                         },
@@ -4429,6 +4434,7 @@ export async function runClientReActOrchestrator(
                                         success: true,
                                         title: fnArgs.title || 'Grafiek',
                                         period,
+                                        high_resolution: highResolution,
                                         chart_type: chartType,
                                         series: validatedSeries,
                                         ...(previewStats.length > 0 ? { live_preview: previewStats } : {})

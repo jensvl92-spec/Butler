@@ -11,6 +11,7 @@ import {
     resolveHomeOrUserCoordinates,
     fetchOpenMeteoWeatherSeries,
     resolvePeriodMs,
+    downsampleLTTB,
     applyFormulaToPoints,
     extractAttributeTimeSeries
 } from '../utils/graphData';
@@ -38,9 +39,10 @@ export interface GraphSeries {
 export interface GraphConfig {
     id: string;
     title: string;
-    period: '1h' | '6h' | '12h' | '24h' | '48h' | '1d' | '3d' | '7d' | '10d' | '14d' | '30d' | string;
+    period: '5m' | '15m' | '30m' | '1h' | '6h' | '12h' | '24h' | '48h' | '1d' | '3d' | '7d' | '10d' | '14d' | '30d' | string;
     series: GraphSeries[];
     chartType?: 'line' | 'stepline' | 'bar';
+    highResolution?: boolean;
     showNowLine?: boolean;
     createdAt: number;
 }
@@ -50,7 +52,7 @@ interface GraphsProps {
 }
 
 const STORAGE_KEY = 'butler_graphs';
-const MAX_GRAPHS = 5;
+const MAX_GRAPHS = 8;
 
 // Default colors for series
 const defaultColors = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
@@ -94,6 +96,8 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
     const isAttributeGraph = graph.series.some(s => s.source === 'attribute');
     const hasWeatherSeries = graph.series.some(s => s.source === 'weather');
     const hasFormula = graph.series.some(s => Boolean(s.formula && s.formula.trim()));
+    const periodMs = resolvePeriodMs(graph.period);
+    const isHighRes = Boolean(graph.highResolution || (!isAttributeGraph && periodMs <= 30 * 60 * 1000));
 
     // Build series array indexed by position (supports multiple series sharing the same entity_id)
     const series = useMemo(() => {
@@ -220,8 +224,8 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
             },
             theme: { mode: 'dark' },
             stroke: {
-                curve: graph.chartType === 'stepline' ? 'stepline' : 'smooth',
-                width: apexType === 'bar' ? 0 : 2.2,
+                curve: graph.chartType === 'stepline' ? 'stepline' : (isHighRes ? 'straight' : 'smooth'),
+                width: apexType === 'bar' ? 0 : (isHighRes ? 1.8 : 2.2),
                 // Dashed lines for outdoor weather when overlaid with solid indoor HA sensors -> instant visual clarity!
                 dashArray: hasBothIndoorAndWeather
                     ? graph.series.map(s => (s.source === 'weather' ? 6 : 0))
@@ -230,7 +234,10 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
             dataLabels: { enabled: false },
             xaxis: {
                 type: 'datetime',
-                labels: { datetimeUTC: false },
+                labels: {
+                    datetimeUTC: false,
+                    ...(isHighRes ? { format: 'HH:mm:ss' } : {})
+                },
                 min: minTime,
                 max: maxTime,
                 tooltip: { enabled: false }
@@ -258,7 +265,7 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
                 }
                 : undefined,
             tooltip: {
-                x: { format: 'dd MMM HH:mm' },
+                x: { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' },
                 y: {
                     formatter: (val: number, opts?: { seriesIndex?: number }) => {
                         if (!Number.isFinite(val)) return '-';
@@ -274,10 +281,11 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
             colors: graph.series.map((s, i) => s.color || defaultColors[i % defaultColors.length]),
             grid: { borderColor: 'var(--border)' }
         };
-    }, [graph, apexType, isAttributeGraph, hasWeatherSeries, minDataX, maxDataX]);
+    }, [graph, apexType, isAttributeGraph, hasWeatherSeries, isHighRes, minDataX, maxDataX]);
 
     const subtitleBadges = [
         isAttributeGraph ? 'Live' : graph.period,
+        isHighRes ? '⚡ Live 1s' : null,
         hasWeatherSeries ? 'Lokaal Weer' : null,
         `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}`,
         hasFormula ? 'Formule' : null
@@ -285,6 +293,7 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
 
     return (
         <div
+            id={`graph-card-${graph.id}`}
             style={{
                 background: 'var(--bg-card)',
                 borderRadius: '16px',
@@ -382,7 +391,7 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
 
 // Main Component
 export function Graphs({ onBack }: GraphsProps) {
-    const { activeConnection, entityStates } = useApp();
+    const { activeConnection, entityStates, haWebSocket } = useApp();
     const [graphs, setGraphs] = useState<GraphConfig[]>(() => {
         try {
             const stored = localStorage.getItem(STORAGE_KEY);
@@ -399,12 +408,23 @@ export function Graphs({ onBack }: GraphsProps) {
     const [warnings, setWarnings] = useState<Record<string, string>>({});
     const [refreshNonce, setRefreshNonce] = useState(0);
 
-    // Stay in sync when a graph is created while Graphs view is already open
+    // Stay in sync when a graph is created while Graphs view is already open, and scroll smoothly to it!
     useEffect(() => {
         const handleExternalUpdate = (e: Event) => {
             const detail = (e as CustomEvent).detail;
             if (Array.isArray(detail)) {
                 setGraphs(detail);
+                const newest = detail[detail.length - 1];
+                if (newest?.id) {
+                    setTimeout(() => {
+                        const el = document.getElementById(`graph-card-${newest.id}`);
+                        if (el) {
+                            el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        } else {
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }
+                    }, 120);
+                }
             }
         };
         window.addEventListener('butler-graphs-updated', handleExternalUpdate);
@@ -499,6 +519,39 @@ export function Graphs({ onBack }: GraphsProps) {
                 return liveStatePromises.get(entityId)!;
             };
 
+            const isHighRes = Boolean(graph.highResolution || periodMs <= 30 * 60 * 1000);
+            const historyTimeoutMs = periodMs >= 12 * 3600 * 1000 ? 35000 : 20000;
+
+            const fetchRecorderStatisticsFallback = async (entityId: string): Promise<GraphPoint[]> => {
+                if (!haWebSocket || typeof haWebSocket.sendMessage !== 'function') return [];
+                try {
+                    const statPeriod = periodMs <= 48 * 3600 * 1000 ? '5minute' : 'hour';
+                    const res: any = await haWebSocket.sendMessage({
+                        type: 'recorder/statistics_during_period',
+                        start_time: startTime.toISOString(),
+                        end_time: now.toISOString(),
+                        statistic_ids: [entityId],
+                        period: statPeriod,
+                        types: ['mean', 'state']
+                    });
+                    const rows: any[] = Array.isArray(res?.[entityId]) ? res[entityId] : [];
+                    return rows
+                        .map((row: any) => {
+                            const rawStart = row?.start;
+                            const ts = typeof rawStart === 'number'
+                                ? (rawStart > 1e12 ? rawStart : rawStart * 1000)
+                                : new Date(rawStart).getTime();
+                            const val = typeof row?.mean === 'number'
+                                ? row.mean
+                                : (typeof row?.state === 'number' ? row.state : Number(row?.mean ?? row?.state));
+                            return { x: ts, y: val };
+                        })
+                        .filter((pt: GraphPoint) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
+                } catch {
+                    return [];
+                }
+            };
+
             const getHistoryPoints = (entityId: string) => {
                 if (!historyPromises.has(entityId)) {
                     historyPromises.set(entityId, (async () => {
@@ -508,16 +561,20 @@ export function Graphs({ onBack }: GraphsProps) {
 
                             const res = await fetchWithTimeout(url, {
                                 headers: { Authorization: `Bearer ${token}` }
-                            }, 20000);
+                            }, historyTimeoutMs);
 
                             if (!res.ok) {
+                                if (periodMs >= 6 * 3600 * 1000) {
+                                    const statPts = await fetchRecorderStatisticsFallback(entityId);
+                                    if (statPts.length > 0) return { points: statPts };
+                                }
                                 return { points: [], httpStatus: res.status };
                             }
 
                             const data = await res.json();
                             const history = Array.isArray(data?.[0]) ? data[0] : [];
 
-                            const points: GraphPoint[] = history
+                            let points: GraphPoint[] = history
                                 .filter((p: any) => {
                                     const raw = typeof p.state === 'string' ? p.state.trim() : p.state;
                                     if (raw === '' || raw === null || raw === undefined) return false;
@@ -530,8 +587,23 @@ export function Graphs({ onBack }: GraphsProps) {
                                     y: Number(typeof p.state === 'string' ? p.state.trim() : p.state)
                                 }));
 
+                            if (points.length === 0 && periodMs >= 6 * 3600 * 1000) {
+                                points = await fetchRecorderStatisticsFallback(entityId);
+                            }
+
+                            // Keep 100% full 1-second resolution on short high-res graphs (up to 1500 pts);
+                            // apply LTTB downsampling on long windows (e.g. 86,400 P1 points over 24h -> 480 razor-sharp pts!)
+                            const maxPts = isHighRes ? 1500 : 480;
+                            if (points.length > maxPts) {
+                                points = downsampleLTTB(points, maxPts);
+                            }
+
                             return { points };
                         } catch (e: any) {
+                            if (periodMs >= 6 * 3600 * 1000) {
+                                const statPts = await fetchRecorderStatisticsFallback(entityId);
+                                if (statPts.length > 0) return { points: statPts };
+                            }
                             return { points: [], error: e?.message || 'netwerkfout' };
                         }
                     })());
@@ -674,11 +746,78 @@ export function Graphs({ onBack }: GraphsProps) {
                 setLoading(prev => ({ ...prev, [graph.id]: false }));
             }
         }
-    }, [activeConnection, entityStates]);
+    }, [activeConnection, entityStates, haWebSocket]);
 
     const graphSignature = graphs
-        .map(g => `${g.id}:${g.period}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${s.weather_metric || ''}:${s.latitude ?? ''},${s.longitude ?? ''}:${s.include_forecast ? 1 : 0}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
+        .map(g => `${g.id}:${g.period}:${g.highResolution ? 1 : 0}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${s.weather_metric || ''}:${s.latitude ?? ''},${s.longitude ?? ''}:${s.include_forecast ? 1 : 0}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
         .join('|');
+
+    // Live 1-second WebSocket point streaming for high-resolution graphs (e.g. 15m P1-meter!)
+    const liveHighResVersion = useMemo(() => {
+        const ids = new Set<string>();
+        for (const g of graphs) {
+            const pMs = resolvePeriodMs(g.period);
+            if (!g.highResolution && pMs > 30 * 60 * 1000) continue;
+            for (const s of g.series || []) {
+                if ((s.source || 'history') === 'history' && s.entity_id) {
+                    ids.add(s.entity_id);
+                }
+            }
+        }
+        return Array.from(ids)
+            .sort()
+            .map(id => `${id}=${entityStates?.[id]?.last_updated || ''}:${entityStates?.[id]?.state || ''}`)
+            .join('|');
+    }, [graphs, entityStates]);
+
+    useEffect(() => {
+        if (!liveHighResVersion) return;
+        const nowMs = Date.now();
+        setChartData(prev => {
+            let changed = false;
+            const next = { ...prev };
+            for (const g of graphs) {
+                const pMs = resolvePeriodMs(g.period);
+                if (!g.highResolution && pMs > 30 * 60 * 1000) continue;
+                const existingSeries = prev[g.id];
+                if (!existingSeries) continue;
+
+                const cutoff = nowMs - pMs;
+                let graphChanged = false;
+                const updatedSeries = existingSeries.map((pts, idx) => {
+                    const s = g.series[idx];
+                    if (!s || (s.source || 'history') !== 'history' || !s.entity_id) return pts;
+                    const st = entityStates?.[s.entity_id];
+                    if (!st) return pts;
+                    const rawVal = Number(typeof st.state === 'string' ? st.state.trim() : st.state);
+                    const ts = new Date(st.last_changed || st.last_updated || nowMs).getTime();
+                    if (!Number.isFinite(rawVal) || !Number.isFinite(ts)) return pts;
+
+                    const lastPt = pts[pts.length - 1];
+                    if (lastPt && ts <= lastPt.x) return pts;
+
+                    let nextPt: GraphPoint = { x: ts, y: rawVal };
+                    if (s.formula || typeof s.decimals === 'number') {
+                        try {
+                            const evalPts = applyFormulaToPoints([nextPt], s.formula, s.decimals);
+                            if (evalPts.length > 0) nextPt = evalPts[0];
+                        } catch { }
+                    }
+
+                    graphChanged = true;
+                    const trimmed = pts.filter(p => p.x >= cutoff);
+                    trimmed.push(nextPt);
+                    return trimmed.length > 1500 ? trimmed.slice(trimmed.length - 1500) : trimmed;
+                });
+
+                if (graphChanged) {
+                    next[g.id] = updatedSeries;
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, [liveHighResVersion, graphs, entityStates]);
 
     // Automatically re-render live attribute-based graphs whenever HA pushes an updated state over WebSocket
     const liveAttributeVersion = useMemo(() => {
@@ -806,7 +945,7 @@ export function addGraph(
 ) {
     const newGraph: GraphConfig = {
         ...config,
-        id: `graph_${Date.now()}`,
+        id: `graph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         createdAt: Date.now()
     };
 
