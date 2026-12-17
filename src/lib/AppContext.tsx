@@ -14,6 +14,8 @@ import {
   probeBestHAUrl
 } from '../utils/home-assistant'
 import { clearPushTokenForConnection } from '../utils/pushNotifications'
+import { syncPresenceCredentialsToNative } from './services/presenceService'
+import { isAndroidNative } from '../utils/platform'
 
 interface AppContextType {
   user: any
@@ -727,6 +729,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setHaWebSocket(null)
     }
   }, [activeConnectionId, activeApiUrl, activeApiToken])
+
+  // Keep native Android SOTA Presence engine synced with live HA URLs, token & zone.home coordinates
+  useEffect(() => {
+    if (!isAndroidNative() || !activeConnection) return
+    const primaryUrl = activeConnection.api_url || ''
+    const token = sanitizeHAToken(activeConnection.api_token || (activeConnection as any).token || '')
+    if (!primaryUrl || !token) return
+    const fallbackUrl = getFallbackHAUrl(activeConnection.id)
+    const zoneHome = entityStates?.['zone.home']
+    const homeLat = typeof zoneHome?.attributes?.latitude === 'number' ? zoneHome.attributes.latitude : undefined
+    const homeLon = typeof zoneHome?.attributes?.longitude === 'number' ? zoneHome.attributes.longitude : undefined
+    syncPresenceCredentialsToNative({
+      haUrl: primaryUrl,
+      haFallbackUrl: fallbackUrl || undefined,
+      haToken: token,
+      homeLat,
+      homeLon
+    })
+  }, [activeConnection?.id, activeConnection?.api_url, activeConnection?.api_token, entityStates?.['zone.home']?.attributes?.latitude, entityStates?.['zone.home']?.attributes?.longitude])
 
   // Load connection-specific Chat History
   useEffect(() => {

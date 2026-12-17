@@ -45,7 +45,8 @@ export type SecureSetupTarget =
     | 'google_oauth'
     | 'spotify_oauth'
     | 'home_assistant_setup'
-    | 'byok_api_keys';
+    | 'byok_api_keys'
+    | 'presence_setup';
 
 export type SituationProfileId = 'eco' | 'balanced' | 'proactive' | 'vacation' | 'quiet';
 
@@ -157,6 +158,14 @@ export const SECURE_SETUP_TARGETS: Record<SecureSetupTarget, SecureSetupDefiniti
         buttonLabel: '🔑 Vul API-sleutel veilig in',
         plainExplanation: 'Vul je eigen Google Gemini of OpenRouter API-sleutel in zodat je direct tegen kostprijs betaalt zonder tussenmarge.',
         securityNote: 'API-sleutels worden uitsluitend lokaal opgeslagen via het beveiligde instellingenveld — nooit in de chatgeschiedenis.'
+    },
+    presence_setup: {
+        target: 'presence_setup',
+        icon: '📍',
+        title: 'SOTA Aanwezigheidsdetectie inschakelen (Geofence + Thuis-Wi-Fi)',
+        buttonLabel: '📍 Open Aanwezigheidsdetectie',
+        plainExplanation: 'Combineert hardware-geofencing met directe Thuis-Wi-Fi herkenning zodat thuiskomst-automatiseringen binnen 1–2 seconden afgaan — zonder batterijverlies en onafhankelijk van de HA Companion App.',
+        securityNote: 'Locatiecoördinaten worden uitsluitend direct met jouw eigen Home Assistant gesynchroniseerd (device_tracker.butler_phone).'
     }
 };
 

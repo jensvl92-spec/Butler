@@ -8,6 +8,8 @@ import com.aiha.app.NativeWebSocketPlugin;
 import com.aiha.app.NativeAudioCapturePlugin;
 import com.aiha.app.NotificationAssistantPlugin;
 import com.aiha.app.ShareAndNfcPlugin;
+import com.aiha.app.PresencePlugin;
+import com.aiha.app.PresenceSyncHelper;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -55,10 +57,15 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeAudioCapturePlugin.class);
         registerPlugin(NotificationAssistantPlugin.class);
         registerPlugin(ShareAndNfcPlugin.class);
+        registerPlugin(PresencePlugin.class);
         markStage("before_superOnCreate");
         super.onCreate(savedInstanceState);
         markStage("after_superOnCreate");
         configureWebViewForMedia();
+        if (PresenceSyncHelper.INSTANCE.isEnabled(this)) {
+            PresenceSyncHelper.INSTANCE.startWifiMonitor(this);
+            PresenceSyncHelper.INSTANCE.registerGeofence(this, null);
+        }
         try {
             nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         } catch (Exception ignored) {

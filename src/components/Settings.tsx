@@ -62,6 +62,16 @@ import {
 import { logger } from '../utils/logger';
 import { getPlatformCapabilities, isTauriDesktop, isAndroidNative } from '../utils/platform';
 import { fetchWithTimeout } from '../utils/home-assistant';
+import {
+    NativePresenceStatus,
+    getNativePresenceStatus,
+    configureAndStartPresence,
+    stopNativePresence,
+    learnHomeWifiSsid,
+    syncNativePresenceNow,
+    requestPresenceLocationPermissions,
+    requestPresenceBatteryExemption
+} from '../lib/services/presenceService';
 
 interface FloatingButtonPlugin {
     start(): Promise<{ started: boolean }>;
@@ -159,12 +169,28 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
     const [habitTipsOptIn, setHabitTipsOptIn] = useState<boolean>(() => localStorage.getItem('butler.proactive_suggestions_opt_in') !== 'false');
     const [phoneContext, setPhoneContext] = useState<PhoneDeviceContext | null>(null);
     const [nfcMappings, setNfcMappings] = useState<NfcTagMapping[]>(() => getNfcMappings());
+    const [presenceStatus, setPresenceStatus] = useState<NativePresenceStatus | null>(null);
+    const [presenceBusy, setPresenceBusy] = useState<boolean>(false);
+    const [presenceNotice, setPresenceNotice] = useState<string | null>(null);
+    const [presenceRadiusInput, setPresenceRadiusInput] = useState<number>(120);
+
+    const refreshPresenceStatus = async () => {
+        if (!isAndroidNative()) return;
+        try {
+            const st = await getNativePresenceStatus();
+            if (st) {
+                setPresenceStatus(st);
+                if (st.radiusMeters >= 60) setPresenceRadiusInput(st.radiusMeters);
+            }
+        } catch { }
+    };
 
     const refreshPhoneCapabilities = async () => {
         try {
             const ctx = await getPhoneDeviceContext();
             setPhoneContext(ctx);
             setNfcMappings(getNfcMappings());
+            await refreshPresenceStatus();
         } catch { }
     };
 
@@ -442,7 +468,9 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                     ? 'settings-section-accounts'
                     : focusSection === 'home_assistant_setup'
                         ? 'settings-section-ha'
-                        : null;
+                        : focusSection === 'presence_setup'
+                            ? 'settings-section-presence'
+                            : null;
         if (!targetId) return;
         const timer = setTimeout(() => {
             const el = document.getElementById(targetId);
@@ -540,7 +568,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <h2 style={{ margin: 0 }}>⚙️ Settings</h2>
-                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.13.3</span>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(99,102,241,0.18)', color: '#a5b4fc' }}>v3.14.0</span>
                 </div>
                 {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer' }}>×</button>}
             </div>
@@ -1749,6 +1777,236 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, focusSection, onOpe
                         <li><strong>Directe apps &amp; hardware:</strong> Waze, Google Maps, Apple Maps, WhatsApp, Contacten, GPS, zaklamp, schermhelderheid, klembord, batterij en native 50 MB PDF-analyse.</li>
                     </ul>
                 </div>
+            )}
+
+            {platformCaps.kind === 'android' && (
+            <div id="settings-section-presence" style={{
+                marginBottom: '24px',
+                padding: '16px',
+                background: 'rgba(16, 185, 129, 0.08)',
+                borderRadius: '12px',
+                border: '1px solid rgba(16, 185, 129, 0.34)'
+            }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', gap: '8px' }}>
+                    <h3 style={{ margin: 0 }}>📍 SOTA Aanwezigheidsdetectie</h3>
+                    <span style={{
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        padding: '3px 9px',
+                        borderRadius: '999px',
+                        background: presenceStatus?.enabled
+                            ? (presenceStatus.state === 'home' ? 'rgba(16,185,129,0.22)' : 'rgba(245,158,11,0.22)')
+                            : 'rgba(148,163,184,0.18)',
+                        color: presenceStatus?.enabled
+                            ? (presenceStatus.state === 'home' ? '#34d399' : '#fbbf24')
+                            : '#94a3b8'
+                    }}>
+                        {presenceStatus?.enabled
+                            ? (presenceStatus.state === 'home' ? '🏠 Thuis' : presenceStatus.state === 'not_home' ? '🚗 Afwezig' : '⏳ Synchroniseren')
+                            : 'Uitgeschakeld'}
+                    </span>
+                </div>
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 0, marginBottom: '12px', lineHeight: 1.5 }}>
+                    Combineert Android <strong>Hardware Geofencing</strong> (Google Play Services, vrijwel 0% batterij) met <strong>directe Thuis-Wi-Fi herkenning (&lt;2 sec bij thuiskomst)</strong> en dual-URL failover (Wi-Fi + Tailscale). Werkt 100% zelfstandig via <code>{presenceStatus?.entityId || 'device_tracker.butler_phone'}</code> — zelfs als de HA Companion App niet bijwerkt!
+                </p>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px', fontSize: '0.74rem' }}>
+                    <span style={{ padding: '4px 8px', borderRadius: '8px', background: presenceStatus?.backgroundLocationGranted ? 'rgba(16,185,129,0.16)' : 'rgba(245,158,11,0.16)', color: presenceStatus?.backgroundLocationGranted ? '#34d399' : '#fbbf24' }}>
+                        {presenceStatus?.backgroundLocationGranted ? '✅ Locatie: Altijd' : presenceStatus?.fineLocationGranted ? '⚠️ Locatie: Alleen bij gebruik' : '❌ Locatie vereist'}
+                    </span>
+                    <span style={{ padding: '4px 8px', borderRadius: '8px', background: presenceStatus?.batteryUnrestricted ? 'rgba(16,185,129,0.16)' : 'rgba(245,158,11,0.16)', color: presenceStatus?.batteryUnrestricted ? '#34d399' : '#fbbf24' }}>
+                        {presenceStatus?.batteryUnrestricted ? '✅ Batterij: Onbeperkt' : '⚠️ Batterij-besparing actief'}
+                    </span>
+                    <span style={{ padding: '4px 8px', borderRadius: '8px', background: presenceStatus?.homeWifiSsid ? 'rgba(56,189,248,0.16)' : 'rgba(148,163,184,0.16)', color: presenceStatus?.homeWifiSsid ? '#7dd3fc' : '#cbd5e1' }}>
+                        📶 Thuis-Wi-Fi: {presenceStatus?.homeWifiSsid || 'Nog niet ingesteld'}
+                    </span>
+                </div>
+
+                {(!presenceStatus?.backgroundLocationGranted || !presenceStatus?.batteryUnrestricted) && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+                        {!presenceStatus?.backgroundLocationGranted && (
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    await requestPresenceLocationPermissions();
+                                    setTimeout(refreshPresenceStatus, 800);
+                                }}
+                                style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid rgba(251,191,36,0.45)', background: 'rgba(245,158,11,0.15)', color: '#fde68a', fontSize: '0.76rem', fontWeight: 600, cursor: 'pointer' }}
+                            >
+                                📍 Zet Locatie op &quot;Altijd toestaan&quot;
+                            </button>
+                        )}
+                        {!presenceStatus?.batteryUnrestricted && (
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    await requestPresenceBatteryExemption();
+                                    setTimeout(refreshPresenceStatus, 800);
+                                }}
+                                style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid rgba(251,191,36,0.45)', background: 'rgba(245,158,11,0.15)', color: '#fde68a', fontSize: '0.76rem', fontWeight: 600, cursor: 'pointer' }}
+                            >
+                                🔋 Batterij op &quot;Onbeperkt&quot;
+                            </button>
+                        )}
+                    </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '10px', fontSize: '0.78rem' }}>
+                    <label htmlFor="presence-radius-range" style={{ color: 'var(--text-secondary)' }}>
+                        Geofence-straal rond <code>zone.home</code>: <strong>{presenceRadiusInput}m</strong>
+                    </label>
+                    <input
+                        id="presence-radius-range"
+                        type="range"
+                        min={80}
+                        max={300}
+                        step={10}
+                        value={presenceRadiusInput}
+                        onChange={(e) => setPresenceRadiusInput(Number(e.target.value))}
+                        style={{ width: '140px' }}
+                    />
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                    <button
+                        type="button"
+                        disabled={presenceBusy}
+                        onClick={async () => {
+                            setPresenceBusy(true);
+                            setPresenceNotice(null);
+                            try {
+                                if (presenceStatus?.enabled) {
+                                    const st = await stopNativePresence();
+                                    if (st) setPresenceStatus(st);
+                                    setPresenceNotice('⏹️ SOTA Aanwezigheidsdetectie uitgeschakeld.');
+                                } else {
+                                    const zoneHome: any = entityStates?.['zone.home'];
+                                    const homeLat = typeof zoneHome?.attributes?.latitude === 'number' ? zoneHome.attributes.latitude : presenceStatus?.homeLat ?? undefined;
+                                    const homeLon = typeof zoneHome?.attributes?.longitude === 'number' ? zoneHome.attributes.longitude : presenceStatus?.homeLon ?? undefined;
+                                    const haToken = activeConnection?.api_token || (activeConnection as any)?.token || '';
+                                    if (!activeConnection?.api_url || !haToken) {
+                                        setPresenceNotice('❌ Koppel eerst je Home Assistant-verbinding.');
+                                    } else if (homeLat === undefined || homeLon === undefined) {
+                                        setPresenceNotice('❌ Geen zone.home coördinaten gevonden in Home Assistant.');
+                                    } else {
+                                        const st = await configureAndStartPresence({
+                                            enabled: true,
+                                            homeLat,
+                                            homeLon,
+                                            radiusMeters: presenceRadiusInput,
+                                            haUrl: primaryApiUrl || activeConnection.api_url,
+                                            haFallbackUrl: fallbackApiUrl || undefined,
+                                            haToken
+                                        });
+                                        if (st) setPresenceStatus(st);
+                                        if (st?.syncSuccess) {
+                                            setPresenceNotice(`✅ Actief! ${st.entityId} direct gesynchroniseerd naar HA (${st.state === 'home' ? 'Thuis' : 'Afwezig'})${st.geofenceWarning ? ` • Let op: ${st.geofenceWarning}` : ''}`);
+                                        } else {
+                                            setPresenceNotice(`⚠️ Gestart, maar eerste HA-sync gaf: ${st?.syncError || st?.geofenceWarning || 'controleer locatierechten'}`);
+                                        }
+                                    }
+                                }
+                            } catch (err: any) {
+                                setPresenceNotice(`❌ Fout: ${err?.message || err}`);
+                            } finally {
+                                setPresenceBusy(false);
+                            }
+                        }}
+                        style={{
+                            flex: 1,
+                            minWidth: '150px',
+                            padding: '9px 12px',
+                            borderRadius: '8px',
+                            border: 'none',
+                            background: presenceStatus?.enabled ? 'rgba(239,68,68,0.2)' : '#10b981',
+                            color: presenceStatus?.enabled ? '#fca5a5' : '#052e16',
+                            fontWeight: 700,
+                            fontSize: '0.82rem',
+                            cursor: presenceBusy ? 'wait' : 'pointer'
+                        }}
+                    >
+                        {presenceBusy ? '⏳ Bezig...' : presenceStatus?.enabled ? '⏹️ Uitschakelen' : '⚡ Inschakelen & Sync'}
+                    </button>
+
+                    <button
+                        type="button"
+                        disabled={presenceBusy}
+                        onClick={async () => {
+                            setPresenceBusy(true);
+                            setPresenceNotice(null);
+                            try {
+                                const st = await learnHomeWifiSsid();
+                                if (st) setPresenceStatus(st);
+                                setPresenceNotice(`✅ Thuis-Wi-Fi opgeslagen: "${st?.learnedSsid || st?.homeWifiSsid}"`);
+                            } catch (err: any) {
+                                setPresenceNotice(`⚠️ ${err?.message || 'Kon Wi-Fi SSID niet lezen (controleer of Locatie & Wi-Fi aan staan).'}`);
+                            } finally {
+                                setPresenceBusy(false);
+                            }
+                        }}
+                        style={{
+                            padding: '9px 12px',
+                            borderRadius: '8px',
+                            border: '1px solid rgba(56,189,248,0.4)',
+                            background: 'rgba(56,189,248,0.14)',
+                            color: '#7dd3fc',
+                            fontWeight: 600,
+                            fontSize: '0.78rem',
+                            cursor: presenceBusy ? 'wait' : 'pointer'
+                        }}
+                    >
+                        📶 Huidige Wi-Fi = Thuis
+                    </button>
+
+                    {presenceStatus?.enabled && (
+                        <button
+                            type="button"
+                            disabled={presenceBusy}
+                            onClick={async () => {
+                                setPresenceBusy(true);
+                                setPresenceNotice(null);
+                                try {
+                                    const st = await syncNativePresenceNow();
+                                    if (st) setPresenceStatus(st);
+                                    setPresenceNotice(st?.syncSuccess
+                                        ? `✅ Gesynchroniseerd: ${st.entityId} = ${st.state} (${st.lastReason || 'ok'})`
+                                        : `❌ Sync mislukt: ${st?.syncError || st?.lastError || 'onbekend'}`);
+                                } catch (err: any) {
+                                    setPresenceNotice(`❌ ${err?.message || err}`);
+                                } finally {
+                                    setPresenceBusy(false);
+                                }
+                            }}
+                            style={{
+                                padding: '9px 12px',
+                                borderRadius: '8px',
+                                border: '1px solid rgba(16,185,129,0.45)',
+                                background: 'rgba(16,185,129,0.15)',
+                                color: '#6ee7b7',
+                                fontWeight: 600,
+                                fontSize: '0.78rem',
+                                cursor: presenceBusy ? 'wait' : 'pointer'
+                            }}
+                        >
+                            🔄 Sync nu
+                        </button>
+                    )}
+                </div>
+
+                {presenceStatus?.lastSyncMs ? (
+                    <div style={{ marginTop: '8px', fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                        Laatste HA-sync: <strong>{new Date(presenceStatus.lastSyncMs).toLocaleString('nl-BE')}</strong>
+                        {presenceStatus.lastReason ? ` (${presenceStatus.lastReason})` : ''}
+                        {presenceStatus.lastError ? ` • ⚠️ ${presenceStatus.lastError}` : ''}
+                    </div>
+                ) : null}
+
+                {presenceNotice && (
+                    <div style={{ marginTop: '8px', fontSize: '0.76rem', color: '#e2e8f0', padding: '7px 10px', borderRadius: '8px', background: 'rgba(15,23,42,0.55)' }}>
+                        {presenceNotice}
+                    </div>
+                )}
+            </div>
             )}
 
             {platformCaps.kind === 'android' && (

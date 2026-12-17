@@ -205,7 +205,7 @@ const BUTLER_SETTINGS_TOOLS = [
                 properties: {
                     target: {
                         type: 'string',
-                        enum: ['google_oauth', 'spotify_oauth', 'home_assistant_setup', 'byok_api_keys'],
+                        enum: ['google_oauth', 'spotify_oauth', 'home_assistant_setup', 'byok_api_keys', 'presence_setup'],
                         description: 'Welk veilig koppel- of invoerscherm geopend moet worden.'
                     },
                     reason: {
@@ -4027,7 +4027,81 @@ export async function runClientReActOrchestrator(
                                     instruction: 'Corrigeer alle bovenstaande validatiefouten en roep create_home_assistant_automation opnieuw aan. Beweer NIET dat de automatisering actief is.'
                                 };
                             } else {
-                                const cleanConfig = validation.config;
+                                const cleanConfig = { ...validation.config, trigger: [...validation.config.trigger] };
+
+                                // 1. Deduplicate: if a Butler automation with the exact same alias already exists, update it in-place instead of creating _2/_3 duplicates
+                                const existingSameAlias = options.devices.find(
+                                    (d) =>
+                                        d.entity_id.startsWith('automation.') &&
+                                        String(d.attributes?.friendly_name || '').trim().toLowerCase() === cleanConfig.alias.trim().toLowerCase() &&
+                                        typeof d.attributes?.id === 'string' &&
+                                        d.attributes.id.startsWith('butler_auto_')
+                                );
+                                if (existingSameAlias?.attributes?.id) {
+                                    cleanConfig.id = existingSameAlias.attributes.id;
+                                }
+
+                                // 2. SOTA Presence Intelligence: auto co-trigger with `device_tracker.butler_phone` + detect stale trackers!
+                                const butlerTracker = options.devices.find(
+                                    (d) => d.entity_id === 'device_tracker.butler_phone' || d.entity_id.startsWith('device_tracker.butler_')
+                                );
+                                const presenceTriggers = cleanConfig.trigger.filter(
+                                    (t: any) =>
+                                        t.platform === 'state' &&
+                                        typeof t.entity_id === 'string' &&
+                                        (t.entity_id.startsWith('person.') || t.entity_id.startsWith('device_tracker.'))
+                                );
+
+                                let addedButlerCoTrigger = false;
+                                if (butlerTracker && presenceTriggers.length > 0) {
+                                    const alreadyTargetsButler = cleanConfig.trigger.some(
+                                        (t: any) => t.entity_id === butlerTracker.entity_id
+                                    );
+                                    if (!alreadyTargetsButler) {
+                                        const refTrig = presenceTriggers[0];
+                                        cleanConfig.trigger.push({
+                                            platform: 'state',
+                                            entity_id: butlerTracker.entity_id,
+                                            ...(refTrig.to !== undefined ? { to: refTrig.to } : {}),
+                                            ...(refTrig.from !== undefined ? { from: refTrig.from } : (refTrig.to === 'home' ? { from: 'not_home' } : {}))
+                                        });
+                                        addedButlerCoTrigger = true;
+                                    }
+                                }
+
+                                const staleWarnings: string[] = [];
+                                const nowMs = Date.now();
+                                for (const pt of presenceTriggers) {
+                                    const dev = options.devices.find((d) => d.entity_id === pt.entity_id);
+                                    if (!dev) continue;
+                                    const sourceTrackerId = typeof dev.attributes?.source === 'string' ? dev.attributes.source : null;
+                                    const sourceDev = sourceTrackerId ? options.devices.find((d) => d.entity_id === sourceTrackerId) : null;
+                                    const refUpdatedStr = (sourceDev as any)?.last_updated || (dev as any).last_updated || (dev as any).last_changed;
+                                    const updatedMs = refUpdatedStr ? Date.parse(refUpdatedStr) : NaN;
+                                    const ageHours = Number.isFinite(updatedMs) ? Math.round((nowMs - updatedMs) / 3600000) : null;
+
+                                    if (ageHours !== null && ageHours >= 12) {
+                                        staleWarnings.push(
+                                            `${pt.entity_id}${sourceTrackerId ? ` (bron: ${sourceTrackerId})` : ''} heeft al ${ageHours >= 48 ? `${Math.round(ageHours / 24)} dagen` : `${ageHours} uur`} geen locatie-update meer ontvangen en staat momenteel op "${dev.state}".`
+                                        );
+                                    } else if (pt.to === 'home' && dev.state === 'home' && !butlerTracker) {
+                                        staleWarnings.push(
+                                            `${pt.entity_id} staat momenteel al op "home" — de trigger gaat pas af nadat je eerst buiten de thuiszone ("not_home") geregistreerd bent.`
+                                        );
+                                    }
+                                }
+
+                                const presenceHealthWarning = (presenceTriggers.length > 0 && (staleWarnings.length > 0 || !butlerTracker))
+                                    ? {
+                                        butler_sota_presence_active: Boolean(butlerTracker),
+                                        co_triggered_with: addedButlerCoTrigger && butlerTracker ? butlerTracker.entity_id : null,
+                                        warnings: staleWarnings,
+                                        recommendation: !butlerTracker
+                                            ? 'Schakel Butler SOTA Aanwezigheidsdetectie (Geofence + Thuis-Wi-Fi) in bij Instellingen zodat thuiskomst binnen 1–2 seconden werkt zonder afhankelijkheid van de HA Companion App.'
+                                            : 'Butler SOTA Aanwezigheidsdetectie is automatisch als extra trigger toegevoegd.'
+                                    }
+                                    : null;
+
                                 const shouldSaveNow = fnArgs.save_immediately !== false && Boolean(options.haUrl && options.haToken);
 
                                 if (shouldSaveNow) {
@@ -4047,6 +4121,7 @@ export async function runClientReActOrchestrator(
                                             alias: saved.alias,
                                             config: saved.config,
                                             repairs: saved.repairs,
+                                            ...(presenceHealthWarning ? { presence_health_warning: presenceHealthWarning } : {}),
                                             message: saved.message
                                         };
                                         actionsTaken.push({
@@ -4057,6 +4132,25 @@ export async function runClientReActOrchestrator(
                                             result: 'success',
                                             executedLocally: true
                                         });
+                                        // If a presence tracker is stale and Butler SOTA Presence isn't active yet, surface a 1-tap setup card right below!
+                                        if (presenceHealthWarning && !butlerTracker && staleWarnings.length > 0) {
+                                            const setupDef = SECURE_SETUP_TARGETS.presence_setup;
+                                            actionsTaken.push({
+                                                type: 'secure_setup',
+                                                entity_id: 'settings.presence_setup',
+                                                service: 'settings.open_secure_setup',
+                                                data: {
+                                                    target: 'presence_setup',
+                                                    icon: setupDef.icon,
+                                                    title: setupDef.title,
+                                                    button_label: setupDef.buttonLabel,
+                                                    explanation: staleWarnings[0] + ' ' + setupDef.plainExplanation,
+                                                    security_note: setupDef.securityNote
+                                                },
+                                                result: 'pending',
+                                                executedLocally: true
+                                            });
+                                        }
                                     } catch (haErr: any) {
                                         const errMsg = haErr?.message || String(haErr);
                                         logger.error('❌ Live saveHAAutomation rejected by HA:', errMsg);
