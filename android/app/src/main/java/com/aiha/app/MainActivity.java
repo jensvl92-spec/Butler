@@ -140,6 +140,14 @@ public class MainActivity extends BridgeActivity {
                 WebSettings settings = this.bridge.getWebView().getSettings();
                 settings.setMediaPlaybackRequiresUserGesture(false);
                 settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+                // Automatically clear stale WebView disk cache whenever a new APK versionCode is installed
+                SharedPreferences prefs = getSharedPreferences(ButlerApplication.PREFS_NAME, MODE_PRIVATE);
+                int lastVersionCode = prefs.getInt("last_webview_version_code", -1);
+                if (lastVersionCode != BuildConfig.VERSION_CODE) {
+                    this.bridge.getWebView().clearCache(true);
+                    prefs.edit().putInt("last_webview_version_code", BuildConfig.VERSION_CODE).apply();
+                }
             }
         } catch (Exception ignored) {
         }

@@ -23,9 +23,19 @@
   <div id="root"></div>
   <script type="module" src="/src/main.tsx"></script>
   <script>
-    // Only register PWA Service Worker on web — never inside Capacitor native WebView
-    if ('serviceWorker' in navigator && !window.Capacitor?.isNativePlatform?.()) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    // On Capacitor native WebView (Android/iOS), actively remove any legacy Service Worker & Cache Storage
+    // so APK upgrades NEVER serve a stale cached index.html / JS bundle.
+    if ('serviceWorker' in navigator) {
+      if (window.Capacitor?.isNativePlatform?.()) {
+        navigator.serviceWorker.getRegistrations()
+          .then((regs) => regs.forEach((r) => r.unregister().catch(() => {})))
+          .catch(() => {});
+        if ('caches' in window) {
+          caches.keys().then((keys) => keys.forEach((k) => caches.delete(k).catch(() => {}))).catch(() => {});
+        }
+      } else {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      }
     }
   </script>
 </body>

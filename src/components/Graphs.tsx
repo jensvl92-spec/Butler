@@ -49,6 +49,7 @@ interface GraphsProps {
 
 export const GRAPHS_STORAGE_KEY = 'butler_graphs';
 export const MAX_GRAPHS = 16;
+const GRAPHS_APP_VERSION = 'v3.17.2';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -87,14 +88,23 @@ interface LoadedGraphPayload {
     correlationXPoints?: GraphPoint[];
 }
 
-class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null }> {
-    constructor(props: { children: React.ReactNode }) {
+class ChartErrorBoundary extends React.Component<
+    { children: React.ReactNode; resetKey?: string | number },
+    { hasError: boolean; error: Error | null }
+> {
+    constructor(props: { children: React.ReactNode; resetKey?: string | number }) {
         super(props);
         this.state = { hasError: false, error: null };
     }
 
     static getDerivedStateFromError(error: any) {
         return { hasError: true, error };
+    }
+
+    componentDidUpdate(prevProps: { resetKey?: string | number }) {
+        if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+            this.setState({ hasError: false, error: null });
+        }
     }
 
     componentDidCatch(error: any, errorInfo: any) {
@@ -104,9 +114,24 @@ class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, 
     render() {
         if (this.state.hasError) {
             return (
-                <div style={{ height: 300, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444', textAlign: 'center', padding: '16px' }}>
-                    <p style={{ fontWeight: 'bold' }}>⚠️ Grafiek-weergavefout</p>
-                    <p style={{ fontSize: '0.8rem', marginTop: '8px' }}>{this.state.error?.message || 'Onbekende renderfout'}</p>
+                <div style={{ minHeight: 260, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444', textAlign: 'center', padding: '16px', gap: '8px' }}>
+                    <p style={{ fontWeight: 'bold', margin: 0 }}>⚠️ Grafiek-weergavefout ({GRAPHS_APP_VERSION})</p>
+                    <p style={{ fontSize: '0.8rem', margin: 0, maxWidth: '100%', overflowWrap: 'anywhere' }}>{this.state.error?.message || 'Onbekende renderfout'}</p>
+                    <button
+                        onClick={() => this.setState({ hasError: false, error: null })}
+                        style={{
+                            marginTop: '6px',
+                            background: 'rgba(99, 102, 241, 0.2)',
+                            border: '1px solid rgba(99, 102, 241, 0.45)',
+                            color: '#e0e7ff',
+                            borderRadius: '8px',
+                            padding: '6px 12px',
+                            fontSize: '0.78rem',
+                            cursor: 'pointer'
+                        }}
+                    >
+                        ↻ Opnieuw proberen
+                    </button>
                 </div>
             );
         }
@@ -1195,27 +1220,30 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
                 width: apexType === 'bar' ? 0 : (isHighRes ? 1.8 : 2.3),
                 dashArray: dashArr
             },
-            fill: apexType === 'area'
-                ? { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.45, opacityTo: 0.06, stops: [0, 95, 100] } }
-                : undefined,
-            plotOptions: apexType === 'bar' || chartType === 'mixed'
-                ? { bar: { borderRadius: 4, columnWidth: '62%' } }
-                : undefined,
+            ...(apexType === 'area'
+                ? { fill: { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.45, opacityTo: 0.06, stops: [0, 95, 100] } } }
+                : {}),
+            plotOptions: {
+                line: { isSlopeChart: false },
+                ...(apexType === 'bar' || chartType === 'mixed'
+                    ? { bar: { borderRadius: 4, columnWidth: '62%' } }
+                    : {})
+            },
             dataLabels: { enabled: Boolean(graph.showDataLabels) },
             xaxis: isCategoricalAgg
-                ? { type: 'category', categories: aggCategories, title: graph.xLabel ? { text: graph.xLabel } : undefined }
+                ? { type: 'category', categories: aggCategories, ...(graph.xLabel ? { title: { text: graph.xLabel } } : {}) }
                 : {
                     type: 'datetime',
-                    title: graph.xLabel ? { text: graph.xLabel } : undefined,
+                    ...(graph.xLabel ? { title: { text: graph.xLabel } } : {}),
                     labels: { datetimeUTC: false, ...(isHighRes ? { format: 'HH:mm:ss' } : {}) },
                     min: minTime,
                     max: maxTime,
                     tooltip: { enabled: false }
                 },
             yaxis: yaxisConfig,
-            annotations: buildApexAnnotations(graph, showNowMarker, now),
+            ...(buildApexAnnotations(graph, showNowMarker, now) ? { annotations: buildApexAnnotations(graph, showNowMarker, now) } : {}),
             tooltip: {
-                x: isCategoricalAgg ? undefined : { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' },
+                ...(isCategoricalAgg ? {} : { x: { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' } }),
                 y: {
                     formatter: (val: number, optsCtx?: { seriesIndex?: number }) => {
                         if (!Number.isFinite(val)) return '-';
@@ -1232,10 +1260,17 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
         return { apexType, apexSeries: builtSeries, apexOptions: opts, hasData, correlationNote: '', chartHeight: 300 };
     }, [graph, chartType, isWidget, isGauge, isStaticOnly, isSnapshotGraph, isAttributeGraph, hasWeatherSeries, isHighRes, periodMs, seriesData, payload, entityStates, formatVal, primaryUnit, primaryDecimals]);
 
-    const safeApexOptions = useMemo<ApexOptions>(
-        () => stripUndefinedDeep(computedChart.apexOptions || {}),
-        [computedChart.apexOptions]
-    );
+    const safeApexOptions = useMemo<ApexOptions>(() => {
+        const cleaned = stripUndefinedDeep(computedChart.apexOptions || {}) as Record<string, any>;
+        cleaned.plotOptions = {
+            ...(cleaned.plotOptions && typeof cleaned.plotOptions === 'object' ? cleaned.plotOptions : {}),
+            line: {
+                isSlopeChart: false,
+                ...(cleaned.plotOptions?.line && typeof cleaned.plotOptions.line === 'object' ? cleaned.plotOptions.line : {})
+            }
+        };
+        return cleaned as ApexOptions;
+    }, [computedChart.apexOptions]);
 
     const typeMeta = getChartTypeDisplayLabel(chartType);
     const subtitleBadges = [
@@ -1334,7 +1369,7 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
                     <span>Geen datapunten gevonden voor deze grafiek</span>
                 </div>
             ) : (
-                <ChartErrorBoundary>
+                <ChartErrorBoundary resetKey={`${graph.id}-${computedChart.apexType}-${payload ? 'loaded' : 'static'}`}>
                     <Chart
                         key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
                         options={safeApexOptions}
@@ -1899,6 +1934,9 @@ export function Graphs({ onBack }: GraphsProps) {
                     <h1 style={{ margin: 0, fontSize: '1.5rem' }}>📊 Grafieken</h1>
                     <span style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
                         ({graphs.length}/{MAX_GRAPHS})
+                    </span>
+                    <span style={{ fontSize: '0.72rem', color: '#818cf8', background: 'rgba(99,102,241,0.14)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: '999px', padding: '2px 8px', fontWeight: 600 }}>
+                        {GRAPHS_APP_VERSION}
                     </span>
                 </div>
                 {graphs.length > 0 && (
