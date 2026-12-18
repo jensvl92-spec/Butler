@@ -61,6 +61,26 @@ type ApexChartType =
     | 'scatter' | 'bubble' | 'heatmap' | 'candlestick' | 'boxPlot'
     | 'radar' | 'polarArea' | 'rangeBar' | 'rangeArea' | 'treemap';
 
+/**
+ * Recursively strips any object keys whose value is `undefined`.
+ * CRITICAL for ApexCharts v5: `Utils.extend(defaults, opts)` treats explicit
+ * `{ plotOptions: undefined }` or `{ fill: undefined }` as an overwrite of the
+ * built-in default `{ plotOptions: { line: ... } }`, crashing with
+ * "Cannot read properties of undefined (reading 'line')".
+ */
+function stripUndefinedDeep<T>(value: T): T {
+    if (value === null || value === undefined || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        return value.map(item => stripUndefinedDeep(item)) as unknown as T;
+    }
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+        if (v === undefined) continue;
+        out[k] = typeof v === 'object' && v !== null ? stripUndefinedDeep(v) : v;
+    }
+    return out as T;
+}
+
 interface LoadedGraphPayload {
     seriesPoints: GraphPoint[][];
     timelineIntervals?: Array<{ name: string; color?: string; data: Array<{ x: string; y: [number, number] }> }>;
@@ -1212,6 +1232,11 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
         return { apexType, apexSeries: builtSeries, apexOptions: opts, hasData, correlationNote: '', chartHeight: 300 };
     }, [graph, chartType, isWidget, isGauge, isStaticOnly, isSnapshotGraph, isAttributeGraph, hasWeatherSeries, isHighRes, periodMs, seriesData, payload, entityStates, formatVal, primaryUnit, primaryDecimals]);
 
+    const safeApexOptions = useMemo<ApexOptions>(
+        () => stripUndefinedDeep(computedChart.apexOptions || {}),
+        [computedChart.apexOptions]
+    );
+
     const typeMeta = getChartTypeDisplayLabel(chartType);
     const subtitleBadges = [
         `${typeMeta.icon} ${typeMeta.label}`,
@@ -1312,7 +1337,7 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
                 <ChartErrorBoundary>
                     <Chart
                         key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
-                        options={computedChart.apexOptions}
+                        options={safeApexOptions}
                         series={computedChart.apexSeries}
                         type={computedChart.apexType as ApexChartType}
                         height={computedChart.chartHeight}
