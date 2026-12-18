@@ -51,20 +51,28 @@ const periodToMs: Record<string, number> = {
     '10d': 10 * DAY_MS,
     '14d': 14 * DAY_MS,
     '30d': 30 * DAY_MS,
+    '60d': 60 * DAY_MS,
+    '90d': 90 * DAY_MS,
+    '180d': 180 * DAY_MS,
+    '365d': 365 * DAY_MS,
+    '1y': 365 * DAY_MS,
 };
 
 export function resolvePeriodMs(period?: string): number {
     if (!period) return DEFAULT_PERIOD_MS;
     const key = period.trim().toLowerCase();
     if (periodToMs[key]) return periodToMs[key];
-    const match = key.match(/^(\d+)\s*(s|sec|second|seconde|seconden|m|min|minuut|minuten|minute|minutes|h|u|uur|uren|hour|hours|d|dag|dagen|day|days)$/);
+    const match = key.match(/^(\d+)\s*(s|sec|second|seconde|seconden|m|min|minuut|minuten|minute|minutes|h|u|uur|uren|hour|hours|d|dag|dagen|day|days|w|wk|week|weken|weeks|mo|maand|maanden|month|months|y|yr|jaar|jaren|year|years)$/);
     if (match) {
         const amount = Number(match[1]);
         const unit = match[2];
         if (Number.isFinite(amount) && amount > 0) {
             if (unit.startsWith('s')) return Math.max(10_000, amount * 1000);
+            if (unit === 'mo' || unit.startsWith('maand') || unit.startsWith('month')) return amount * 30 * DAY_MS;
             if (unit.startsWith('m')) return amount * MINUTE_MS;
             if (unit.startsWith('h') || unit.startsWith('u')) return amount * HOUR_MS;
+            if (unit.startsWith('w')) return amount * 7 * DAY_MS;
+            if (unit.startsWith('y') || unit.startsWith('j')) return amount * 365 * DAY_MS;
             return amount * DAY_MS;
         }
     }
@@ -156,6 +164,12 @@ const ALLOWED_FUNCTIONS: Record<string, (...args: number[]) => number> = {
         return Math.round(a * factor) / factor;
     },
     clamp: (v, lo, hi) => Math.min(hi, Math.max(lo, v)),
+    sqrt: (a) => (a >= 0 ? Math.sqrt(a) : NaN),
+    log: (a) => (a > 0 ? Math.log(a) : NaN),
+    log10: (a) => (a > 0 ? Math.log10(a) : NaN),
+    pow: (a, b) => Math.pow(a, b),
+    sin: (a) => Math.sin(a),
+    cos: (a) => Math.cos(a),
 };
 
 function tokenize(expr: string): Token[] {

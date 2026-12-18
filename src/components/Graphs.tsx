@@ -16,55 +16,56 @@ import {
     extractAttributeTimeSeries
 } from '../utils/graphData';
 import {
+    UniversalChartType,
+    UniversalGraphConfig,
+    UniversalGraphSeries,
+    PROPORTIONAL_CHART_TYPES,
+    normalizeChartType,
+    getChartTypeDisplayLabel,
+    applyMovingAverage,
+    applyCumulativeSum,
+    computeLinearRegression,
+    buildCorrelationScatterPoints,
+    aggregateTimeSeries,
+    buildWeekdayHourHeatmapSeries,
+    buildDailyBoxPlotData,
+    buildDailyRangeAreaData,
+    extractStateTimelineIntervals,
+    sortAndLimitCategories
+} from '../utils/chartTransforms';
+import {
     buildEntitySnapshotMap,
     buildSandboxedWidgetSrcDoc
 } from '../utils/liveWidgetSandbox';
 import { AIChat } from './AIChat';
 
-export interface GraphSeries {
-    entity_id: string;
-    label: string;
-    color?: string;
-    yAxis?: 'left' | 'right';
-    source?: 'history' | 'attribute' | 'weather';
-    attribute_paths?: string[];
-    time_key?: string;
-    value_key?: string;
-    weather_metric?: WeatherGraphMetric;
-    latitude?: number;
-    longitude?: number;
-    location_name?: string;
-    include_forecast?: boolean;
-    formula?: string;
-    unit?: string;
-    decimals?: number;
-}
-
-export interface GraphConfig {
-    id: string;
-    title: string;
-    period: '5m' | '15m' | '30m' | '1h' | '6h' | '12h' | '24h' | '48h' | '1d' | '3d' | '7d' | '10d' | '14d' | '30d' | string;
-    series: GraphSeries[];
-    chartType?: 'line' | 'stepline' | 'bar' | 'gauge' | 'widget';
-    gaugeMin?: number;
-    gaugeMax?: number;
-    widgetHtml?: string;
-    widgetHeight?: number;
-    refreshIntervalMs?: number;
-    highResolution?: boolean;
-    showNowLine?: boolean;
-    createdAt: number;
-}
+// Re-export legacy names for backward compatibility
+export type GraphSeries = UniversalGraphSeries;
+export type GraphConfig = UniversalGraphConfig;
 
 interface GraphsProps {
     onBack: () => void;
 }
 
-const STORAGE_KEY = 'butler_graphs';
-const MAX_GRAPHS = 8;
+export const GRAPHS_STORAGE_KEY = 'butler_graphs';
+export const MAX_GRAPHS = 16;
 
-// Default colors for series
-const defaultColors = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
+const DEFAULT_COLORS = [
+    '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
+    '#ef4444', '#a78bfa', '#ec4899', '#84cc16',
+    '#14b8a6', '#f97316', '#3b82f6', '#eab308'
+];
+
+type ApexChartType =
+    | 'line' | 'area' | 'bar' | 'pie' | 'donut' | 'radialBar'
+    | 'scatter' | 'bubble' | 'heatmap' | 'candlestick' | 'boxPlot'
+    | 'radar' | 'polarArea' | 'rangeBar' | 'rangeArea' | 'treemap';
+
+interface LoadedGraphPayload {
+    seriesPoints: GraphPoint[][];
+    timelineIntervals?: Array<{ name: string; color?: string; data: Array<{ x: string; y: [number, number] }> }>;
+    correlationXPoints?: GraphPoint[];
+}
 
 class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null }> {
     constructor(props: { children: React.ReactNode }) {
@@ -77,15 +78,15 @@ class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, 
     }
 
     componentDidCatch(error: any, errorInfo: any) {
-        console.error("ApexCharts Error:", error, errorInfo);
+        console.error('ApexCharts Error:', error, errorInfo);
     }
 
     render() {
         if (this.state.hasError) {
             return (
                 <div style={{ height: 300, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444', textAlign: 'center', padding: '16px' }}>
-                    <p style={{ fontWeight: 'bold' }}>⚠️ Graph Error</p>
-                    <p style={{ fontSize: '0.8rem', marginTop: '8px' }}>{this.state.error?.message || 'Unknown render error'}</p>
+                    <p style={{ fontWeight: 'bold' }}>⚠️ Grafiek-weergavefout</p>
+                    <p style={{ fontSize: '0.8rem', marginTop: '8px' }}>{this.state.error?.message || 'Onbekende renderfout'}</p>
                 </div>
             );
         }
@@ -93,7 +94,9 @@ class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, 
     }
 }
 
-// SOTA Hardware-Accelerated 270° Live 1-Second Radial Gauge (with solar export & dynamic load zones)
+// ============================================================================
+// SOTA Hardware-Accelerated 270° Live 1-Second Radial Cockpit Gauge
+// ============================================================================
 const RadialGaugeView = React.memo(({
     graph,
     points,
@@ -109,10 +112,14 @@ const RadialGaugeView = React.memo(({
         ? primary.decimals
         : (unit.toLowerCase() === 'kw' ? 2 : unit.toLowerCase() === 'w' ? 0 : 1);
 
-    // Compute live current value (prefer real-time WebSocket entity state, fallback to latest history point)
     let currentVal: number | null = null;
     let lastTs = Date.now();
-    if (liveEntity && liveEntity.state !== undefined) {
+    const isStaticGauge = primary?.source === 'static';
+
+    if (isStaticGauge && Array.isArray(primary?.values) && primary.values.length > 0) {
+        const v = Number(primary.values[primary.values.length - 1]);
+        if (Number.isFinite(v)) currentVal = v;
+    } else if (liveEntity && liveEntity.state !== undefined) {
         const rawNum = Number(String(liveEntity.state).trim());
         if (Number.isFinite(rawNum)) {
             let pt: GraphPoint = { x: new Date(liveEntity.last_changed || liveEntity.last_updated || Date.now()).getTime(), y: rawNum };
@@ -135,10 +142,11 @@ const RadialGaugeView = React.memo(({
         const vals = points.map(p => p.y).filter(Number.isFinite);
         if (currentVal !== null && Number.isFinite(currentVal)) vals.push(currentVal);
         if (vals.length === 0) return null;
-        const min = Math.min(...vals);
-        const max = Math.max(...vals);
-        const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-        return { min, max, avg };
+        return {
+            min: Math.min(...vals),
+            max: Math.max(...vals),
+            avg: vals.reduce((a, b) => a + b, 0) / vals.length
+        };
     }, [points, currentVal]);
 
     const unitLower = unit.trim().toLowerCase();
@@ -162,7 +170,7 @@ const RadialGaugeView = React.memo(({
 
     const radius = 92;
     const circumference = 2 * Math.PI * radius;
-    const arcLength = circumference * 0.75; // 270° cockpit arc
+    const arcLength = circumference * 0.75;
     const dashOffset = arcLength * (1 - pct);
     const fmt = (n: number) => n.toFixed(decimals);
     const timeStr = new Date(lastTs).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -173,25 +181,14 @@ const RadialGaugeView = React.memo(({
                 <svg width="232" height="214" viewBox="0 0 232 214" style={{ overflow: 'visible' }}>
                     <g transform="rotate(135 116 116)">
                         <circle
-                            cx="116"
-                            cy="116"
-                            r={radius}
-                            fill="none"
-                            stroke="rgba(148, 163, 184, 0.16)"
-                            strokeWidth="16"
-                            strokeDasharray={`${arcLength} ${circumference}`}
-                            strokeLinecap="round"
+                            cx="116" cy="116" r={radius}
+                            fill="none" stroke="rgba(148, 163, 184, 0.16)" strokeWidth="16"
+                            strokeDasharray={`${arcLength} ${circumference}`} strokeLinecap="round"
                         />
                         <circle
-                            cx="116"
-                            cy="116"
-                            r={radius}
-                            fill="none"
-                            stroke={arcColor}
-                            strokeWidth="16"
-                            strokeDasharray={`${arcLength} ${circumference}`}
-                            strokeDashoffset={dashOffset}
-                            strokeLinecap="round"
+                            cx="116" cy="116" r={radius}
+                            fill="none" stroke={arcColor} strokeWidth="16"
+                            strokeDasharray={`${arcLength} ${circumference}`} strokeDashoffset={dashOffset} strokeLinecap="round"
                             style={{
                                 transition: 'stroke-dashoffset 0.35s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.35s ease',
                                 filter: `drop-shadow(0 0 8px ${arcColor}66)`
@@ -214,13 +211,13 @@ const RadialGaugeView = React.memo(({
                         {unit || primary?.label || ''}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '8px', fontSize: '0.72rem', color: '#94a3b8' }}>
-                        <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 6px #10b981' }} />
-                        <span>{isExporting ? '☀️ Teruglevering' : 'Live 1s'} • {timeStr}</span>
+                        <span style={{ width: 7, height: 7, borderRadius: '50%', background: isStaticGauge ? '#6366f1' : '#10b981', boxShadow: isStaticGauge ? '0 0 6px #6366f1' : '0 0 6px #10b981' }} />
+                        <span>{isStaticGauge ? 'Statisch' : (isExporting ? '☀️ Teruglevering' : 'Live 1s')} {!isStaticGauge ? `• ${timeStr}` : ''}</span>
                     </div>
                 </div>
             </div>
 
-            {stats && (
+            {stats && !isStaticGauge && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', width: '100%', marginTop: '6px' }}>
                     {[
                         { label: 'Min', value: `${fmt(stats.min)} ${unit}`.trim() },
@@ -238,7 +235,9 @@ const RadialGaugeView = React.memo(({
     );
 });
 
-// SOTA Zero-Network Sandboxed Generative Live Widget (Butler designs & renders ANY custom live HTML/SVG/JS widget!)
+// ============================================================================
+// SOTA Zero-Network Sandboxed Generative Live/Custom Widget Runtime
+// ============================================================================
 const SandboxedLiveWidgetView = React.memo(({
     graph,
     entityStates
@@ -248,7 +247,7 @@ const SandboxedLiveWidgetView = React.memo(({
 }) => {
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const entityIds = useMemo(
-        () => (graph.series || []).map(s => s.entity_id).filter(Boolean),
+        () => (graph.series || []).map(s => s.entity_id || '').filter(Boolean),
         [graph.series]
     );
 
@@ -258,8 +257,8 @@ const SandboxedLiveWidgetView = React.memo(({
     }
 
     const srcDoc = useMemo(
-        () => buildSandboxedWidgetSrcDoc(graph.widgetHtml || '', initialSnapshotRef.current || {}),
-        [graph.id, graph.widgetHtml]
+        () => buildSandboxedWidgetSrcDoc(graph.widgetHtml || '', initialSnapshotRef.current || {}, graph.widgetData),
+        [graph.id, graph.widgetHtml, graph.widgetData]
     );
 
     const entityVersionKey = entityIds
@@ -267,6 +266,7 @@ const SandboxedLiveWidgetView = React.memo(({
         .join('|');
 
     const pushSnapshot = useCallback(() => {
+        if (entityIds.length === 0) return;
         const win = iframeRef.current?.contentWindow;
         if (!win) return;
         const entities = buildEntitySnapshotMap(entityIds, entityStates);
@@ -275,12 +275,11 @@ const SandboxedLiveWidgetView = React.memo(({
         } catch { }
     }, [entityIds, entityStates]);
 
-    // Push instantly on every HA WebSocket state update (1-second precision for P1-meter!)
     useEffect(() => {
         pushSnapshot();
     }, [entityVersionKey, pushSnapshot]);
 
-    const widgetHeight = Math.max(180, Math.min(520, Number(graph.widgetHeight) || 290));
+    const widgetHeight = Math.max(180, Math.min(640, Number(graph.widgetHeight) || 320));
 
     return (
         <iframe
@@ -301,84 +300,823 @@ const SandboxedLiveWidgetView = React.memo(({
     );
 });
 
-// Memoized Graph Card Component to prevent unnecessary re-renders
-const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loading, error, warning }: {
+// ============================================================================
+// Helper: Build Daily OHLC Candlesticks from raw numeric points
+// ============================================================================
+function buildOHLCFromPoints(points: GraphPoint[], bucketMs: number): Array<{ x: number; y: [number, number, number, number] }> {
+    const sorted = [...points].sort((a, b) => a.x - b.x);
+    const buckets = new Map<number, number[]>();
+    for (const p of sorted) {
+        const key = Math.floor(p.x / bucketMs) * bucketMs;
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key)!.push(p.y);
+    }
+    return Array.from(buckets.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([ts, vals]) => ({
+            x: ts,
+            y: [
+                Number(vals[0].toFixed(3)),
+                Number(Math.max(...vals).toFixed(3)),
+                Number(Math.min(...vals).toFixed(3)),
+                Number(vals[vals.length - 1].toFixed(3))
+            ] as [number, number, number, number]
+        }));
+}
+
+// ============================================================================
+// Helper: Build ApexCharts Annotations from GraphConfig.annotations + Now-line
+// ============================================================================
+function buildApexAnnotations(graph: GraphConfig, showNowMarker: boolean, now: number): ApexOptions['annotations'] | undefined {
+    const xaxis: any[] = [];
+    const yaxis: any[] = [];
+
+    if (showNowMarker) {
+        xaxis.push({
+            x: now,
+            borderColor: '#f59e0b',
+            strokeDashArray: 4,
+            label: {
+                text: 'Nu',
+                orientation: 'horizontal',
+                style: { color: '#111827', background: '#f59e0b', fontSize: '11px', fontWeight: 700 }
+            }
+        });
+    }
+
+    if (graph.annotations?.x_lines) {
+        for (const xl of graph.annotations.x_lines) {
+            const xVal = typeof xl.value === 'number' ? xl.value : Date.parse(String(xl.value));
+            xaxis.push({
+                x: Number.isFinite(xVal) ? xVal : xl.value,
+                borderColor: xl.color || '#f59e0b',
+                strokeDashArray: xl.dashed === false ? 0 : 4,
+                label: xl.label ? {
+                    text: xl.label,
+                    style: { color: '#f8fafc', background: xl.color || '#f59e0b', fontSize: '11px', fontWeight: 600 }
+                } : undefined
+            });
+        }
+    }
+
+    if (graph.annotations?.y_lines) {
+        for (const yl of graph.annotations.y_lines) {
+            const yVal = Number(yl.value);
+            if (!Number.isFinite(yVal)) continue;
+            yaxis.push({
+                y: yVal,
+                borderColor: yl.color || '#ef4444',
+                strokeDashArray: yl.dashed === false ? 0 : 4,
+                label: yl.label ? {
+                    text: yl.label,
+                    style: { color: '#f8fafc', background: yl.color || '#ef4444', fontSize: '11px', fontWeight: 600 }
+                } : undefined
+            });
+        }
+    }
+
+    if (graph.annotations?.y_bands) {
+        for (const yb of graph.annotations.y_bands) {
+            const y1 = Number(yb.from);
+            const y2 = Number(yb.to);
+            if (!Number.isFinite(y1) || !Number.isFinite(y2)) continue;
+            yaxis.push({
+                y: Math.min(y1, y2),
+                y2: Math.max(y1, y2),
+                fillColor: yb.color || '#10b981',
+                opacity: 0.14,
+                borderColor: 'transparent',
+                label: yb.label ? {
+                    text: yb.label,
+                    style: { color: '#f8fafc', background: yb.color || '#10b981', fontSize: '10px', fontWeight: 600 }
+                } : undefined
+            });
+        }
+    }
+
+    if (xaxis.length === 0 && yaxis.length === 0) return undefined;
+    return { ...(xaxis.length > 0 ? { xaxis } : {}), ...(yaxis.length > 0 ? { yaxis } : {}) };
+}
+
+// ============================================================================
+// Universal Memoized Graph Card Component (Supports ALL 23 Chart Types!)
+// ============================================================================
+const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading, error, warning }: {
     graph: GraphConfig;
-    seriesData: GraphPoint[][] | undefined;
+    payload: LoadedGraphPayload | undefined;
     entityStates: Record<string, any>;
     onDelete: (id: string) => void;
     loading: boolean;
     error: string | undefined;
     warning?: string | undefined;
 }) => {
+    const chartType: UniversalChartType = normalizeChartType(graph.chartType);
+    const isWidget = chartType === 'widget' && Boolean(graph.widgetHtml);
+    const isGauge = chartType === 'gauge';
+    const isStaticOnly = graph.series.length > 0 && graph.series.every(s => s.source === 'static');
+    const isSnapshotGraph = graph.series.some(s => s.source === 'snapshot');
     const isAttributeGraph = graph.series.some(s => s.source === 'attribute');
     const hasWeatherSeries = graph.series.some(s => s.source === 'weather');
     const hasFormula = graph.series.some(s => Boolean(s.formula && s.formula.trim()));
     const periodMs = resolvePeriodMs(graph.period);
-    const isHighRes = Boolean(graph.highResolution || (!isAttributeGraph && periodMs <= 30 * 60 * 1000));
+    const isHighRes = Boolean(graph.highResolution || (!isAttributeGraph && !isStaticOnly && !isSnapshotGraph && periodMs <= 30 * 60 * 1000));
 
-    // Build series array indexed by position (supports multiple series sharing the same entity_id)
-    const series = useMemo(() => {
-        if (!seriesData) return [];
-        return graph.series.map((s, idx) => ({
-            name: s.label,
-            data: seriesData[idx] || []
-        }));
-    }, [graph, seriesData]);
+    const seriesData = payload?.seriesPoints;
 
-    const { hasData, minDataX, maxDataX } = useMemo(() => {
-        let found = false;
-        let minX = Infinity;
-        let maxX = -Infinity;
-        for (const s of series) {
-            for (const pt of s.data) {
-                found = true;
-                if (pt.x < minX) minX = pt.x;
-                if (pt.x > maxX) maxX = pt.x;
+    const primaryUnit = graph.series.find(s => s.unit)?.unit || '';
+    const primaryDecimals = graph.series.find(s => typeof s.decimals === 'number')?.decimals;
+
+    const formatVal = useCallback((val: number, unit?: string, decimals?: number) => {
+        if (!Number.isFinite(val)) return '-';
+        const dec = typeof decimals === 'number' ? decimals : primaryDecimals;
+        const u = unit !== undefined ? unit : primaryUnit;
+        const text = typeof dec === 'number' ? val.toFixed(dec) : Number(val.toFixed(2)).toString();
+        return u ? `${text} ${u}` : text;
+    }, [primaryUnit, primaryDecimals]);
+
+    // Compute Universal ApexCharts { apexType, apexSeries, apexOptions, hasData, correlationNote, chartHeight }
+    const computedChart = useMemo(() => {
+        if (isWidget || isGauge) {
+            return { apexType: 'line' as const, apexSeries: [] as any[], apexOptions: {} as ApexOptions, hasData: true, correlationNote: '', chartHeight: 300 };
+        }
+
+        const colors = graph.series.map((s, i) => s.color || DEFAULT_COLORS[i % DEFAULT_COLORS.length]);
+        const baseChart: ApexOptions['chart'] = {
+            background: 'transparent',
+            toolbar: {
+                show: true,
+                tools: { download: true, zoom: false, selection: false, zoomin: true, zoomout: true, pan: false, reset: true }
+            },
+            zoom: { enabled: false },
+            animations: { enabled: false }
+        };
+
+        // Helper: extract snapshot/static categorical pairs [{ label, value, color }]
+        const extractCategoricalPairs = (): Array<{ label: string; value: number; color?: string }> => {
+            // Case 1: Single static series with categories[] + values[]
+            if (graph.series.length === 1 && graph.series[0].source === 'static') {
+                const s0 = graph.series[0];
+                if (Array.isArray(s0.points) && s0.points.length > 0) {
+                    return s0.points
+                        .map((p: any, idx: number) => ({
+                            label: String(p?.x ?? p?.label ?? p?.name ?? `#${idx + 1}`),
+                            value: Number(p?.y ?? p?.value),
+                            color: p?.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length]
+                        }))
+                        .filter(it => Number.isFinite(it.value));
+                }
+                if (Array.isArray(s0.values) && s0.values.length > 0) {
+                    return s0.values
+                        .map((v, idx) => ({
+                            label: graph.categories?.[idx] || `#${idx + 1}`,
+                            value: Number(v),
+                            color: DEFAULT_COLORS[idx % DEFAULT_COLORS.length]
+                        }))
+                        .filter(it => Number.isFinite(it.value));
+                }
+            }
+
+            // Case 2: Multiple series (snapshot entities, or aggregated history/static series -> 1 value per series!)
+            const items: Array<{ label: string; value: number; color?: string }> = [];
+            graph.series.forEach((s, idx) => {
+                let val = NaN;
+                if (s.source === 'snapshot' && s.entity_id) {
+                    const st = entityStates?.[s.entity_id];
+                    const raw = Number(String(st?.state ?? '').trim());
+                    if (Number.isFinite(raw)) {
+                        if (s.formula || typeof s.decimals === 'number') {
+                            try {
+                                const out = applyFormulaToPoints([{ x: Date.now(), y: raw }], s.formula, s.decimals);
+                                val = out.length > 0 ? out[0].y : raw;
+                            } catch { val = raw; }
+                        } else {
+                            val = raw;
+                        }
+                    }
+                } else if (s.source === 'static') {
+                    if (Array.isArray(s.values) && s.values.length > 0) {
+                        val = Number(s.values[0]);
+                    } else if (Array.isArray(s.points) && s.points.length > 0) {
+                        val = Number(s.points[0]?.y ?? s.points[0]?.value);
+                    }
+                } else if (seriesData && seriesData[idx] && seriesData[idx].length > 0) {
+                    const pts = seriesData[idx];
+                    val = pts[pts.length - 1].y;
+                }
+                if (Number.isFinite(val)) {
+                    items.push({ label: s.label || s.entity_id || `Reeks ${idx + 1}`, value: val, color: s.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length] });
+                }
+            });
+            return items;
+        };
+
+        // ------------------------------------------------------------------
+        // A. PROPORTIONAL CHARTS: pie, donut, polarArea, radialBar
+        // ------------------------------------------------------------------
+        if (PROPORTIONAL_CHART_TYPES.has(chartType)) {
+            const propApexType = chartType as 'pie' | 'donut' | 'polarArea' | 'radialBar';
+            const rawItems = extractCategoricalPairs();
+            const isRadial = propApexType === 'radialBar';
+            const cleaned = sortAndLimitCategories(
+                rawItems.map(it => ({ ...it, value: isRadial ? it.value : Math.max(0, it.value) })),
+                graph.sort || (isRadial ? 'none' : 'desc'),
+                graph.topN,
+                !isRadial
+            );
+            if (cleaned.length === 0) {
+                return { apexType: propApexType as ApexChartType, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+
+            const maxAbs = Math.max(...cleaned.map(c => Math.abs(c.value)), 1);
+            const scaleToPct = isRadial && maxAbs > 100;
+            const values = cleaned.map(c =>
+                scaleToPct ? Number(((c.value / maxAbs) * 100).toFixed(1)) : Number(c.value.toFixed(primaryDecimals ?? 2))
+            );
+            const labels = cleaned.map(c => c.label);
+            const sliceColors = cleaned.map((c, i) => c.color || DEFAULT_COLORS[i % DEFAULT_COLORS.length]);
+
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: propApexType, height: 320 },
+                theme: { mode: 'dark' },
+                labels,
+                colors: sliceColors,
+                stroke: { show: propApexType !== 'radialBar', width: 2, colors: ['#0f172a'] },
+                legend: { position: 'bottom', fontSize: '12px' },
+                dataLabels: {
+                    enabled: graph.showDataLabels !== false,
+                    formatter: (val: number) => `${val.toFixed(1)}%`
+                },
+                tooltip: {
+                    y: {
+                        formatter: (_val: number, optsCtx?: { seriesIndex?: number }) => {
+                            const orig = typeof optsCtx?.seriesIndex === 'number' ? cleaned[optsCtx.seriesIndex]?.value : _val;
+                            return formatVal(orig ?? _val);
+                        }
+                    }
+                },
+                plotOptions: propApexType === 'donut'
+                    ? {
+                        pie: {
+                            donut: {
+                                size: '62%',
+                                labels: {
+                                    show: true,
+                                    total: {
+                                        show: true,
+                                        label: 'Totaal',
+                                        color: '#94a3b8',
+                                        formatter: () => formatVal(cleaned.reduce((a, b) => a + b.value, 0))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    : isRadial
+                        ? {
+                            radialBar: {
+                                hollow: { size: '32%' },
+                                track: { background: 'rgba(148,163,184,0.14)' },
+                                dataLabels: {
+                                    name: { fontSize: '13px', color: '#cbd5e1' },
+                                    value: {
+                                        fontSize: '16px',
+                                        fontWeight: 700,
+                                        color: '#f8fafc',
+                                        formatter: (v: number) => scaleToPct ? `${v}%` : formatVal(v, primaryUnit || '%')
+                                    }
+                                }
+                            }
+                        }
+                        : undefined
+            };
+            return { apexType: propApexType as ApexChartType, apexSeries: values, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: 320 };
+        }
+
+        // ------------------------------------------------------------------
+        // B. TREEMAP
+        // ------------------------------------------------------------------
+        if (chartType === 'treemap') {
+            const rawItems = extractCategoricalPairs();
+            const cleaned = sortAndLimitCategories(
+                rawItems.filter(it => it.value > 0),
+                graph.sort || 'desc',
+                graph.topN,
+                true
+            );
+            if (cleaned.length === 0) {
+                return { apexType: 'treemap' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'treemap', height: 320 },
+                theme: { mode: 'dark' },
+                colors: cleaned.map((c, i) => c.color || DEFAULT_COLORS[i % DEFAULT_COLORS.length]),
+                legend: { show: false },
+                plotOptions: { treemap: { distributed: true, enableShades: false } },
+                dataLabels: {
+                    enabled: true,
+                    style: { fontSize: '12px', fontWeight: 700 },
+                    formatter: (text: string, op: any) => [text, formatVal(op.value)] as any
+                },
+                tooltip: { y: { formatter: (v: number) => formatVal(v) } }
+            };
+            return {
+                apexType: 'treemap' as const,
+                apexSeries: [{ name: graph.title, data: cleaned.map(c => ({ x: c.label, y: c.value })) }],
+                apexOptions: opts,
+                hasData: true,
+                correlationNote: '',
+                chartHeight: 320
+            };
+        }
+
+        // ------------------------------------------------------------------
+        // C. HEATMAP (Matrix: 7x24 weekday×hour OR custom static matrix!)
+        // ------------------------------------------------------------------
+        if (chartType === 'heatmap') {
+            let heatSeries: Array<{ name: string; data: Array<{ x: string; y: number }> }> = [];
+            if (isStaticOnly) {
+                heatSeries = graph.series.map((s, idx) => {
+                    if (Array.isArray(s.points) && s.points.length > 0) {
+                        return {
+                            name: s.label || `Rij ${idx + 1}`,
+                            data: s.points.map((p: any, i: number) => ({
+                                x: String(p?.x ?? graph.categories?.[i] ?? `${i}`),
+                                y: Number(p?.y ?? 0)
+                            }))
+                        };
+                    }
+                    return {
+                        name: s.label || `Rij ${idx + 1}`,
+                        data: (s.values || []).map((v, i) => ({
+                            x: graph.categories?.[i] || `${i}`,
+                            y: Number(v)
+                        }))
+                    };
+                }).filter(s => s.data.length > 0);
+            } else if (seriesData && seriesData[0] && seriesData[0].length > 0) {
+                heatSeries = buildWeekdayHourHeatmapSeries(seriesData[0], graph.aggFn || 'avg', primaryDecimals);
+            }
+
+            if (heatSeries.length === 0) {
+                return { apexType: 'heatmap' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'heatmap', height: Math.max(260, Math.min(440, heatSeries.length * 40 + 70)) },
+                theme: { mode: 'dark' },
+                dataLabels: { enabled: false },
+                colors: [graph.series[0]?.color || '#6366f1'],
+                plotOptions: {
+                    heatmap: {
+                        shadeIntensity: 0.75,
+                        radius: 4,
+                        colorScale: {
+                            inverse: false
+                        }
+                    }
+                },
+                xaxis: { labels: { style: { fontSize: '10px' } } },
+                tooltip: { y: { formatter: (v: number) => formatVal(v) } },
+                grid: { borderColor: 'rgba(148,163,184,0.12)' }
+            };
+            const h = Math.max(260, Math.min(440, heatSeries.length * 40 + 70));
+            return { apexType: 'heatmap' as const, apexSeries: heatSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: h };
+        }
+
+        // ------------------------------------------------------------------
+        // D. RADAR (Spider chart)
+        // ------------------------------------------------------------------
+        if (chartType === 'radar') {
+            let categories: string[] = Array.isArray(graph.categories) ? [...graph.categories] : [];
+            let radarSeries: Array<{ name: string; data: number[] }> = [];
+
+            if (isSnapshotGraph) {
+                const items = extractCategoricalPairs();
+                categories = items.map(i => i.label);
+                if (items.length > 0) {
+                    radarSeries = [{ name: graph.title, data: items.map(i => i.value) }];
+                }
+            } else if (isStaticOnly) {
+                radarSeries = graph.series.map(s => ({
+                    name: s.label,
+                    data: Array.isArray(s.values)
+                        ? s.values.map(Number)
+                        : (Array.isArray(s.points) ? s.points.map((p: any) => Number(p?.y ?? p?.value ?? 0)) : [])
+                })).filter(s => s.data.length > 0);
+                if (categories.length === 0 && Array.isArray(graph.series[0]?.points)) {
+                    categories = graph.series[0].points.map((p: any, i: number) => String(p?.x ?? `#${i + 1}`));
+                }
+            } else if (seriesData) {
+                const mode = graph.aggregate && graph.aggregate !== 'none' ? graph.aggregate : 'day_of_week';
+                graph.series.forEach((s, idx) => {
+                    const agg = aggregateTimeSeries(seriesData[idx] || [], mode, graph.aggFn || 'avg', s.decimals);
+                    if (agg.points.length > 0) {
+                        if (categories.length === 0) categories = agg.points.map(p => String(p.x));
+                        radarSeries.push({ name: s.label, data: agg.points.map(p => p.y) });
+                    }
+                });
+            }
+
+            if (radarSeries.length === 0) {
+                return { apexType: 'radar' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 330 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'radar', height: 330 },
+                theme: { mode: 'dark' },
+                colors,
+                xaxis: { categories },
+                stroke: { width: 2 },
+                fill: { opacity: 0.25 },
+                markers: { size: 4 },
+                legend: { position: 'top' },
+                tooltip: { y: { formatter: (v: number) => formatVal(v) } }
+            };
+            return { apexType: 'radar' as const, apexSeries: radarSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: 330 };
+        }
+
+        // ------------------------------------------------------------------
+        // E. RANGEBAR (Timeline / Gantt — HA state_timeline OR static intervals!)
+        // ------------------------------------------------------------------
+        if (chartType === 'rangeBar') {
+            let rangeSeries: any[] = [];
+            if (payload?.timelineIntervals && payload.timelineIntervals.length > 0) {
+                rangeSeries = payload.timelineIntervals.filter(s => s.data.length > 0);
+            } else if (isStaticOnly) {
+                rangeSeries = graph.series.map(s => ({
+                    name: s.label,
+                    data: (s.points || []).map((p: any) => {
+                        const y0 = typeof p.y?.[0] === 'number' ? p.y[0] : Date.parse(String(p.y?.[0] ?? p.start ?? 0));
+                        const y1 = typeof p.y?.[1] === 'number' ? p.y[1] : Date.parse(String(p.y?.[1] ?? p.end ?? 0));
+                        return { x: String(p.x ?? s.label), y: [y0, y1] };
+                    }).filter((d: any) => Number.isFinite(d.y[0]) && Number.isFinite(d.y[1]) && d.y[1] > d.y[0])
+                })).filter(s => s.data.length > 0);
+            }
+
+            if (rangeSeries.length === 0) {
+                return { apexType: 'rangeBar' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 300 };
+            }
+
+            const totalRows = new Set(rangeSeries.flatMap(s => s.data.map((d: any) => d.x))).size;
+            const h = Math.max(220, Math.min(460, totalRows * 46 + 90));
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'rangeBar', height: h },
+                theme: { mode: 'dark' },
+                colors,
+                plotOptions: {
+                    bar: { horizontal: true, rangeBarGroupRows: true, borderRadius: 6 }
+                },
+                xaxis: { type: 'datetime', labels: { datetimeUTC: false } },
+                legend: { position: 'top' },
+                tooltip: {
+                    x: { format: 'dd MMM HH:mm' }
+                },
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType: 'rangeBar' as const, apexSeries: rangeSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: h };
+        }
+
+        // ------------------------------------------------------------------
+        // F. SCATTER & BUBBLE (Supports Cross-Entity Correlation + Trendline!)
+        // ------------------------------------------------------------------
+        if (chartType === 'scatter' || chartType === 'bubble') {
+            let scatterSeries: any[] = [];
+            let correlationNote = '';
+            let isDatetimeX = false;
+
+            if (chartType === 'scatter' && graph.correlationX && payload?.correlationXPoints && seriesData && seriesData[0]) {
+                const corr = buildCorrelationScatterPoints(payload.correlationXPoints, seriesData[0]);
+                if (corr.points.length > 0) {
+                    scatterSeries.push({ name: graph.series[0]?.label || 'Meetpunten', type: 'scatter', data: corr.points });
+                    if (graph.showTrendline !== false && corr.trendline.length === 2) {
+                        scatterSeries.push({ name: `Trendlijn (r=${corr.r ?? '?'})`, type: 'line', data: corr.trendline });
+                    }
+                    if (corr.r !== null) {
+                        correlationNote = `Pearson r = ${corr.r} (R² = ${corr.r2})`;
+                    }
+                }
+            } else if (isStaticOnly) {
+                scatterSeries = graph.series.map(s => ({
+                    name: s.label,
+                    data: (s.points || []).map((p: any) => {
+                        if (Array.isArray(p)) return p;
+                        if (chartType === 'bubble') return [Number(p.x), Number(p.y), Number(p.z ?? 10)];
+                        return { x: Number(p.x), y: Number(p.y) };
+                    })
+                })).filter(s => s.data.length > 0);
+            } else if (seriesData) {
+                isDatetimeX = true;
+                scatterSeries = graph.series.map((s, idx) => ({
+                    name: s.label,
+                    data: seriesData[idx] || []
+                })).filter(s => s.data.length > 0);
+            }
+
+            if (scatterSeries.length === 0) {
+                return { apexType: chartType, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+
+            const hasMixedTrend = scatterSeries.some(s => s.type === 'line');
+            const effectiveType: ApexChartType = hasMixedTrend ? 'line' : chartType;
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: effectiveType, height: 320 },
+                theme: { mode: 'dark' },
+                colors: hasMixedTrend ? [colors[0], '#f59e0b'] : colors,
+                stroke: hasMixedTrend ? { width: [0, 2.5], dashArray: [0, 5] } : undefined,
+                markers: { size: hasMixedTrend ? [5, 0] : (chartType === 'bubble' ? 0 : 5) },
+                xaxis: {
+                    type: isDatetimeX ? 'datetime' : 'numeric',
+                    title: (graph.xLabel || graph.correlationX?.label) ? { text: graph.xLabel || graph.correlationX?.label } : undefined,
+                    labels: isDatetimeX ? { datetimeUTC: false } : { formatter: (v: string) => Number(v).toFixed(1) }
+                },
+                yaxis: {
+                    title: graph.yLabel ? { text: graph.yLabel } : undefined,
+                    labels: { formatter: (v: number) => formatVal(v) }
+                },
+                legend: { position: 'top' },
+                annotations: buildApexAnnotations(graph, false, Date.now()),
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType: effectiveType, apexSeries: scatterSeries, apexOptions: opts, hasData: true, correlationNote, chartHeight: 320 };
+        }
+
+        // ------------------------------------------------------------------
+        // G. BOXPLOT & CANDLESTICK & RANGEAREA
+        // ------------------------------------------------------------------
+        if (chartType === 'boxPlot') {
+            let boxSeries: any[] = [];
+            if (isStaticOnly) {
+                boxSeries = graph.series.map(s => ({
+                    name: s.label,
+                    type: 'boxPlot',
+                    data: (s.points || []).filter((p: any) => Array.isArray(p?.y) && p.y.length === 5)
+                })).filter(s => s.data.length > 0);
+            } else if (seriesData) {
+                boxSeries = graph.series.map((s, idx) => ({
+                    name: s.label,
+                    type: 'boxPlot',
+                    data: buildDailyBoxPlotData(seriesData[idx] || [])
+                })).filter(s => s.data.length > 0);
+            }
+            if (boxSeries.length === 0) {
+                return { apexType: 'boxPlot' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'boxPlot', height: 320 },
+                theme: { mode: 'dark' },
+                plotOptions: { boxPlot: { colors: { upper: '#6366f1', lower: '#10b981' } } },
+                yaxis: { labels: { formatter: (v: number) => formatVal(v) } },
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType: 'boxPlot' as const, apexSeries: boxSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: 320 };
+        }
+
+        if (chartType === 'candlestick') {
+            let candleSeries: any[] = [];
+            if (isStaticOnly) {
+                candleSeries = graph.series.map(s => ({
+                    name: s.label,
+                    data: (s.points || []).map((p: any) => ({
+                        x: typeof p.x === 'number' ? p.x : (Number.isFinite(Date.parse(String(p.x))) ? Date.parse(String(p.x)) : p.x),
+                        y: Array.isArray(p.y) ? p.y.map(Number) : [Number(p.open), Number(p.high), Number(p.low), Number(p.close)]
+                    })).filter((p: any) => Array.isArray(p.y) && p.y.length === 4 && p.y.every(Number.isFinite))
+                })).filter(s => s.data.length > 0);
+            } else if (seriesData && seriesData[0]?.length > 0) {
+                const bucketMs = periodMs <= 48 * 3600 * 1000 ? 3600 * 1000 : 24 * 3600 * 1000;
+                candleSeries = [{ name: graph.series[0].label, data: buildOHLCFromPoints(seriesData[0], bucketMs) }];
+            }
+            if (candleSeries.length === 0) {
+                return { apexType: 'candlestick' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'candlestick', height: 320 },
+                theme: { mode: 'dark' },
+                xaxis: { type: 'datetime', labels: { datetimeUTC: false } },
+                yaxis: { labels: { formatter: (v: number) => formatVal(v) } },
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType: 'candlestick' as const, apexSeries: candleSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: 320 };
+        }
+
+        if (chartType === 'rangeArea') {
+            let raSeries: any[] = [];
+            if (isStaticOnly) {
+                raSeries = graph.series.map(s => ({
+                    name: s.label,
+                    type: s.series_type === 'line' ? 'line' : 'rangeArea',
+                    data: s.points || []
+                })).filter(s => s.data.length > 0);
+            } else if (seriesData && seriesData[0]?.length > 0) {
+                const { rangePoints, avgPoints } = buildDailyRangeAreaData(seriesData[0]);
+                if (rangePoints.length > 0) {
+                    raSeries = [
+                        { name: `${graph.series[0].label} (Min–Max)`, type: 'rangeArea', data: rangePoints },
+                        { name: `${graph.series[0].label} (Gem.)`, type: 'line', data: avgPoints }
+                    ];
+                }
+            }
+            if (raSeries.length === 0) {
+                return { apexType: 'rangeArea' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 320 };
+            }
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: 'rangeArea', height: 320 },
+                theme: { mode: 'dark' },
+                colors: [colors[0], '#f59e0b'],
+                fill: { opacity: [0.28, 1] },
+                stroke: { curve: 'smooth', width: [1.5, 2.5] },
+                xaxis: { type: isStaticOnly && typeof raSeries[0].data[0]?.x === 'string' ? 'category' : 'datetime', labels: { datetimeUTC: false } },
+                yaxis: { labels: { formatter: (v: number) => formatVal(v) } },
+                legend: { position: 'top' },
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType: 'rangeArea' as const, apexSeries: raSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: 320 };
+        }
+
+        // ------------------------------------------------------------------
+        // H. HORIZONTAL BAR / SNAPSHOT / STATIC CATEGORICAL BAR
+        // ------------------------------------------------------------------
+        const isCategoricalSnapshot = isSnapshotGraph || (
+            isStaticOnly &&
+            (chartType === 'bar' || chartType === 'stacked_bar' || chartType === 'horizontal_bar' || chartType === 'line' || chartType === 'area' || chartType === 'stacked_area' || chartType === 'mixed') &&
+            (Array.isArray(graph.categories) && graph.categories.length > 0 || graph.series.some(s => Array.isArray(s.values)))
+        );
+
+        if (isCategoricalSnapshot || chartType === 'horizontal_bar') {
+            let categories: string[] = Array.isArray(graph.categories) ? [...graph.categories] : [];
+            let catSeries: any[] = [];
+            let distributedColors: string[] = colors;
+
+            if (isSnapshotGraph) {
+                const items = sortAndLimitCategories(extractCategoricalPairs(), graph.sort || 'desc', graph.topN, false);
+                categories = items.map(i => i.label);
+                distributedColors = items.map((i, idx) => i.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length]);
+                if (items.length > 0) {
+                    catSeries = [{ name: graph.yLabel || primaryUnit || 'Waarde', data: items.map(i => i.value) }];
+                }
+            } else if (isStaticOnly) {
+                if (graph.series.length === 1 && (graph.sort === 'asc' || graph.sort === 'desc' || graph.topN)) {
+                    const items = sortAndLimitCategories(extractCategoricalPairs(), graph.sort || 'none', graph.topN, false);
+                    categories = items.map(i => i.label);
+                    distributedColors = items.map((i, idx) => i.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length]);
+                    if (items.length > 0) {
+                        catSeries = [{ name: graph.series[0].label, data: items.map(i => i.value) }];
+                    }
+                } else {
+                    catSeries = graph.series.map((s, idx) => ({
+                        name: s.label,
+                        ...(chartType === 'mixed' ? { type: s.series_type || (idx === 0 ? 'column' : 'line') } : {}),
+                        data: Array.isArray(s.values)
+                            ? s.values.map(Number)
+                            : (Array.isArray(s.points) ? s.points.map((p: any) => Number(p?.y ?? p?.value ?? 0)) : [])
+                    })).filter(s => s.data.length > 0);
+                    if (categories.length === 0 && Array.isArray(graph.series[0]?.points)) {
+                        categories = graph.series[0].points.map((p: any, i: number) => String(p?.x ?? `#${i + 1}`));
+                    }
+                }
+            } else if (seriesData) {
+                // Aggregated horizontal bar from HA history
+                const aggMode = graph.aggregate && graph.aggregate !== 'none' ? graph.aggregate : 'daily';
+                const agg = aggregateTimeSeries(seriesData[0] || [], aggMode, graph.aggFn || 'avg', primaryDecimals);
+                categories = agg.points.map(p =>
+                    typeof p.x === 'number'
+                        ? new Date(p.x).toLocaleDateString('nl-BE', { day: '2-digit', month: 'short' })
+                        : String(p.x)
+                );
+                catSeries = [{ name: graph.series[0]?.label || 'Waarde', data: agg.points.map(p => p.y) }];
+            }
+
+            if (catSeries.length === 0) {
+                return { apexType: 'bar' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 300 };
+            }
+
+            const apexType: 'bar' | 'line' | 'area' =
+                chartType === 'area' || chartType === 'stacked_area' ? 'area'
+                    : chartType === 'line' || chartType === 'mixed' ? 'line'
+                        : 'bar';
+            const isHoriz = chartType === 'horizontal_bar';
+            const isStacked = chartType === 'stacked_bar' || chartType === 'stacked_area' || Boolean(graph.stacked);
+            const h = isHoriz ? Math.max(260, Math.min(520, categories.length * 36 + 80)) : 310;
+
+            const opts: ApexOptions = {
+                chart: { ...baseChart, type: apexType, height: h, stacked: isStacked },
+                theme: { mode: 'dark' },
+                colors: (isHoriz && catSeries.length === 1) ? distributedColors : colors,
+                plotOptions: apexType === 'bar'
+                    ? {
+                        bar: {
+                            horizontal: isHoriz,
+                            distributed: isHoriz && catSeries.length === 1,
+                            borderRadius: 6,
+                            columnWidth: '62%'
+                        }
+                    }
+                    : undefined,
+                stroke: apexType === 'bar' ? { width: 0 } : { curve: 'smooth', width: 2.4 },
+                fill: apexType === 'area' ? { type: 'gradient', gradient: { opacityFrom: 0.45, opacityTo: 0.05 } } : undefined,
+                dataLabels: {
+                    enabled: Boolean(graph.showDataLabels || (isHoriz && categories.length <= 12)),
+                    formatter: (v: number) => formatVal(v),
+                    style: { fontSize: '11px', colors: ['#f8fafc'] }
+                },
+                xaxis: {
+                    categories,
+                    title: graph.xLabel ? { text: graph.xLabel } : undefined
+                },
+                yaxis: {
+                    title: graph.yLabel ? { text: graph.yLabel } : undefined,
+                    labels: { formatter: (v: number) => isHoriz ? String(v) : formatVal(v) }
+                },
+                annotations: buildApexAnnotations(graph, false, Date.now()),
+                legend: { position: 'top', show: !(isHoriz && catSeries.length === 1) },
+                tooltip: { y: { formatter: (v: number) => formatVal(v) } },
+                grid: { borderColor: 'var(--border)' }
+            };
+            return { apexType, apexSeries: catSeries, apexOptions: opts, hasData: true, correlationNote: '', chartHeight: h };
+        }
+
+        // ------------------------------------------------------------------
+        // I. STANDARD / AGGREGATED TIME-SERIES: line, area, stacked_area, stepline, bar, stacked_bar, mixed
+        // ------------------------------------------------------------------
+        if (!seriesData) {
+            return { apexType: 'line' as const, apexSeries: [], apexOptions: {}, hasData: false, correlationNote: '', chartHeight: 300 };
+        }
+
+        const isStacked = chartType === 'stacked_area' || chartType === 'stacked_bar' || Boolean(graph.stacked);
+        const apexType: 'line' | 'area' | 'bar' =
+            chartType === 'area' || chartType === 'stacked_area' ? 'area'
+                : chartType === 'bar' || chartType === 'stacked_bar' ? 'bar'
+                    : 'line';
+
+        let isCategoricalAgg = false;
+        let aggCategories: string[] | undefined;
+
+        const builtSeries: any[] = graph.series.map((s, idx) => {
+            let pts: GraphPoint[] = seriesData[idx] || [];
+            if (s.moving_average && s.moving_average >= 2) {
+                pts = applyMovingAverage(pts, s.moving_average);
+            }
+            if (s.cumulative) {
+                pts = applyCumulativeSum(pts);
+            }
+
+            let finalData: any[] = pts;
+            if (graph.aggregate && graph.aggregate !== 'none') {
+                const agg = aggregateTimeSeries(pts, graph.aggregate, graph.aggFn || 'avg', s.decimals);
+                finalData = agg.points;
+                if (agg.isCategorical) {
+                    isCategoricalAgg = true;
+                    if (!aggCategories && agg.categories) aggCategories = agg.categories;
+                }
+            }
+
+            const entry: any = { name: s.label, data: finalData };
+            if (chartType === 'mixed') {
+                entry.type = s.series_type === 'bar' ? 'column' : (s.series_type || (idx === 0 ? 'column' : 'line'));
+            }
+            return entry;
+        });
+
+        // Optional linear regression trendline overlay on primary time-series
+        let trendAdded = false;
+        if (graph.showTrendline && !isCategoricalAgg && seriesData[0] && seriesData[0].length >= 2) {
+            const reg = computeLinearRegression(seriesData[0]);
+            if (reg) {
+                builtSeries.push({
+                    name: `Trendlijn`,
+                    ...(chartType === 'mixed' ? { type: 'line' } : {}),
+                    data: reg.linePoints
+                });
+                trendAdded = true;
             }
         }
-        return {
-            hasData: found,
-            minDataX: found ? minX : undefined,
-            maxDataX: found ? maxX : undefined
-        };
-    }, [series]);
 
-    const apexType: 'line' | 'bar' = graph.chartType === 'bar' ? 'bar' : 'line';
+        let hasData = false;
+        let minDataX = Infinity;
+        let maxDataX = -Infinity;
+        for (const s of builtSeries) {
+            for (const pt of s.data) {
+                hasData = true;
+                if (typeof pt.x === 'number') {
+                    if (pt.x < minDataX) minDataX = pt.x;
+                    if (pt.x > maxDataX) maxDataX = pt.x;
+                }
+            }
+        }
 
-    // Build ApexCharts options
-    const options = useMemo<ApexOptions>(() => {
         const hasRightAxis = graph.series.some(s => s.yAxis === 'right');
         const now = Date.now();
-        const hasFuturePoints = typeof maxDataX === 'number' && maxDataX > now + 60_000;
-        const useDataRange = isAttributeGraph || hasFuturePoints;
+        const hasFuturePoints = Number.isFinite(maxDataX) && maxDataX > now + 60_000;
+        const useDataRange = isAttributeGraph || hasFuturePoints || isStaticOnly || Boolean(graph.aggregate && graph.aggregate !== 'none');
 
-        const minTime = useDataRange && typeof minDataX === 'number'
-            ? minDataX
-            : now - resolvePeriodMs(graph.period);
-        const maxTime = useDataRange && typeof maxDataX === 'number'
-            ? maxDataX
-            : now;
+        const minTime = useDataRange && Number.isFinite(minDataX) ? minDataX : now - periodMs;
+        const maxTime = useDataRange && Number.isFinite(maxDataX) ? maxDataX : now;
 
-        const showNowMarker = (graph.showNowLine !== false) &&
+        const showNowMarker = !isCategoricalAgg &&
+            (graph.showNowLine !== false) &&
             useDataRange &&
-            typeof minDataX === 'number' &&
-            typeof maxDataX === 'number' &&
+            Number.isFinite(minDataX) &&
+            Number.isFinite(maxDataX) &&
             now >= minDataX &&
             now <= maxDataX;
 
-        const primaryUnit = graph.series.find(s => s.unit)?.unit;
-        const primaryDecimals = graph.series.find(s => typeof s.decimals === 'number')?.decimals;
-
-        const formatAxisValue = (val: number, unit?: string, decimals?: number) => {
-            if (!Number.isFinite(val)) return '';
-            const formatted = typeof decimals === 'number'
-                ? val.toFixed(decimals)
-                : Number(val.toFixed(1)).toString();
-            return unit ? `${formatted} ${unit}` : formatted;
-        };
-
-        // SOTA Dual Y-Axis support for 2, 3, 4+ series (e.g. Indoor+Outdoor °C on left, Indoor+Outdoor % on right)
         let yaxisConfig: ApexOptions['yaxis'];
         if (hasRightAxis) {
             const leftSeries = graph.series.filter(s => s.yAxis !== 'right');
@@ -392,9 +1130,9 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
 
             let shownLeft = false;
             let shownRight = false;
-
-            yaxisConfig = graph.series.map(s => {
-                const isRight = s.yAxis === 'right';
+            yaxisConfig = builtSeries.map((_, idx) => {
+                const s = graph.series[idx];
+                const isRight = s?.yAxis === 'right';
                 if (isRight) {
                     const showAxis = !shownRight;
                     shownRight = true;
@@ -403,111 +1141,85 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
                         opposite: true,
                         show: showAxis,
                         title: showAxis ? { text: rightUnit || 'Rechts' } : undefined,
-                        labels: {
-                            formatter: (v: number) => formatAxisValue(v, rightUnit, rightDec)
-                        }
+                        labels: { formatter: (v: number) => formatVal(v, rightUnit, rightDec) }
                     };
                 }
                 const showAxis = !shownLeft;
                 shownLeft = true;
                 return {
-                    seriesName: firstLeft?.label || s.label,
+                    seriesName: firstLeft?.label || s?.label || builtSeries[0]?.name,
                     opposite: false,
                     show: showAxis,
                     title: showAxis ? { text: leftUnit || 'Links' } : undefined,
-                    labels: {
-                        formatter: (v: number) => formatAxisValue(v, leftUnit, leftDec)
-                    }
+                    labels: { formatter: (v: number) => formatVal(v, leftUnit, leftDec) }
                 };
             });
         } else {
             yaxisConfig = {
-                labels: {
-                    formatter: (val: number) => formatAxisValue(val, primaryUnit, primaryDecimals)
-                }
+                title: graph.yLabel ? { text: graph.yLabel } : undefined,
+                labels: { formatter: (val: number) => formatVal(val) }
             };
         }
 
-        const hasBothIndoorAndWeather =
-            hasWeatherSeries && graph.series.some(s => s.source !== 'weather');
+        const hasBothIndoorAndWeather = hasWeatherSeries && graph.series.some(s => s.source !== 'weather');
+        const seriesColors = trendAdded ? [...colors, '#f59e0b'] : colors;
+        const dashArr = trendAdded
+            ? [...graph.series.map(s => (hasBothIndoorAndWeather && s.source === 'weather' ? 6 : 0)), 6]
+            : (hasBothIndoorAndWeather ? graph.series.map(s => (s.source === 'weather' ? 6 : 0)) : 0);
 
-        return {
-            chart: {
-                type: apexType,
-                height: 300,
-                background: 'transparent',
-                toolbar: { show: true, tools: { download: false, zoom: false, selection: false, zoomin: true, zoomout: true, pan: false, reset: true } },
-                zoom: { enabled: false },
-                animations: { enabled: false }
-            },
+        const opts: ApexOptions = {
+            chart: { ...baseChart, type: apexType, height: 300, stacked: isStacked },
             theme: { mode: 'dark' },
             stroke: {
-                curve: graph.chartType === 'stepline' ? 'stepline' : (isHighRes ? 'straight' : 'smooth'),
-                width: apexType === 'bar' ? 0 : (isHighRes ? 1.8 : 2.2),
-                // Dashed lines for outdoor weather when overlaid with solid indoor HA sensors -> instant visual clarity!
-                dashArray: hasBothIndoorAndWeather
-                    ? graph.series.map(s => (s.source === 'weather' ? 6 : 0))
-                    : 0
+                curve: chartType === 'stepline' ? 'stepline' : (isHighRes ? 'straight' : 'smooth'),
+                width: apexType === 'bar' ? 0 : (isHighRes ? 1.8 : 2.3),
+                dashArray: dashArr
             },
-            dataLabels: { enabled: false },
-            xaxis: {
-                type: 'datetime',
-                labels: {
-                    datetimeUTC: false,
-                    ...(isHighRes ? { format: 'HH:mm:ss' } : {})
-                },
-                min: minTime,
-                max: maxTime,
-                tooltip: { enabled: false }
-            },
-            yaxis: yaxisConfig,
-            annotations: showNowMarker
-                ? {
-                    xaxis: [
-                        {
-                            x: now,
-                            borderColor: '#f59e0b',
-                            strokeDashArray: 4,
-                            label: {
-                                text: 'Nu',
-                                orientation: 'horizontal',
-                                style: {
-                                    color: '#111827',
-                                    background: '#f59e0b',
-                                    fontSize: '11px',
-                                    fontWeight: 700
-                                }
-                            }
-                        }
-                    ]
-                }
+            fill: apexType === 'area'
+                ? { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.45, opacityTo: 0.06, stops: [0, 95, 100] } }
                 : undefined,
+            plotOptions: apexType === 'bar' || chartType === 'mixed'
+                ? { bar: { borderRadius: 4, columnWidth: '62%' } }
+                : undefined,
+            dataLabels: { enabled: Boolean(graph.showDataLabels) },
+            xaxis: isCategoricalAgg
+                ? { type: 'category', categories: aggCategories, title: graph.xLabel ? { text: graph.xLabel } : undefined }
+                : {
+                    type: 'datetime',
+                    title: graph.xLabel ? { text: graph.xLabel } : undefined,
+                    labels: { datetimeUTC: false, ...(isHighRes ? { format: 'HH:mm:ss' } : {}) },
+                    min: minTime,
+                    max: maxTime,
+                    tooltip: { enabled: false }
+                },
+            yaxis: yaxisConfig,
+            annotations: buildApexAnnotations(graph, showNowMarker, now),
             tooltip: {
-                x: { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' },
+                x: isCategoricalAgg ? undefined : { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' },
                 y: {
-                    formatter: (val: number, opts?: { seriesIndex?: number }) => {
+                    formatter: (val: number, optsCtx?: { seriesIndex?: number }) => {
                         if (!Number.isFinite(val)) return '-';
-                        const sCfg = typeof opts?.seriesIndex === 'number' ? graph.series[opts.seriesIndex] : undefined;
-                        const dec = typeof sCfg?.decimals === 'number' ? sCfg.decimals : primaryDecimals;
-                        const unit = sCfg?.unit || primaryUnit || '';
-                        const numText = typeof dec === 'number' ? val.toFixed(dec) : Number(val.toFixed(4)).toString();
-                        return unit ? `${numText} ${unit}` : numText;
+                        const sCfg = typeof optsCtx?.seriesIndex === 'number' ? graph.series[optsCtx.seriesIndex] : undefined;
+                        return formatVal(val, sCfg?.unit ?? primaryUnit, sCfg?.decimals ?? primaryDecimals);
                     }
                 }
             },
             legend: { position: 'top' },
-            colors: graph.series.map((s, i) => s.color || defaultColors[i % defaultColors.length]),
+            colors: seriesColors,
             grid: { borderColor: 'var(--border)' }
         };
-    }, [graph, apexType, isAttributeGraph, hasWeatherSeries, isHighRes, minDataX, maxDataX]);
 
-    const isWidget = graph.chartType === 'widget' && Boolean(graph.widgetHtml);
-    const isGauge = graph.chartType === 'gauge';
+        return { apexType, apexSeries: builtSeries, apexOptions: opts, hasData, correlationNote: '', chartHeight: 300 };
+    }, [graph, chartType, isWidget, isGauge, isStaticOnly, isSnapshotGraph, isAttributeGraph, hasWeatherSeries, isHighRes, periodMs, seriesData, payload, entityStates, formatVal, primaryUnit, primaryDecimals]);
+
+    const typeMeta = getChartTypeDisplayLabel(chartType);
     const subtitleBadges = [
-        isWidget ? '✨ Live Custom Widget' : isGauge ? '🎯 Live Teller' : (isAttributeGraph ? 'Live' : graph.period),
-        (isWidget || isGauge || isHighRes) ? '⚡ Live 1s' : null,
+        `${typeMeta.icon} ${typeMeta.label}`,
+        !isWidget && !isGauge && !isStaticOnly && !isSnapshotGraph ? (isAttributeGraph ? 'Live' : graph.period) : null,
+        (isWidget && (graph.series || []).some(s => s.entity_id)) || isGauge || isHighRes || isSnapshotGraph ? '⚡ Live' : null,
         hasWeatherSeries ? 'Lokaal Weer' : null,
-        !isWidget && !isGauge ? `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}` : null,
+        graph.aggregate && graph.aggregate !== 'none' ? `Aggregatie: ${graph.aggregate}` : null,
+        computedChart.correlationNote || null,
         hasFormula ? 'Formule' : null
     ].filter(Boolean).join(' • ');
 
@@ -523,12 +1235,11 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
                 overflow: 'hidden'
             }}
         >
-            {/* Graph Header */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '8px' }}>
                 <div style={{ minWidth: 0 }}>
-                    <h3 style={{ margin: 0, fontSize: '1.1rem', overflowWrap: 'break-word' }}>{graph.title}</h3>
-                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
-                        {subtitleBadges}
+                    <h3 style={{ margin: 0, fontSize: '1.08rem', overflowWrap: 'break-word' }}>{graph.title}</h3>
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.78rem' }}>
+                        {graph.subtitle ? `${graph.subtitle} • ` : ''}{subtitleBadges}
                     </span>
                 </div>
                 <button
@@ -564,7 +1275,6 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
                 </div>
             )}
 
-            {/* Chart / Gauge / Sandboxed Live Widget */}
             {isWidget ? (
                 <ChartErrorBoundary>
                     <SandboxedLiveWidgetView graph={graph} entityStates={entityStates} />
@@ -579,41 +1289,33 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
                 </ChartErrorBoundary>
             ) : loading ? (
                 <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <span>Loading...</span>
+                    <span>Laden...</span>
                 </div>
             ) : error ? (
                 <div style={{
-                    minHeight: 240,
-                    padding: '16px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    textAlign: 'center',
-                    color: 'var(--text-secondary)',
-                    maxWidth: '100%',
-                    overflowWrap: 'anywhere',
-                    wordBreak: 'break-word'
+                    minHeight: 240, padding: '16px', display: 'flex', flexDirection: 'column',
+                    alignItems: 'center', justifyContent: 'center', textAlign: 'center',
+                    color: 'var(--text-secondary)', maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word'
                 }}>
                     <span style={{ fontSize: '2rem', marginBottom: '8px' }}>📉</span>
                     <span style={{ maxWidth: '100%', lineHeight: 1.45, fontSize: '0.9rem' }}>{error}</span>
                     <span style={{ fontSize: '0.8rem', marginTop: '8px', opacity: 0.8 }}>
-                        Vraag Butler om de exacte sensor-ID&apos;s uit Home Assistant te controleren
+                        Vraag Butler om de databron of periode aan te passen
                     </span>
                 </div>
-            ) : !hasData ? (
+            ) : !computedChart.hasData ? (
                 <div style={{ height: 300, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', textAlign: 'center', padding: '16px' }}>
                     <span style={{ fontSize: '2rem', marginBottom: '8px' }}>📊</span>
-                    <span>Geen datapunten gevonden voor deze periode</span>
+                    <span>Geen datapunten gevonden voor deze grafiek</span>
                 </div>
             ) : (
                 <ChartErrorBoundary>
                     <Chart
-                        key={`${graph.id}-${apexType}-${seriesData ? 'loaded' : 'loading'}`}
-                        options={options}
-                        series={series}
-                        type={apexType}
-                        height={300}
+                        key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
+                        options={computedChart.apexOptions}
+                        series={computedChart.apexSeries}
+                        type={computedChart.apexType as ApexChartType}
+                        height={computedChart.chartHeight}
                     />
                 </ChartErrorBoundary>
             )}
@@ -621,12 +1323,14 @@ const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loadi
     );
 });
 
-// Main Component
+// ============================================================================
+// Main Graphs Page Component
+// ============================================================================
 export function Graphs({ onBack }: GraphsProps) {
     const { activeConnection, entityStates, haWebSocket } = useApp();
     const [graphs, setGraphs] = useState<GraphConfig[]>(() => {
         try {
-            const stored = localStorage.getItem(STORAGE_KEY);
+            const stored = localStorage.getItem(GRAPHS_STORAGE_KEY);
             const parsed = stored ? JSON.parse(stored) : [];
             return Array.isArray(parsed) ? parsed : [];
         } catch (e) {
@@ -634,13 +1338,13 @@ export function Graphs({ onBack }: GraphsProps) {
             return [];
         }
     });
-    const [chartData, setChartData] = useState<Record<string, GraphPoint[][]>>({});
+    const [chartPayloads, setChartPayloads] = useState<Record<string, LoadedGraphPayload>>({});
     const [loading, setLoading] = useState<Record<string, boolean>>({});
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [warnings, setWarnings] = useState<Record<string, string>>({});
     const [refreshNonce, setRefreshNonce] = useState(0);
 
-    // Stay in sync when a graph is created while Graphs view is already open, and scroll smoothly to it!
+    // Stay in sync when Butler creates, updates, or deletes graphs while Graphs view is open
     useEffect(() => {
         const handleExternalUpdate = (e: Event) => {
             const detail = (e as CustomEvent).detail;
@@ -663,21 +1367,52 @@ export function Graphs({ onBack }: GraphsProps) {
         return () => window.removeEventListener('butler-graphs-updated', handleExternalUpdate);
     }, []);
 
-    // Save graphs to localStorage when they change
     useEffect(() => {
         try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(graphs));
+            localStorage.setItem(GRAPHS_STORAGE_KEY, JSON.stringify(graphs));
         } catch { }
     }, [graphs]);
 
-    // Fetch live HA history/attribute time-series AND/OR local Open-Meteo weather series + evaluate any AI formulas
+    // Fetch data for ALL 7 data sources (history, statistics, attribute, weather, snapshot, state_timeline, static)
     const fetchGraphData = useCallback(async (graph: GraphConfig, signal?: AbortSignal) => {
-        if (graph.chartType === 'widget') {
+        const cType = normalizeChartType(graph.chartType);
+        if (cType === 'widget') {
             setLoading(prev => ({ ...prev, [graph.id]: false }));
             return;
         }
-        const hasHASeries = graph.series.some(s => s.source !== 'weather');
-        if (hasHASeries && !activeConnection) return;
+
+        const needsNetworkFetch = graph.series.some(s =>
+            s.source !== 'static' && s.source !== 'snapshot'
+        ) || Boolean(graph.correlationX);
+
+        if (!needsNetworkFetch) {
+            // Pure static or live snapshot graph — zero network fetch needed!
+            const staticPoints: GraphPoint[][] = graph.series.map(s => {
+                if (s.source === 'static' && Array.isArray(s.points)) {
+                    return s.points
+                        .map((p: any) => ({
+                            x: typeof p.x === 'number' ? p.x : Date.parse(String(p.x)),
+                            y: Number(p.y)
+                        }))
+                        .filter((p: GraphPoint) => Number.isFinite(p.x) && Number.isFinite(p.y));
+                }
+                return [];
+            });
+            setChartPayloads(prev => ({ ...prev, [graph.id]: { seriesPoints: staticPoints } }));
+            setLoading(prev => ({ ...prev, [graph.id]: false }));
+            setErrors(prev => ({ ...prev, [graph.id]: '' }));
+            return;
+        }
+
+        const hasHASeries = graph.series.some(s =>
+            s.source !== 'weather' && s.source !== 'static' && s.source !== 'snapshot'
+        ) || (graph.correlationX?.source === 'history');
+
+        if (hasHASeries && !activeConnection) {
+            setLoading(prev => ({ ...prev, [graph.id]: false }));
+            setErrors(prev => ({ ...prev, [graph.id]: 'Geen actieve Home Assistant verbinding.' }));
+            return;
+        }
 
         setLoading(prev => ({ ...prev, [graph.id]: true }));
         setErrors(prev => ({ ...prev, [graph.id]: '' }));
@@ -691,25 +1426,32 @@ export function Graphs({ onBack }: GraphsProps) {
             const hasKnownEntityMap = entityStates && Object.keys(entityStates).length > 0;
             const fallbackCoords = resolveHomeOrUserCoordinates(entityStates, null);
 
-            // Deduplicate HA fetches when multiple series share the same entity_id (e.g. raw + formula)
             const liveStatePromises = new Map<string, Promise<{ stateObj: any | null; httpStatus?: number; error?: string }>>();
-            const historyPromises = new Map<string, Promise<{ points: GraphPoint[]; httpStatus?: number; error?: string }>>();
+            const historyPromises = new Map<string, Promise<{ points: GraphPoint[]; rawHistory?: any[]; httpStatus?: number; error?: string }>>();
 
-            // Batch Open-Meteo weather series sharing the same coordinates & forecast mode into ONE single HTTP request!
+            // Batch Open-Meteo weather series (including optional correlationX weather metric)
             const weatherBuckets = new Map<string, { lat: number; lon: number; includeForecast: boolean; metrics: Set<WeatherGraphMetric> }>();
-            for (const s of graph.series) {
-                if (s.source !== 'weather') continue;
-                const metric = normalizeWeatherMetric(s.weather_metric || s.entity_id.split('.').pop());
-                if (!metric) continue;
-                const lat = typeof s.latitude === 'number' && Number.isFinite(s.latitude) ? s.latitude : fallbackCoords.lat;
-                const lon = typeof s.longitude === 'number' && Number.isFinite(s.longitude) ? s.longitude : fallbackCoords.lon;
-                const incFc = Boolean(s.include_forecast);
-                const key = `${lat.toFixed(3)},${lon.toFixed(3)},${incFc ? 1 : 0}`;
+            const addWeatherBucket = (metric: WeatherGraphMetric, lat?: number, lon?: number, incFc = false) => {
+                const rLat = typeof lat === 'number' && Number.isFinite(lat) ? lat : fallbackCoords.lat;
+                const rLon = typeof lon === 'number' && Number.isFinite(lon) ? lon : fallbackCoords.lon;
+                const key = `${rLat.toFixed(3)},${rLon.toFixed(3)},${incFc ? 1 : 0}`;
                 if (!weatherBuckets.has(key)) {
-                    weatherBuckets.set(key, { lat, lon, includeForecast: incFc, metrics: new Set() });
+                    weatherBuckets.set(key, { lat: rLat, lon: rLon, includeForecast: incFc, metrics: new Set() });
                 }
                 weatherBuckets.get(key)!.metrics.add(metric);
+                return key;
+            };
+
+            for (const s of graph.series) {
+                if (s.source !== 'weather') continue;
+                const metric = normalizeWeatherMetric(s.weather_metric || (s.entity_id || '').split('.').pop());
+                if (metric) addWeatherBucket(metric, s.latitude, s.longitude, Boolean(s.include_forecast));
             }
+            if (graph.correlationX?.source === 'weather' && graph.correlationX.weather_metric) {
+                const cm = normalizeWeatherMetric(graph.correlationX.weather_metric);
+                if (cm) addWeatherBucket(cm);
+            }
+
             const weatherBatchPromises = new Map<string, Promise<{ seriesByMetric: Partial<Record<WeatherGraphMetric, GraphPoint[]>>; error?: string }>>();
             for (const [key, bucket] of weatherBuckets.entries()) {
                 weatherBatchPromises.set(
@@ -730,24 +1472,13 @@ export function Graphs({ onBack }: GraphsProps) {
                     liveStatePromises.set(entityId, (async () => {
                         try {
                             const url = buildHAUrl(`/api/states/${encodeURIComponent(entityId)}`, activeConnection!.api_url);
-                            const res = await fetchWithTimeout(url, {
-                                headers: { Authorization: `Bearer ${token}` }
-                            }, 15000);
-                            if (res.ok) {
-                                const stateObj = await res.json();
-                                return { stateObj };
-                            }
-                            if (res.status === 404) {
-                                return { stateObj: null, httpStatus: 404 };
-                            }
-                            if (entityStates?.[entityId]) {
-                                return { stateObj: entityStates[entityId] };
-                            }
+                            const res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${token}` } }, 15000);
+                            if (res.ok) return { stateObj: await res.json() };
+                            if (res.status === 404) return { stateObj: null, httpStatus: 404 };
+                            if (entityStates?.[entityId]) return { stateObj: entityStates[entityId] };
                             return { stateObj: null, httpStatus: res.status };
                         } catch (e: any) {
-                            if (entityStates?.[entityId]) {
-                                return { stateObj: entityStates[entityId] };
-                            }
+                            if (entityStates?.[entityId]) return { stateObj: entityStates[entityId] };
                             return { stateObj: null, error: e?.message || 'netwerkfout' };
                         }
                     })());
@@ -758,17 +1489,29 @@ export function Graphs({ onBack }: GraphsProps) {
             const isHighRes = Boolean(graph.highResolution || periodMs <= 30 * 60 * 1000);
             const historyTimeoutMs = periodMs >= 12 * 3600 * 1000 ? 35000 : 20000;
 
-            const fetchRecorderStatisticsFallback = async (entityId: string): Promise<GraphPoint[]> => {
+            const fetchRecorderStatistics = async (
+                entityId: string,
+                explicitPeriod?: '5minute' | 'hour' | 'day' | 'week' | 'month',
+                explicitStatType?: 'mean' | 'min' | 'max' | 'sum' | 'state' | 'change'
+            ): Promise<GraphPoint[]> => {
                 if (!haWebSocket || typeof haWebSocket.sendMessage !== 'function') return [];
                 try {
-                    const statPeriod = periodMs <= 48 * 3600 * 1000 ? '5minute' : 'hour';
+                    const statPeriod = explicitPeriod || (
+                        periodMs <= 48 * 3600 * 1000 ? '5minute'
+                            : periodMs <= 14 * 24 * 3600 * 1000 ? 'hour'
+                                : periodMs <= 120 * 24 * 3600 * 1000 ? 'day'
+                                    : 'month'
+                    );
+                    const typesToFetch = explicitStatType
+                        ? Array.from(new Set([explicitStatType, 'mean', 'state', 'sum', 'change']))
+                        : ['mean', 'state', 'change', 'sum'];
                     const res: any = await haWebSocket.sendMessage({
                         type: 'recorder/statistics_during_period',
                         start_time: startTime.toISOString(),
                         end_time: now.toISOString(),
                         statistic_ids: [entityId],
                         period: statPeriod,
-                        types: ['mean', 'state']
+                        types: typesToFetch
                     });
                     const rows: any[] = Array.isArray(res?.[entityId]) ? res[entityId] : [];
                     return rows
@@ -777,9 +1520,9 @@ export function Graphs({ onBack }: GraphsProps) {
                             const ts = typeof rawStart === 'number'
                                 ? (rawStart > 1e12 ? rawStart : rawStart * 1000)
                                 : new Date(rawStart).getTime();
-                            const val = typeof row?.mean === 'number'
-                                ? row.mean
-                                : (typeof row?.state === 'number' ? row.state : Number(row?.mean ?? row?.state));
+                            const preferred = explicitStatType ? row?.[explicitStatType] : undefined;
+                            const fallback = row?.mean ?? row?.change ?? row?.state ?? row?.sum;
+                            const val = typeof preferred === 'number' ? preferred : Number(preferred ?? fallback);
                             return { x: ts, y: val };
                         })
                         .filter((pt: GraphPoint) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
@@ -788,20 +1531,18 @@ export function Graphs({ onBack }: GraphsProps) {
                 }
             };
 
-            const getHistoryPoints = (entityId: string) => {
-                if (!historyPromises.has(entityId)) {
-                    historyPromises.set(entityId, (async () => {
+            const getHistoryPoints = (entityId: string, needRaw = false) => {
+                const key = `${entityId}:${needRaw ? 1 : 0}`;
+                if (!historyPromises.has(key)) {
+                    historyPromises.set(key, (async () => {
                         try {
                             const historyPath = `/api/history/period/${encodeURIComponent(startTime.toISOString())}`;
                             const url = `${buildHAUrl(historyPath, activeConnection!.api_url)}?filter_entity_id=${encodeURIComponent(entityId)}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response=1&no_attributes=1`;
 
-                            const res = await fetchWithTimeout(url, {
-                                headers: { Authorization: `Bearer ${token}` }
-                            }, historyTimeoutMs);
-
+                            const res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${token}` } }, historyTimeoutMs);
                             if (!res.ok) {
-                                if (periodMs >= 6 * 3600 * 1000) {
-                                    const statPts = await fetchRecorderStatisticsFallback(entityId);
+                                if (!needRaw && periodMs >= 6 * 3600 * 1000) {
+                                    const statPts = await fetchRecorderStatistics(entityId);
                                     if (statPts.length > 0) return { points: statPts };
                                 }
                                 return { points: [], httpStatus: res.status };
@@ -809,6 +1550,9 @@ export function Graphs({ onBack }: GraphsProps) {
 
                             const data = await res.json();
                             const history = Array.isArray(data?.[0]) ? data[0] : [];
+                            if (needRaw) {
+                                return { points: [], rawHistory: history };
+                            }
 
                             let points: GraphPoint[] = history
                                 .filter((p: any) => {
@@ -824,53 +1568,102 @@ export function Graphs({ onBack }: GraphsProps) {
                                 }));
 
                             if (points.length === 0 && periodMs >= 6 * 3600 * 1000) {
-                                points = await fetchRecorderStatisticsFallback(entityId);
+                                points = await fetchRecorderStatistics(entityId);
                             }
 
-                            // Keep 100% full 1-second resolution on short high-res graphs (up to 1500 pts);
-                            // apply LTTB downsampling on long windows (e.g. 86,400 P1 points over 24h -> 480 razor-sharp pts!)
-                            const maxPts = isHighRes ? 1500 : 480;
+                            const keepFullForAgg = Boolean(graph.aggregate && graph.aggregate !== 'none') || cType === 'heatmap' || cType === 'boxPlot' || cType === 'rangeArea';
+                            const maxPts = isHighRes ? 1500 : (keepFullForAgg ? 3500 : 480);
                             if (points.length > maxPts) {
                                 points = downsampleLTTB(points, maxPts);
                             }
 
                             return { points };
                         } catch (e: any) {
-                            if (periodMs >= 6 * 3600 * 1000) {
-                                const statPts = await fetchRecorderStatisticsFallback(entityId);
+                            if (!needRaw && periodMs >= 6 * 3600 * 1000) {
+                                const statPts = await fetchRecorderStatistics(entityId);
                                 if (statPts.length > 0) return { points: statPts };
                             }
                             return { points: [], error: e?.message || 'netwerkfout' };
                         }
                     })());
                 }
-                return historyPromises.get(entityId)!;
+                return historyPromises.get(key)!;
             };
 
             const allSeriesPoints: GraphPoint[][] = new Array(graph.series.length).fill([]);
+            const timelineIntervals: Array<{ name: string; color?: string; data: Array<{ x: string; y: [number, number] }> }> = [];
+            let correlationXPoints: GraphPoint[] | undefined;
+
             let hasAnyData = false;
             const missingEntities: string[] = [];
             const formulaErrors: string[] = [];
             const networkFailedEntities: string[] = [];
             let lastFetchError = '';
 
+            // Optional correlationX fetch
+            if (graph.correlationX) {
+                if (graph.correlationX.source === 'weather' && graph.correlationX.weather_metric) {
+                    const m = normalizeWeatherMetric(graph.correlationX.weather_metric);
+                    if (m) {
+                        const key = `${fallbackCoords.lat.toFixed(3)},${fallbackCoords.lon.toFixed(3)},0`;
+                        const res = await weatherBatchPromises.get(key);
+                        correlationXPoints = res?.seriesByMetric?.[m] || [];
+                    }
+                } else if (graph.correlationX.entity_id) {
+                    const res = await getHistoryPoints(graph.correlationX.entity_id);
+                    correlationXPoints = res.points;
+                }
+            }
+
             await Promise.all(graph.series.map(async (s, idx) => {
                 if (signal?.aborted) return;
                 try {
+                    if (s.source === 'static') {
+                        const pts: GraphPoint[] = Array.isArray(s.points)
+                            ? s.points
+                                .map((p: any) => ({ x: typeof p.x === 'number' ? p.x : Date.parse(String(p.x)), y: Number(p.y) }))
+                                .filter((p: GraphPoint) => Number.isFinite(p.x) && Number.isFinite(p.y))
+                            : [];
+                        allSeriesPoints[idx] = pts;
+                        if (pts.length > 0 || (Array.isArray(s.values) && s.values.length > 0)) hasAnyData = true;
+                        return;
+                    }
+
+                    if (s.source === 'snapshot') {
+                        allSeriesPoints[idx] = [];
+                        if (s.entity_id && entityStates?.[s.entity_id]) hasAnyData = true;
+                        return;
+                    }
+
+                    if (s.source === 'state_timeline' && s.entity_id) {
+                        const { rawHistory, httpStatus, error: fetchErr } = await getHistoryPoints(s.entity_id, true);
+                        if (signal?.aborted) return;
+                        if (httpStatus || fetchErr) {
+                            lastFetchError = fetchErr || `HTTP ${httpStatus}`;
+                            networkFailedEntities.push(s.entity_id);
+                            return;
+                        }
+                        const ivs = extractStateTimelineIntervals(rawHistory || [], s.label || s.entity_id, now.getTime(), s.active_states);
+                        if (ivs.length > 0) {
+                            hasAnyData = true;
+                            timelineIntervals.push({ name: s.label || s.entity_id, color: s.color, data: ivs });
+                        }
+                        return;
+                    }
+
                     let rawPoints: GraphPoint[] = [];
 
                     if (s.source === 'weather') {
-                        const metric = normalizeWeatherMetric(s.weather_metric || s.entity_id.split('.').pop());
+                        const metric = normalizeWeatherMetric(s.weather_metric || (s.entity_id || '').split('.').pop());
                         if (!metric) {
-                            networkFailedEntities.push(s.label || s.entity_id);
+                            networkFailedEntities.push(s.label || s.entity_id || 'weer');
                             lastFetchError = `Onbekende weermetiek: ${s.weather_metric || s.entity_id}`;
                             allSeriesPoints[idx] = [];
                             return;
                         }
                         const lat = typeof s.latitude === 'number' && Number.isFinite(s.latitude) ? s.latitude : fallbackCoords.lat;
                         const lon = typeof s.longitude === 'number' && Number.isFinite(s.longitude) ? s.longitude : fallbackCoords.lon;
-                        const incFc = Boolean(s.include_forecast);
-                        const key = `${lat.toFixed(3)},${lon.toFixed(3)},${incFc ? 1 : 0}`;
+                        const key = `${lat.toFixed(3)},${lon.toFixed(3)},${s.include_forecast ? 1 : 0}`;
                         const res = await weatherBatchPromises.get(key);
                         if (signal?.aborted) return;
                         if (res?.error) {
@@ -880,13 +1673,17 @@ export function Graphs({ onBack }: GraphsProps) {
                             return;
                         }
                         rawPoints = res?.seriesByMetric?.[metric] || [];
-                    } else {
+                    } else if (s.source === 'statistics' && s.entity_id) {
+                        rawPoints = await fetchRecorderStatistics(s.entity_id, s.stat_period, s.stat_type);
+                        if (rawPoints.length === 0) {
+                            const fallback = await getHistoryPoints(s.entity_id);
+                            rawPoints = fallback.points;
+                        }
+                    } else if (s.entity_id) {
                         const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
-
                         if (s.source === 'attribute') {
                             const { stateObj, httpStatus, error: fetchErr } = await getLiveEntityState(s.entity_id);
                             if (signal?.aborted) return;
-
                             if (!stateObj) {
                                 if (httpStatus === 404 || !existsInHA) {
                                     if (!missingEntities.includes(s.entity_id)) missingEntities.push(s.entity_id);
@@ -897,18 +1694,16 @@ export function Graphs({ onBack }: GraphsProps) {
                                 allSeriesPoints[idx] = [];
                                 return;
                             }
-
                             const extracted = extractAttributeTimeSeries(stateObj.attributes, {
                                 attributePaths: s.attribute_paths,
                                 timeKey: s.time_key,
                                 valueKey: s.value_key,
-                                extendLastStep: graph.chartType === 'stepline'
+                                extendLastStep: cType === 'stepline'
                             });
                             rawPoints = extracted.points;
                         } else {
                             const { points, httpStatus, error: fetchErr } = await getHistoryPoints(s.entity_id);
                             if (signal?.aborted) return;
-
                             if (httpStatus || fetchErr) {
                                 lastFetchError = fetchErr || `HTTP ${httpStatus}`;
                                 networkFailedEntities.push(s.entity_id);
@@ -932,7 +1727,7 @@ export function Graphs({ onBack }: GraphsProps) {
                     allSeriesPoints[idx] = finalPoints;
                     if (finalPoints.length > 0) {
                         hasAnyData = true;
-                    } else if (s.source !== 'weather') {
+                    } else if (s.source !== 'weather' && s.entity_id) {
                         const existsInHA = !hasKnownEntityMap || Boolean(entityStates[s.entity_id]);
                         if (!existsInHA && !missingEntities.includes(s.entity_id)) {
                             missingEntities.push(s.entity_id);
@@ -941,38 +1736,33 @@ export function Graphs({ onBack }: GraphsProps) {
                 } catch (e: any) {
                     if (signal?.aborted || e?.name === 'AbortError') return;
                     lastFetchError = e?.message || 'netwerkfout';
-                    networkFailedEntities.push(s.label || s.entity_id);
+                    networkFailedEntities.push(s.label || s.entity_id || 'reeks');
                     allSeriesPoints[idx] = [];
                 }
             }));
 
             if (signal?.aborted) return;
-            setChartData(prev => ({ ...prev, [graph.id]: allSeriesPoints }));
+            setChartPayloads(prev => ({
+                ...prev,
+                [graph.id]: {
+                    seriesPoints: allSeriesPoints,
+                    ...(timelineIntervals.length > 0 ? { timelineIntervals } : {}),
+                    ...(correlationXPoints ? { correlationXPoints } : {})
+                }
+            }));
 
             if (!hasAnyData) {
                 let msg = 'Geen numerieke data beschikbaar voor deze periode';
-                if (formulaErrors.length > 0) {
-                    msg = `Formulefout: ${formulaErrors.join('; ')}`;
-                } else if (missingEntities.length > 0) {
-                    msg = `Sensoren bestaan niet in Home Assistant: ${missingEntities.join(', ')}`;
-                } else if (networkFailedEntities.length > 0) {
-                    msg = `Kon grafiekdata niet ophalen (${lastFetchError || 'verbindingsfout'})`;
-                }
+                if (formulaErrors.length > 0) msg = `Formulefout: ${formulaErrors.join('; ')}`;
+                else if (missingEntities.length > 0) msg = `Sensoren bestaan niet in Home Assistant: ${missingEntities.join(', ')}`;
+                else if (networkFailedEntities.length > 0) msg = `Kon grafiekdata niet ophalen (${lastFetchError || 'verbindingsfout'})`;
                 setErrors(prev => ({ ...prev, [graph.id]: msg }));
             } else {
                 const warnParts: string[] = [];
-                if (missingEntities.length > 0) {
-                    warnParts.push(`Niet gevonden in HA: ${missingEntities.join(', ')}`);
-                }
-                if (formulaErrors.length > 0) {
-                    warnParts.push(`Formulefout: ${formulaErrors.join('; ')}`);
-                }
-                if (networkFailedEntities.length > 0) {
-                    warnParts.push(`Kon deels niet laden: ${networkFailedEntities.join(', ')}`);
-                }
-                if (warnParts.length > 0) {
-                    setWarnings(prev => ({ ...prev, [graph.id]: warnParts.join(' • ') }));
-                }
+                if (missingEntities.length > 0) warnParts.push(`Niet gevonden in HA: ${missingEntities.join(', ')}`);
+                if (formulaErrors.length > 0) warnParts.push(`Formulefout: ${formulaErrors.join('; ')}`);
+                if (networkFailedEntities.length > 0) warnParts.push(`Kon deels niet laden: ${networkFailedEntities.join(', ')}`);
+                if (warnParts.length > 0) setWarnings(prev => ({ ...prev, [graph.id]: warnParts.join(' • ') }));
             }
         } catch (e: any) {
             if (e?.name === 'AbortError') return;
@@ -985,42 +1775,37 @@ export function Graphs({ onBack }: GraphsProps) {
     }, [activeConnection, entityStates, haWebSocket]);
 
     const graphSignature = graphs
-        .map(g => `${g.id}:${g.period}:${g.highResolution ? 1 : 0}:${g.chartType || 'line'}:${(g.series || []).map(s => `${s.entity_id}@${s.source || 'history'}:${s.weather_metric || ''}:${s.latitude ?? ''},${s.longitude ?? ''}:${s.include_forecast ? 1 : 0}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
+        .map(g => `${g.id}:${g.period}:${g.highResolution ? 1 : 0}:${g.chartType || 'line'}:${g.aggregate || ''}:${g.aggFn || ''}:${(g.series || []).map(s => `${s.entity_id || ''}@${s.source || 'history'}:${s.weather_metric || ''}:${s.stat_period || ''}:${s.stat_type || ''}:${(s.attribute_paths || []).join('+')}:${s.formula || ''}`).join(',')}`)
         .join('|');
 
-    // Live 1-second WebSocket point streaming for high-resolution graphs (e.g. 15m P1-meter!)
+    // Live 1-second WebSocket streaming for high-res history graphs
     const liveHighResVersion = useMemo(() => {
         const ids = new Set<string>();
         for (const g of graphs) {
             const pMs = resolvePeriodMs(g.period);
             if (!g.highResolution && pMs > 30 * 60 * 1000) continue;
             for (const s of g.series || []) {
-                if ((s.source || 'history') === 'history' && s.entity_id) {
-                    ids.add(s.entity_id);
-                }
+                if ((s.source || 'history') === 'history' && s.entity_id) ids.add(s.entity_id);
             }
         }
-        return Array.from(ids)
-            .sort()
-            .map(id => `${id}=${entityStates?.[id]?.last_updated || ''}:${entityStates?.[id]?.state || ''}`)
-            .join('|');
+        return Array.from(ids).sort().map(id => `${id}=${entityStates?.[id]?.last_updated || ''}:${entityStates?.[id]?.state || ''}`).join('|');
     }, [graphs, entityStates]);
 
     useEffect(() => {
         if (!liveHighResVersion) return;
         const nowMs = Date.now();
-        setChartData(prev => {
+        setChartPayloads(prev => {
             let changed = false;
             const next = { ...prev };
             for (const g of graphs) {
                 const pMs = resolvePeriodMs(g.period);
                 if (!g.highResolution && pMs > 30 * 60 * 1000) continue;
-                const existingSeries = prev[g.id];
-                if (!existingSeries) continue;
+                const existing = prev[g.id];
+                if (!existing?.seriesPoints) continue;
 
                 const cutoff = nowMs - pMs;
                 let graphChanged = false;
-                const updatedSeries = existingSeries.map((pts, idx) => {
+                const updatedSeries = existing.seriesPoints.map((pts, idx) => {
                     const s = g.series[idx];
                     if (!s || (s.source || 'history') !== 'history' || !s.entity_id) return pts;
                     const st = entityStates?.[s.entity_id];
@@ -1028,7 +1813,6 @@ export function Graphs({ onBack }: GraphsProps) {
                     const rawVal = Number(typeof st.state === 'string' ? st.state.trim() : st.state);
                     const ts = new Date(st.last_changed || st.last_updated || nowMs).getTime();
                     if (!Number.isFinite(rawVal) || !Number.isFinite(ts)) return pts;
-
                     const lastPt = pts[pts.length - 1];
                     if (lastPt && ts <= lastPt.x) return pts;
 
@@ -1039,7 +1823,6 @@ export function Graphs({ onBack }: GraphsProps) {
                             if (evalPts.length > 0) nextPt = evalPts[0];
                         } catch { }
                     }
-
                     graphChanged = true;
                     const trimmed = pts.filter(p => p.x >= cutoff);
                     trimmed.push(nextPt);
@@ -1047,7 +1830,7 @@ export function Graphs({ onBack }: GraphsProps) {
                 });
 
                 if (graphChanged) {
-                    next[g.id] = updatedSeries;
+                    next[g.id] = { ...existing, seriesPoints: updatedSeries };
                     changed = true;
                 }
             }
@@ -1055,20 +1838,14 @@ export function Graphs({ onBack }: GraphsProps) {
         });
     }, [liveHighResVersion, graphs, entityStates]);
 
-    // Automatically re-render live attribute-based graphs whenever HA pushes an updated state over WebSocket
     const liveAttributeVersion = useMemo(() => {
         const attrIds = new Set<string>();
         for (const g of graphs) {
             for (const s of g.series || []) {
-                if (s.source === 'attribute' && s.entity_id) {
-                    attrIds.add(s.entity_id);
-                }
+                if (s.source === 'attribute' && s.entity_id) attrIds.add(s.entity_id);
             }
         }
-        return Array.from(attrIds)
-            .sort()
-            .map(id => `${id}=${entityStates?.[id]?.last_updated || ''}`)
-            .join('|');
+        return Array.from(attrIds).sort().map(id => `${id}=${entityStates?.[id]?.last_updated || ''}`).join('|');
     }, [graphs, entityStates]);
 
     useEffect(() => {
@@ -1088,12 +1865,8 @@ export function Graphs({ onBack }: GraphsProps) {
                     <button
                         onClick={onBack}
                         style={{
-                            background: 'var(--bg-card)',
-                            border: '1px solid var(--border)',
-                            borderRadius: '8px',
-                            padding: '8px 12px',
-                            color: 'var(--text-primary)',
-                            cursor: 'pointer'
+                            background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '8px',
+                            padding: '8px 12px', color: 'var(--text-primary)', cursor: 'pointer'
                         }}
                     >
                         ← Terug
@@ -1108,12 +1881,8 @@ export function Graphs({ onBack }: GraphsProps) {
                         onClick={() => setRefreshNonce(n => n + 1)}
                         title="Vernieuw live data"
                         style={{
-                            background: 'var(--bg-card)',
-                            border: '1px solid var(--border)',
-                            borderRadius: '8px',
-                            padding: '8px 12px',
-                            color: 'var(--text-primary)',
-                            cursor: 'pointer'
+                            background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '8px',
+                            padding: '8px 12px', color: 'var(--text-primary)', cursor: 'pointer'
                         }}
                     >
                         ↻
@@ -1123,17 +1892,15 @@ export function Graphs({ onBack }: GraphsProps) {
 
             {graphs.length === 0 && (
                 <div style={{
-                    textAlign: 'center',
-                    padding: '48px 24px',
-                    background: 'var(--bg-card)',
-                    borderRadius: '16px',
-                    border: '1px solid var(--border)'
+                    textAlign: 'center', padding: '48px 24px',
+                    background: 'var(--bg-card)', borderRadius: '16px', border: '1px solid var(--border)'
                 }}>
                     <div style={{ fontSize: '3rem', marginBottom: '16px' }}>📈</div>
                     <h2 style={{ margin: '0 0 8px 0' }}>Nog geen grafieken</h2>
-                    <p style={{ color: 'var(--text-secondary)', margin: 0 }}>
-                        Vraag Butler om een grafiek te maken, bv.<br />
-                        <em>"Toon een grafiek van de woonkamertemperatuur van de laatste 24 uur"</em>
+                    <p style={{ color: 'var(--text-secondary)', margin: 0, lineHeight: 1.55 }}>
+                        Vraag Butler om <strong>elk soort grafiek</strong> te maken, bv.<br />
+                        <em>&quot;Heatmap van mijn stroomverbruik per uur en dag van de week&quot;</em>,<br />
+                        <em>&quot;Taartdiagram van mijn batterijniveaus&quot;</em> of <em>&quot;Spreidingsdiagram binnen- vs buitentemperatuur&quot;</em>
                     </p>
                 </div>
             )}
@@ -1143,7 +1910,7 @@ export function Graphs({ onBack }: GraphsProps) {
                     <GraphCard
                         key={graph.id}
                         graph={graph}
-                        seriesData={chartData[graph.id]}
+                        payload={chartPayloads[graph.id]}
                         entityStates={entityStates}
                         onDelete={deleteGraph}
                         loading={!!loading[graph.id]}
@@ -1152,15 +1919,9 @@ export function Graphs({ onBack }: GraphsProps) {
                     />
                 ))}
                 <div style={{
-                    marginTop: '24px',
-                    background: 'var(--bg-card)',
-                    borderRadius: '16px',
-                    border: '1px solid var(--border)',
-                    height: '400px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    overflow: 'hidden',
-                    boxShadow: 'var(--shadow-lg)'
+                    marginTop: '24px', background: 'var(--bg-card)', borderRadius: '16px',
+                    border: '1px solid var(--border)', height: '400px',
+                    display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: 'var(--shadow-lg)'
                 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
                         <span style={{ fontSize: '1.2rem' }}>🤖</span>
@@ -1175,7 +1936,6 @@ export function Graphs({ onBack }: GraphsProps) {
     );
 }
 
-// Export helper to add graphs from outside (e.g., from App.tsx action handler)
 export function addGraph(
     config: Omit<GraphConfig, 'id' | 'createdAt'>,
     setGraphs: React.Dispatch<React.SetStateAction<GraphConfig[]>>
@@ -1187,13 +1947,10 @@ export function addGraph(
     };
 
     setGraphs(prev => {
-        // Remove oldest if at max
         const updated = prev.length >= MAX_GRAPHS
             ? [...prev.slice(1), newGraph]
             : [...prev, newGraph];
-
-        // Save to localStorage immediately
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+        localStorage.setItem(GRAPHS_STORAGE_KEY, JSON.stringify(updated));
         return updated;
     });
 }

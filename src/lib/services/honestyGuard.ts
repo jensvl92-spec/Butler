@@ -74,7 +74,7 @@ const CLAIM_RULES: Array<{
         hasReceipt: (actions) =>
             actions.some(
                 (a) =>
-                    (a.type === 'create_graph' || a.service === 'graph.create') &&
+                    (a.type === 'create_graph' || a.type === 'manage_graphs' || a.service === 'graph.create' || a.service === 'graph.manage') &&
                     a.result === 'success'
             )
     },

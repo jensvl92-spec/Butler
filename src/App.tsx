@@ -394,7 +394,7 @@ function App() {
           createdAt: Date.now()
         }
 
-        const updated = safeGraphs.length >= 8
+        const updated = safeGraphs.length >= 16
           ? [...safeGraphs.slice(1), newGraph]
           : [...safeGraphs, newGraph]
 

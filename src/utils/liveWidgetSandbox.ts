@@ -40,7 +40,7 @@ const DISALLOWED_PATTERNS: Array<{ re: RegExp; reason: string }> = [
 export function validateLiveWidgetHtml(html: string): { valid: boolean; error?: string } {
     const trimmed = (html || '').trim();
     if (!trimmed) return { valid: false, error: 'Widget HTML mag niet leeg zijn.' };
-    if (trimmed.length > 35000) return { valid: false, error: 'Widget HTML is te groot (max 35 KB).' };
+    if (trimmed.length > 60000) return { valid: false, error: 'Widget HTML is te groot (max 60 KB).' };
     for (const rule of DISALLOWED_PATTERNS) {
         if (rule.re.test(trimmed)) {
             return { valid: false, error: `Ongeldige widget-code: ${rule.reason}.` };
@@ -51,13 +51,19 @@ export function validateLiveWidgetHtml(html: string): { valid: boolean; error?: 
 
 /**
  * Wraps Butler-generated widget markup into a self-contained, strict-CSP HTML document
- * with the live `window.onButlerData(cb)` & `window.BUTLER_ENTITIES` telemetry bridge.
+ * with the live `window.onButlerData(cb)`, `window.BUTLER_ENTITIES`, and static `window.BUTLER_DATA` bridge.
  */
 export function buildSandboxedWidgetSrcDoc(
     widgetHtml: string,
-    initialEntities: Record<string, LiveWidgetEntitySnapshot>
+    initialEntities: Record<string, LiveWidgetEntitySnapshot>,
+    initialDataset?: any
 ): string {
-    const safeInitialJson = JSON.stringify(initialEntities)
+    const safeInitialJson = JSON.stringify(initialEntities || {})
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026');
+
+    const safeDatasetJson = JSON.stringify(initialDataset === undefined ? null : initialDataset)
         .replace(/</g, '\\u003c')
         .replace(/>/g, '\\u003e')
         .replace(/&/g, '\\u0026');
@@ -95,11 +101,12 @@ export function buildSandboxedWidgetSrcDoc(
   (function() {
     var listeners = [];
     window.BUTLER_ENTITIES = ${safeInitialJson};
+    window.BUTLER_DATA = ${safeDatasetJson};
     window.BUTLER_LAST_TS = Date.now();
     window.onButlerData = function(fn) {
       if (typeof fn !== 'function') return;
       listeners.push(fn);
-      try { fn(window.BUTLER_ENTITIES, { timestamp: window.BUTLER_LAST_TS, initial: true }); } catch (e) {}
+      try { fn(window.BUTLER_ENTITIES, { timestamp: window.BUTLER_LAST_TS, initial: true, data: window.BUTLER_DATA }); } catch (e) {}
     };
     window.addEventListener('message', function(ev) {
       var d = ev && ev.data;
@@ -107,7 +114,7 @@ export function buildSandboxedWidgetSrcDoc(
       window.BUTLER_ENTITIES = d.entities;
       window.BUTLER_LAST_TS = d.timestamp || Date.now();
       for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](d.entities, { timestamp: window.BUTLER_LAST_TS, initial: false }); } catch (e) {}
+        try { listeners[i](d.entities, { timestamp: window.BUTLER_LAST_TS, initial: false, data: window.BUTLER_DATA }); } catch (e) {}
       }
     });
   })();

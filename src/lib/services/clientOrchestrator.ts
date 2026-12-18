@@ -38,6 +38,12 @@ import {
 } from '../../utils/graphData';
 import { validateLiveWidgetHtml } from '../../utils/liveWidgetSandbox';
 import {
+    normalizeChartType,
+    ALL_CHART_TYPES,
+    UniversalChartType,
+    aggregateTimeSeries
+} from '../../utils/chartTransforms';
+import {
     verifyResponseAgainstReceipts,
     sanitizeVisualCardAgainstReceipts,
     buildLiveCapabilityManifest,
@@ -748,50 +754,161 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'create_graph',
-            description: 'Maakt en opent een interactieve, automatisch bijwerkende grafiek (ook met dubbele Y-as, bv. °C links + % rechts, én live 1-seconde hoge resolutie voor korte periodes zoals 5m/15m/30m). Ondersteunt DRIE databronnen: (1) source="history" voor Home Assistant sensor-historie (bv. P1-meter 24h én 15m 1s live!), (2) source="attribute" voor live/toekomstige HA tijdreeks-attributen (bv. uurprijzen vandaag+morgen), en (3) source="weather" voor LIVE lokaal buitenweer via Open-Meteo. Je mag create_graph gerust meerdere keren parallel aanroepen wanneer de gebruiker om meerdere grafieken vraagt (bv. 1× 24h en 1× 15m met high_resolution=true).',
+            description: 'Universele SOTA Grafieken-Engine: maakt en opent ELK soort interactieve grafiek in Butler! Ondersteunt 22+ grafiektypes (line, area, stacked_area, stepline, bar, stacked_bar, horizontal_bar, mixed/combo, pie, donut, polarArea, radar, radialBar, treemap, scatter, bubble, heatmap, rangeArea, rangeBar/Gantt-tijdlijn, candlestick, boxPlot, gauge) én 7 databronnen: (1) "history" = HA-historie (incl. live 1s hoge resolutie voor 5m/15m/30m), (2) "statistics" = HA lange-termijn recorderstatistieken tot 365d (5minute/hour/day/week/month), (3) "attribute" = HA tijdreeks-attributen (bv. uurprijzen vandaag+morgen), (4) "weather" = live lokaal buitenweer via Open-Meteo, (5) "snapshot" = live actuele waarden van meerdere HA-entiteiten vergeleken in pie/donut/horizontal_bar/radar/radialBar/treemap, (6) "state_timeline" = HA aan/uit-statussen als Gantt/tijdlijn (rangeBar), en (7) "static" = VRIJE/EIGEN datasets zonder HA-sensoren (uit PDF, Sheets, webzoekopdrachten, berekeningen of getallen van de gebruiker!). Ondersteunt ook aggregaties (hourly/daily/weekly/monthly/hour_of_day/day_of_week/heatmap_hour_weekday/boxplot_daily/range_daily), moving_average, cumulative, trendlijn, cross-entity scatter correlatie (correlation_x met Pearson r), dubbele Y-as en drempellijnen/zones (annotations).',
             parameters: {
                 type: 'object',
                 properties: {
                     title: { type: 'string', description: 'Titel van de grafiek.' },
+                    subtitle: { type: 'string', description: 'Optionele korte subtitel of toelichting.' },
+                    chart_type: {
+                        type: 'string',
+                        enum: ['line', 'area', 'stacked_area', 'stepline', 'bar', 'stacked_bar', 'horizontal_bar', 'mixed', 'pie', 'donut', 'polarArea', 'radar', 'radialBar', 'treemap', 'scatter', 'bubble', 'heatmap', 'rangeArea', 'rangeBar', 'candlestick', 'boxPlot', 'gauge'],
+                        description: 'Elk gewenst grafiektype: line, area, stacked_area, stepline, bar, stacked_bar, horizontal_bar, mixed (combo met per-reeks series_type), pie, donut, polarArea, radar, radialBar, treemap, scatter (ook met correlation_x + trendlijn), bubble, heatmap (ook 7×24 uur×weekdag automatisch uit HA-historie!), rangeArea (min-max band), rangeBar (Gantt/tijdlijn van aan/uit-statussen!), candlestick (OHLC), boxPlot (kwartielen), gauge (live 1s ronde teller). Voor Sankey/Waterfall/Funnel/maatwerk gebruik je create_live_widget.'
+                    },
+                    categories: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Categorielabels op de X-as of per taartpunt/radar-as bij source="static" (bv. ["Ma", "Di", "Wo"] of ["Huur", "Energie", "Boodschappen"]).'
+                    },
                     entity_ids: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: 'Snelle lijst van exacte, bestaande Home Assistant entity_ids voor eenvoudige historische grafieken. Gebruik "series" zodra je lokaal buitenweer (source="weather"), live attribuut-tijdreeksen, dubbele Y-as (yAxis), formules, labels of eenheden wilt combineren.'
+                        description: 'Snelle lijst van exacte, bestaande Home Assistant entity_ids. Bij pie/donut/horizontal_bar/radar/radialBar/treemap worden automatisch hun actuele live waarden ("snapshot") geplot; bij rangeBar automatisch hun aan/uit-tijdlijn ("state_timeline"); anders historische tijdreeksen ("history").'
                     },
                     series: {
                         type: 'array',
-                        description: 'Declaratieve reeksdefinities. Je mag HA-sensoren (source="history"/"attribute") en lokaal buitenweer (source="weather") vrij combineren op dezelfde grafiek!',
+                        description: 'Declaratieve reeksdefinities. Je mag HA-sensoren, lange-termijn statistieken, lokaal buitenweer, live snapshots, aan/uit-tijdlijnen én statische datasets (values/points) vrij gebruiken en combineren!',
                         items: {
                             type: 'object',
                             properties: {
-                                entity_id: { type: 'string', description: 'Exacte, bestaande Home Assistant entity_id (verplicht bij source="history"/"attribute"; optioneel/niet nodig bij source="weather").' },
-                                label: { type: 'string', description: 'Leesbare naam van deze reeks in de legende (bv. "Woonkamer °C", "Buitentemperatuur", "Buiten luchtvochtigheid").' },
-                                source: { type: 'string', enum: ['history', 'attribute', 'weather'], description: '"history" = HA-historie (standaard); "attribute" = tijdreeks in HA-attributen; "weather" = live lokaal buitenweer via Open-Meteo (werkt altijd, ook zonder HA-weersensor!).' },
+                                entity_id: { type: 'string', description: 'Exacte HA entity_id (nodig bij history/statistics/attribute/snapshot/state_timeline; NIET nodig bij source="weather" of source="static").' },
+                                label: { type: 'string', description: 'Leesbare naam van deze reeks in de legende.' },
+                                source: {
+                                    type: 'string',
+                                    enum: ['history', 'statistics', 'attribute', 'weather', 'snapshot', 'state_timeline', 'static'],
+                                    description: '"history"=HA historie, "statistics"=HA lange-termijn statistieken (tot 365d), "attribute"=HA tijdreeks-attribuut, "weather"=Open-Meteo buitenweer, "snapshot"=actuele live waarde voor vergelijking (pie/donut/bar/radar/treemap), "state_timeline"=HA aan/uit-tijdlijn (rangeBar), "static"=vrije eigen data via values of points.'
+                                },
+                                series_type: {
+                                    type: 'string',
+                                    enum: ['line', 'area', 'column', 'scatter'],
+                                    description: 'Alleen bij chart_type="mixed": type van deze specifieke reeks (bv. neerslag als "column" + temperatuur als "line").'
+                                },
+                                values: {
+                                    type: 'array',
+                                    items: { type: 'number' },
+                                    description: 'Bij source="static": lijst met numerieke waarden overeenkomend met "categories" (voor bar, stacked_bar, horizontal_bar, pie, donut, polarArea, radar, radialBar, treemap, line, area, heatmap).'
+                                },
+                                points: {
+                                    type: 'array',
+                                    description: 'Bij source="static": flexibele datapunten — {x, y} voor line/bar/scatter/treemap/heatmap, {x, y, z} voor bubble, {x, y: [low, high]} voor rangeArea/rangeBar (ISO-datums of ms bij Gantt), {x, y: [open, high, low, close]} voor candlestick, {x, y: [min, q1, med, q3, max]} voor boxPlot.',
+                                    items: { type: 'object' }
+                                },
+                                stat_period: {
+                                    type: 'string',
+                                    enum: ['5minute', 'hour', 'day', 'week', 'month'],
+                                    description: 'Bij source="statistics": interval van HA lange-termijn statistieken.'
+                                },
+                                stat_type: {
+                                    type: 'string',
+                                    enum: ['mean', 'min', 'max', 'sum', 'state', 'change'],
+                                    description: 'Bij source="statistics": welke statistiek ("mean" voor temp/W, "change" voor kWh/gas/water verbruik per dag/maand, "sum" voor cumulatief).'
+                                },
+                                active_states: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'Optioneel bij source="state_timeline": welke statussen als "actief" tellen (standaard on/home/open/heating/running/playing/charging).'
+                                },
                                 weather_metric: {
                                     type: 'string',
                                     enum: ['temperature_2m', 'relative_humidity_2m', 'dew_point_2m', 'apparent_temperature', 'precipitation', 'precipitation_probability', 'wind_speed_10m', 'cloud_cover', 'surface_pressure', 'shortwave_radiation'],
-                                    description: 'Bij source="weather": welke lokale buitenweer-grootheid te plotten (bv. "temperature_2m" voor buitentemperatuur, "relative_humidity_2m" voor buitenluchtvochtigheid).'
+                                    description: 'Bij source="weather": lokale buitenweer-grootheid.'
                                 },
-                                location_name: { type: 'string', description: 'Optioneel bij source="weather": plaatsnaam (laat leeg om automatisch de thuis-/GPS-locatie te gebruiken).' },
+                                location_name: { type: 'string', description: 'Optioneel bij source="weather": plaatsnaam.' },
                                 latitude: { type: 'number', description: 'Optioneel bij source="weather": breedtegraad.' },
                                 longitude: { type: 'number', description: 'Optioneel bij source="weather": lengtegraad.' },
-                                include_forecast: { type: 'boolean', description: 'Optioneel bij source="weather": zet op true om naast de historische periode ook de komende weersvoorspelling te tonen.' },
-                                attribute_paths: { type: 'array', items: { type: 'string' }, description: 'Bij source="attribute": exacte attribuutnaam of namen (bv. ["prices"] of ["raw_today", "raw_tomorrow"] of ["today", "tomorrow"]).' },
-                                time_key: { type: 'string', description: 'Optioneel: veldnaam voor tijdstip in object-items (bv. "from", "start", "readingDate"). Wordt automatisch gedetecteerd indien weggelaten.' },
-                                value_key: { type: 'string', description: 'Optioneel: veldnaam voor numerieke waarde in object-items (bv. "price", "value"). Wordt automatisch gedetecteerd indien weggelaten.' },
-                                formula: { type: 'string', description: 'Optionele veilige wiskundige formule die live op elk tijdspunt wordt uitgerekend. Variabelen: x (waarde), hour (0-23), minute (0-59), day (0=zo..6=za), is_weekend (0 of 1), month (1-12).' },
-                                unit: { type: 'string', description: 'Optionele eenheid voor y-as en tooltip (bv. "°C", "%", "€/kWh", "W").' },
-                                decimals: { type: 'number', description: 'Optioneel aantal decimalen voor afronding en weergave.' },
-                                color: { type: 'string', description: 'Optionele hex-kleur (bv. "#6366f1", "#f59e0b", "#10b981", "#06b6d4").' },
-                                yAxis: { type: 'string', enum: ['left', 'right'], description: 'Y-as positie: gebruik "left" voor bv. °C en "right" voor bv. % zodat temperatuur en luchtvochtigheid elk hun eigen schaal krijgen.' }
+                                include_forecast: { type: 'boolean', description: 'Bij source="weather": true om ook de komende weersvoorspelling te tonen.' },
+                                attribute_paths: { type: 'array', items: { type: 'string' }, description: 'Bij source="attribute": exacte attribuutnamen.' },
+                                time_key: { type: 'string', description: 'Optioneel bij source="attribute": tijdstempel-veld.' },
+                                value_key: { type: 'string', description: 'Optioneel bij source="attribute": waarde-veld.' },
+                                formula: { type: 'string', description: 'Veilige wiskundige formule (x, hour, minute, day, is_weekend, month, min/max/abs/round/sqrt/log/pow).' },
+                                moving_average: { type: 'number', description: 'Optioneel voortschrijdend gemiddelde over N punten (bv. 12).' },
+                                cumulative: { type: 'boolean', description: 'Zet op true voor cumulatieve som over tijd.' },
+                                unit: { type: 'string', description: 'Eenheid voor as en tooltip (bv. "°C", "%", "€/kWh", "W", "kWh", "€").' },
+                                decimals: { type: 'number', description: 'Aantal decimalen.' },
+                                color: { type: 'string', description: 'Hex-kleur (bv. "#6366f1", "#10b981", "#f59e0b").' },
+                                yAxis: { type: 'string', enum: ['left', 'right'], description: 'Y-as links of rechts voor dubbele schaal.' }
                             }
                         }
                     },
-                    period: { type: 'string', enum: ['5m', '15m', '30m', '1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d'], description: 'Tijdsperiode voor historische + weer-grafieken (standaard 24h). Gebruik "5m", "15m" of "30m" voor korte hoge-resolutie / live grafieken.' },
-                    high_resolution: { type: 'boolean', description: 'Zet op true voor 1-seconde hoge resolutie met live WebSocket-streaming (ideaal voor 5m/15m/30m P1-meter of vermogen).' },
-                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar', 'gauge'], description: 'Grafiektype: "line" voor vloeiende sensoren/weer/P1, "stepline" voor uurtarieven, "bar" voor balken, "gauge" voor een directe live 1s ronde teller/snelheidsmeter (gebruik bv. formula="x / 1000", unit="kW", decimals=2, gauge_min=0, gauge_max=10 voor P1 in kW!).' },
-                    gauge_min: { type: 'number', description: 'Alleen bij chart_type="gauge": minimumwaarde op de schaal (standaard 0).' },
-                    gauge_max: { type: 'number', description: 'Alleen bij chart_type="gauge": maximumwaarde op de schaal (bv. 10 voor kW of 100 voor %).' }
+                    period: { type: 'string', enum: ['5m', '15m', '30m', '1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d', '60d', '90d', '180d', '365d', '1y'], description: 'Tijdsperiode (standaard 24h; gebruik 7d/30d/90d/365d voor lange-termijn statistieken of heatmaps).' },
+                    aggregate: {
+                        type: 'string',
+                        enum: ['none', 'hourly', 'daily', 'weekly', 'monthly', 'hour_of_day', 'day_of_week', 'heatmap_hour_weekday', 'boxplot_daily', 'range_daily'],
+                        description: 'Automatische tijdsaggregatie of profielgroepering (bv. "daily" voor verbruik per dag, "hour_of_day" voor 24-uurs profiel, "heatmap_hour_weekday" voor 7×24 warmtekaart, "boxplot_daily" voor dagelijkse spreiding, "range_daily" voor min-max band).'
+                    },
+                    agg_fn: { type: 'string', enum: ['avg', 'sum', 'min', 'max', 'delta', 'count'], description: 'Aggregatiefunctie (standaard "avg"; gebruik "delta" voor tellerstanden zoals kWh/gas, "sum" voor verbruik, "max" voor pieken).' },
+                    sort: { type: 'string', enum: ['none', 'asc', 'desc'], description: 'Sorteer categorieën oplopend of aflopend (ideaal voor horizontal_bar, pie, donut, treemap).' },
+                    top_n: { type: 'number', description: 'Beperk categorieën tot de top N (overige worden bij pie/donut/treemap samengevoegd als "Overig").' },
+                    show_trendline: { type: 'boolean', description: 'Tekent automatisch een lineaire regressie-trendlijn (met Pearson r bij scatter).' },
+                    correlation_x: {
+                        type: 'object',
+                        description: 'Alleen bij chart_type="scatter": zet automatisch een HA-sensor of buitenweer-metriek op de X-as tegenover series[0] op de Y-as (inclusief Pearson r & trendlijn)!',
+                        properties: {
+                            source: { type: 'string', enum: ['history', 'weather'] },
+                            entity_id: { type: 'string' },
+                            weather_metric: { type: 'string' },
+                            label: { type: 'string' },
+                            unit: { type: 'string' }
+                        }
+                    },
+                    annotations: {
+                        type: 'object',
+                        description: 'Optionele drempellijnen en gekleurde zones op de grafiek.',
+                        properties: {
+                            y_lines: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        value: { type: 'number' },
+                                        label: { type: 'string' },
+                                        color: { type: 'string' },
+                                        dashed: { type: 'boolean' }
+                                    }
+                                }
+                            },
+                            y_bands: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        from: { type: 'number' },
+                                        to: { type: 'number' },
+                                        label: { type: 'string' },
+                                        color: { type: 'string' }
+                                    }
+                                }
+                            },
+                            x_lines: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        value: { type: 'string' },
+                                        label: { type: 'string' },
+                                        color: { type: 'string' }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    x_label: { type: 'string', description: 'Optionele titel voor de X-as.' },
+                    y_label: { type: 'string', description: 'Optionele titel voor de Y-as.' },
+                    stacked: { type: 'boolean', description: 'Stapel meerdere reeksen op elkaar.' },
+                    show_data_labels: { type: 'boolean', description: 'Toon directe getalwaarden op de grafiek.' },
+                    high_resolution: { type: 'boolean', description: 'Zet op true voor 1-seconde hoge resolutie met live WebSocket-streaming (5m/15m/30m).' },
+                    gauge_min: { type: 'number', description: 'Alleen bij chart_type="gauge": minimumwaarde (standaard 0).' },
+                    gauge_max: { type: 'number', description: 'Alleen bij chart_type="gauge": maximumwaarde.' }
                 },
                 required: ['title']
             }
@@ -801,23 +918,85 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'create_live_widget',
-            description: 'Laat jou (Butler) ZELF een volledig maatwerk, live bijwerkende visuele widget bouwen en direct renderen (HTML + inline SVG + CSS + JS in een veilige sandbox met live 1-seconde Home Assistant data via window.onButlerData!). Gebruik dit wanneer de gebruiker vraagt om een op maat gemaakte visuele teller, 3-fase vermogensmeter, energie-flow diagram, cockpit-wijzerplaat, voortgangsring of eigen dashboard-widget die verder gaat dan een standaard lijngrafiek. (Voor een snelle enkelvoudige ronde teller mag je ook create_graph met chart_type="gauge" gebruiken, of create_live_widget voor volledig eigen ontwerp.)',
+            description: 'Laat jou (Butler) ZELF elke denkbare maatwerk-visualisatie of live dashboard-widget bouwen in HTML + inline SVG/Canvas + CSS + JS in een veilige sandbox (max 60KB). Werkt ZOWEL met live 1-seconde Home Assistant data (via entity_ids + window.onButlerData) ALS zonder HA-sensoren met vrije data (via dataset -> window.BUTLER_DATA)! Ideaal voor geavanceerde visualisaties buiten standaard grafieken: Sankey energie-flow diagrammen, Waterfall-grafieken, Funnel-charts, Sunbursts, 3-fase vermogensmeters, interactieve plattegronden, vergelijkingskaarten of cockpit-meters.',
             parameters: {
                 type: 'object',
                 properties: {
-                    title: { type: 'string', description: 'Titel van de live widget.' },
+                    title: { type: 'string', description: 'Titel van de visualisatie of live widget.' },
                     entity_ids: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: 'Lijst van exacte, bestaande Home Assistant entity_ids die live (elke seconde via WebSocket) naar de widget worden gestreamd (bv. ["sensor.p1_netto_vermogen"]).'
+                        description: 'Optioneel: lijst van bestaande Home Assistant entity_ids die live (1s WebSocket) worden gestreamd naar window.onButlerData(). Mag leeg zijn bij puur statische visualisaties (Sankey/Waterfall/Funnel/PDF-data).'
+                    },
+                    dataset: {
+                        type: 'object',
+                        description: 'Optioneel: gestructureerde JSON-data die direct beschikbaar is in de widget als window.BUTLER_DATA (en meta.data in window.onButlerData).'
                     },
                     html: {
                         type: 'string',
-                        description: 'Zelfstandige dark-mode HTML + <style> + SVG + <script> (max 35KB, GEEN fetch/WebSocket/externe URLs). Gebruik window.onButlerData(function(entities, meta) { const e = entities["sensor.xxx"]; ... }) waarbij elk object { state, numeric, unit, friendly_name, attributes, last_updated } bevat en elke seconde live ververst wordt!'
+                        description: 'Zelfstandige dark-mode HTML + <style> + SVG/Canvas + <script> (max 60KB, GEEN fetch/WebSocket/externe URLs). Gebruik window.BUTLER_DATA voor statische data en/of window.onButlerData(function(entities, meta) { ... }) voor live HA-sensoren!'
                     },
-                    height: { type: 'number', description: 'Hoogte in pixels (180 tot 520, standaard 290).' }
+                    height: { type: 'number', description: 'Hoogte in pixels (180 tot 640, standaard 320).' }
                 },
-                required: ['title', 'entity_ids', 'html']
+                required: ['title', 'html']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'manage_graphs',
+            description: 'Beheert bestaande grafieken en widgets op de Grafieken-pagina: lijst opvragen ("list"), een bestaande grafiek aanpassen/omzetten ("update", bv. ander grafiektype, periode, titel, trendlijn, drempellijn, aggregatie of sortering), een grafiek verwijderen ("delete") of alles opschonen ("clear_all").',
+            parameters: {
+                type: 'object',
+                properties: {
+                    action: {
+                        type: 'string',
+                        enum: ['list', 'update', 'delete', 'clear_all'],
+                        description: 'Actie: "list" toont alle huidige grafieken + IDs, "update" past een grafiek direct aan, "delete" verwijdert er één, "clear_all" wist alle grafieken.'
+                    },
+                    graph_id: { type: 'string', description: 'Exacte ID van de grafiek (uit action="list") voor update/delete.' },
+                    title_match: { type: 'string', description: 'Optioneel alternatief voor graph_id: deel van de titel om de grafiek op te zoeken.' },
+                    updates: {
+                        type: 'object',
+                        description: 'Alleen bij action="update": velden om aan te passen (title, subtitle, chart_type, period, aggregate, agg_fn, sort, top_n, show_trendline, stacked, show_data_labels, high_resolution, x_label, y_label, gauge_min, gauge_max, annotations).'
+                    }
+                },
+                required: ['action']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'query_ha_data_batch',
+            description: 'Krachtige batch-analysetool voor Home Assistant data (ideaal vóór of tijdens het bouwen van grafieken en data-analyses!): (1) mode="snapshot_group" filtert en sorteert alle actuele HA-sensoren op device_class (bv. battery, power, energy, temperature, humidity), domein, kamer of naam + geeft som/gem/min/max terug; (2) mode="multi_history" berekent statistieken (min/max/avg/median/delta + optionele uur-/dagbuckets) voor tot 8 entiteiten tegelijk; (3) mode="long_term_stats" haalt HA lange-termijn recorderstatistieken op tot 365 dagen (hour/day/week/month).',
+            parameters: {
+                type: 'object',
+                properties: {
+                    mode: {
+                        type: 'string',
+                        enum: ['snapshot_group', 'multi_history', 'long_term_stats'],
+                        description: 'snapshot_group = actuele vergelijking/ranking van groepen sensoren; multi_history = historie & buckets van meerdere entiteiten; long_term_stats = lange-termijn statistieken tot 365d.'
+                    },
+                    domain: { type: 'string', description: 'Bij snapshot_group: optioneel HA-domein (bv. "sensor", "climate", "light").' },
+                    device_class: { type: 'string', description: 'Bij snapshot_group: optionele device_class (bv. "battery", "power", "energy", "temperature", "humidity", "monetary").' },
+                    area_query: { type: 'string', description: 'Bij snapshot_group: optionele kamernaam.' },
+                    name_query: { type: 'string', description: 'Bij snapshot_group: optioneel trefwoord in entity_id of naam.' },
+                    unit_filter: { type: 'string', description: 'Bij snapshot_group: optionele eenheid (bv. "W", "kWh", "%", "°C").' },
+                    sort: { type: 'string', enum: ['asc', 'desc'], description: 'Bij snapshot_group: sorteer oplopend (bv. laagste batterij eerst) of aflopend (hoogste verbruik eerst).' },
+                    limit: { type: 'number', description: 'Bij snapshot_group: max aantal entiteiten (standaard 20, max 50).' },
+                    entity_ids: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Bij multi_history / long_term_stats: lijst van 1 tot 8 exacte HA entity_ids.'
+                    },
+                    period: { type: 'string', description: 'Bij multi_history / long_term_stats: periode zoals "24h", "7d", "30d", "90d", "365d".' },
+                    bucket: { type: 'string', enum: ['none', 'hourly', 'daily', 'hour_of_day', 'day_of_week'], description: 'Bij multi_history: optionele groepering.' },
+                    stat_period: { type: 'string', enum: ['5minute', 'hour', 'day', 'week', 'month'], description: 'Bij long_term_stats: tijdsinterval.' },
+                    stat_type: { type: 'string', enum: ['mean', 'min', 'max', 'sum', 'state', 'change'], description: 'Bij long_term_stats: statistiektype.' }
+                },
+                required: ['mode']
             }
         }
     },
@@ -2250,7 +2429,13 @@ ${deviceGuideline}
 7. Controleer bij prijzen, eenheden en sensoren altijd de daadwerkelijke eenheid (€/kWh vs €/m³ vs €/liter) en naam voordat je antwoordt.
 8. Voor een camera-snapshot analyseer je het meegestuurde beeld nauwkeurig en beschrijf je wat je ziet.
 9. **Adaptief redeneren**: Behandel snelle dagelijkse vragen direct zelf. Alleen bij complexe vragen (meerstaps-optimalisatie, complexe automatiseringen, programmeren, wiskunde/logica, diepe analyse of hoog-risico advies) roep je \`consult_deep_reasoner\` aan met alle relevante context (nadat je eventuele live data eerst hebt opgehaald).
-10. **Interactieve Grafieken & Zelfgebouwde Live Widgets (\`create_graph\`, \`create_live_widget\`)**: Gebruik nooit verzonnen Home Assistant \`entity_id\`s. Met \`create_graph\` kun je HA-sensoren (\`source: "history"\` / \`"attribute"\`), lokaal buitenweer (\`source: "weather"\`), hoge-resolutie 1-seconde grafieken (\`5m\`/\`15m\`/\`30m\`) én directe ronde tellers (\`chart_type: "gauge"\`, bv. \`formula: "x / 1000"\`, \`unit: "kW"\`) maken. Vraagt de gebruiker om een **maatwerk live widget** (bv. ronde teller met eigen ontwerp, 3-fase vermogensmeter, energie-flow diagram of cockpit-meter), bouw deze dan **zelf** met \`create_live_widget\` (HTML/SVG/CSS/JS gekoppeld aan echte HA-sensoren via \`window.onButlerData()\`). Beweer NOOIT dat je een grafiek of live widget hebt gemaakt tenzij \`create_graph\` of \`create_live_widget\` daadwerkelijk \`success: true\` teruggaf!
+10. **Universele Grafieken, Data-Analyse & Maatwerk Visualisaties (\`create_graph\`, \`create_live_widget\`, \`manage_graphs\`, \`query_ha_data_batch\`)**:
+    - Je kunt **ELK soort grafiek** bouwen! Gebruik \`create_graph\` voor: \`line\`, \`area\`, \`stacked_area\`, \`stepline\`, \`bar\`, \`stacked_bar\`, \`horizontal_bar\`, \`mixed\` (combo van kolommen + lijnen), \`pie\`, \`donut\`, \`polarArea\`, \`radar\`, \`radialBar\`, \`treemap\`, \`scatter\` (inclusief \`correlation_x\` + Pearson r & trendlijn), \`bubble\`, \`heatmap\` (automatische 7×24 uur×weekdag warmtekaart uit HA-historie!), \`rangeArea\` (min/max band), \`rangeBar\` (Gantt / aan-uit tijdlijn met \`source: "state_timeline"\`), \`candlestick\`, \`boxPlot\` en \`gauge\` (live 1s ronde teller).
+    - Je hebt 7 databronnen: HA \`history\`, HA lange-termijn \`statistics\` (tot 365d!), HA \`attribute\`, Open-Meteo \`weather\`, live multi-entity \`snapshot\` (bv. alle batterijen of kamertemperaturen in pie/donut/horizontal_bar/radar/treemap), \`state_timeline\` (Gantt aan/uit-periodes), én vrije \`static\` datasets (uit PDFs, Google Sheets, webdata, berekeningen of getallen van de gebruiker — géén HA-sensor voor nodig!).
+    - Gebruik \`query_ha_data_batch\` om snel hele groepen sensoren te filteren/sorteren (bv. alle \`battery\` of \`power\` sensoren) of om multi-entity statistieken/lange-termijn data op te halen vóór je plot.
+    - Gebruik \`manage_graphs\` om bestaande grafieken te bekijken, aan te passen (type, periode, drempellijn, trendlijn, aggregatie) of te verwijderen.
+    - Gebruik \`create_live_widget\` (werkt met én zonder \`entity_ids\`, plus optionele \`dataset\`) voor visualisaties die nóg verder gaan: Sankey energie-flow diagrammen, Waterfall-charts, Funnel-charts, Sunbursts, 3-fase vermogensmeters of volledig eigen SVG/Canvas-ontwerpen.
+    - Gebruik nooit verzonnen Home Assistant \`entity_id\`s en beweer NOOIT dat je een grafiek of widget hebt gemaakt tenzij de tool daadwerkelijk \`success: true\` teruggaf!
 11. **Home Assistant Automatiseringen (\`create_home_assistant_automation\`) — STRENGE WAARHEIDSREGEL**:
     - Wanneer de gebruiker vraagt om een regel, schema, voorwaarde of eenmalige actie (zoals *"zorg ervoor dat de lamp aangaat als ik thuiskom, enkel voor vanavond"*), zoek je eerst de echte \`entity_id\`s op met \`search_home_entities\` (bv. \`person.xxx\`, \`light.xxx\`) en roep je DIRECT \`create_home_assistant_automation\` aan (met \`one_time: true\` en \`expires_at\` als het eenmalig is!).
     - **VERBOD:** Beweer NOOIT dat een automatisering is opgeslagen, ingesteld of actief is (en toon NOOIT een \`"Actief"\`-badge in \`<card>\`) tenzij \`create_home_assistant_automation\` letterlijk \`verified_in_ha: true\` heeft teruggegeven! Vraag de gebruiker ook NOOIT om zelf YAML uit een analyse over te plakken. Als de tool een validatie- of Home Assistant-fout teruggeeft, los de fout dan direct op en probeer de tool opnieuw; mislukt het definitief, zeg dat dan eerlijk met de exacte oorzaak.
@@ -2700,7 +2885,7 @@ function selectRelevantTools(
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const hasActiveRecipe = Boolean(getActiveRecipeSession());
 
-    // Core always-available tools (fast smart-home, automations, graphs & live custom widgets, honest gap reporting, phone hardware/media/apps, live search)
+    // Core always-available tools (fast smart-home, automations, full universal graphing/analytics suite, honest gap reporting, phone hardware/media/apps, live search)
     const selectedNames = new Set<string>([
         'control_home_device',
         'search_home_entities',
@@ -2708,6 +2893,8 @@ function selectRelevantTools(
         'create_home_assistant_automation',
         'create_graph',
         'create_live_widget',
+        'manage_graphs',
+        'query_ha_data_batch',
         'report_capability_gap',
         'control_phone',
         'google_search'
@@ -4328,32 +4515,49 @@ export async function runClientReActOrchestrator(
                                 }
                             }
                         } else if (fnName === 'create_graph') {
+                            const chartType: UniversalChartType = normalizeChartType(fnArgs.chart_type);
+                            const SNAPSHOT_DEFAULT_TYPES = new Set<UniversalChartType>(['pie', 'donut', 'polarArea', 'radialBar', 'treemap', 'horizontal_bar']);
+
                             const rawSeriesInput: any[] = Array.isArray(fnArgs.series) && fnArgs.series.length > 0
                                 ? fnArgs.series
                                 : (Array.isArray(fnArgs.entity_ids)
-                                    ? fnArgs.entity_ids.map((id: any) => ({ entity_id: String(id || '').trim() }))
+                                    ? fnArgs.entity_ids.map((id: any) => ({
+                                        entity_id: String(id || '').trim(),
+                                        ...(SNAPSHOT_DEFAULT_TYPES.has(chartType) ? { source: 'snapshot' } : {}),
+                                        ...(chartType === 'rangeBar' ? { source: 'state_timeline' } : {})
+                                    }))
                                     : []);
+
                             const cleanedInputs = rawSeriesInput
                                 .filter((s: any) => s && (
                                     (typeof s.entity_id === 'string' && s.entity_id.trim().length > 0) ||
                                     s.source === 'weather' ||
-                                    (typeof s.weather_metric === 'string' && s.weather_metric.trim().length > 0)
+                                    s.source === 'static' ||
+                                    (typeof s.weather_metric === 'string' && s.weather_metric.trim().length > 0) ||
+                                    (Array.isArray(s.values) && s.values.length > 0) ||
+                                    (Array.isArray(s.points) && s.points.length > 0)
                                 ))
                                 .map((s: any) => ({
                                     ...s,
                                     entity_id: typeof s.entity_id === 'string' ? s.entity_id.trim() : ''
                                 }));
-                            const period = fnArgs.period || (fnArgs.chart_type === 'gauge' ? '15m' : '24h');
-                            const chartType: 'line' | 'stepline' | 'bar' | 'gauge' =
-                                fnArgs.chart_type === 'stepline' || fnArgs.chart_type === 'bar' || fnArgs.chart_type === 'gauge'
-                                    ? fnArgs.chart_type
-                                    : 'line';
-                            const highResolution = chartType === 'gauge' || fnArgs.high_resolution === true || resolvePeriodMs(period) <= 30 * 60 * 1000;
+
+                            const period = fnArgs.period || (chartType === 'gauge' ? '15m' : chartType === 'heatmap' ? '7d' : '24h');
+                            const hasStaticOnly = cleanedInputs.length > 0 && cleanedInputs.every((s: any) =>
+                                s.source === 'static' || Array.isArray(s.values) || Array.isArray(s.points)
+                            );
+                            const hasSnapshotOnly = cleanedInputs.length > 0 && cleanedInputs.every((s: any) => s.source === 'snapshot');
+                            const highResolution = !hasStaticOnly && !hasSnapshotOnly && (
+                                chartType === 'gauge' || fnArgs.high_resolution === true || resolvePeriodMs(period) <= 30 * 60 * 1000
+                            );
                             const gaugeMin = typeof fnArgs.gauge_min === 'number' && Number.isFinite(fnArgs.gauge_min) ? fnArgs.gauge_min : undefined;
                             const gaugeMax = typeof fnArgs.gauge_max === 'number' && Number.isFinite(fnArgs.gauge_max) ? fnArgs.gauge_max : undefined;
+                            const categories: string[] | undefined = Array.isArray(fnArgs.categories) && fnArgs.categories.length > 0
+                                ? fnArgs.categories.map((c: any) => String(c))
+                                : undefined;
 
                             if (cleanedInputs.length === 0) {
-                                toolResult = { error: 'Geef minstens één geldige Home Assistant sensor of lokale buitenweer-reeks (source="weather") op via "series" of "entity_ids".' };
+                                toolResult = { error: 'Geef minstens één geldige reeks op via "series" (HA-sensor, source="weather", source="snapshot", source="statistics", source="state_timeline", of vrije data met source="static" + values/points) of "entity_ids".' };
                             } else {
                                 const hasKnownDevices = Array.isArray(options.devices) && options.devices.length > 0;
                                 const deviceByLower = new Map<string, HADevice>();
@@ -4372,6 +4576,35 @@ export async function runClientReActOrchestrator(
                                 const validatedSeries: any[] = [];
                                 const previewStats: any[] = [];
 
+                                // Validate optional correlation_x
+                                let validatedCorrelationX: any = undefined;
+                                if (fnArgs.correlation_x && typeof fnArgs.correlation_x === 'object') {
+                                    const cx = fnArgs.correlation_x;
+                                    if (cx.source === 'weather' || cx.weather_metric) {
+                                        const cm = normalizeWeatherMetric(cx.weather_metric || cx.label);
+                                        if (cm) {
+                                            validatedCorrelationX = {
+                                                source: 'weather',
+                                                weather_metric: cm,
+                                                label: cx.label || WEATHER_GRAPH_METRICS[cm].defaultLabel,
+                                                unit: cx.unit || WEATHER_GRAPH_METRICS[cm].unit
+                                            };
+                                        }
+                                    } else if (typeof cx.entity_id === 'string' && cx.entity_id.trim()) {
+                                        const m = hasKnownDevices ? deviceByLower.get(cx.entity_id.trim().toLowerCase()) : undefined;
+                                        if (hasKnownDevices && !m) {
+                                            invalidIds.push(cx.entity_id.trim());
+                                        } else {
+                                            validatedCorrelationX = {
+                                                source: 'history',
+                                                entity_id: m ? m.entity_id : cx.entity_id.trim(),
+                                                label: cx.label || m?.attributes?.friendly_name || cx.entity_id.trim(),
+                                                unit: cx.unit || m?.attributes?.unit_of_measurement || ''
+                                            };
+                                        }
+                                    }
+                                }
+
                                 for (const item of cleanedInputs) {
                                     const formula = typeof item.formula === 'string' && item.formula.trim() ? item.formula.trim() : undefined;
                                     if (formula) {
@@ -4382,14 +4615,37 @@ export async function runClientReActOrchestrator(
                                         }
                                     }
 
-                                    // Detect explicit or implicit Open-Meteo local weather series!
+                                    // 1. Static / Arbitrary Dataset (no HA entity required!)
+                                    const isStaticItem = item.source === 'static' ||
+                                        (!item.entity_id && !item.weather_metric && (Array.isArray(item.values) || Array.isArray(item.points)));
+                                    if (isStaticItem) {
+                                        const valuesArr = Array.isArray(item.values)
+                                            ? item.values.map((v: any) => Number(v)).filter((n: number) => Number.isFinite(n))
+                                            : undefined;
+                                        const pointsArr = Array.isArray(item.points) && item.points.length > 0
+                                            ? item.points
+                                            : undefined;
+                                        validatedSeries.push({
+                                            label: (typeof item.label === 'string' && item.label.trim()) ? item.label.trim() : (fnArgs.title || 'Dataset'),
+                                            source: 'static',
+                                            ...(valuesArr && valuesArr.length > 0 ? { values: valuesArr } : {}),
+                                            ...(pointsArr ? { points: pointsArr } : {}),
+                                            ...(typeof item.series_type === 'string' ? { series_type: item.series_type } : {}),
+                                            ...(typeof item.unit === 'string' && item.unit.trim() ? { unit: item.unit.trim() } : {}),
+                                            ...(typeof item.decimals === 'number' && Number.isFinite(item.decimals) ? { decimals: item.decimals } : {}),
+                                            ...(typeof item.color === 'string' && item.color.trim() ? { color: item.color.trim() } : {}),
+                                            ...(item.yAxis === 'left' || item.yAxis === 'right' ? { yAxis: item.yAxis } : {})
+                                        });
+                                        continue;
+                                    }
+
+                                    // 2. Open-Meteo Live Weather Series
                                     const matched = item.entity_id && hasKnownDevices ? deviceByLower.get(item.entity_id.toLowerCase()) : undefined;
                                     let inferredWeatherMetric: WeatherGraphMetric | null =
                                         item.source === 'weather' || item.weather_metric
                                             ? normalizeWeatherMetric(item.weather_metric || item.entity_id.split('.').pop() || item.label)
                                             : null;
 
-                                    // Safety net: if an LLM tried to invent a fake external weather entity_id (e.g. weather.openweather_temp), auto-upgrade to live Open-Meteo!
                                     if (!inferredWeatherMetric && !matched && item.entity_id && /openweather|open_?meteo|local_?weather|outdoor_?(temp|hum)|buiten/i.test(`${item.entity_id} ${item.label || ''}`)) {
                                         const hint = `${item.entity_id} ${item.label || ''}`.toLowerCase();
                                         if (/vocht|hum/.test(hint)) inferredWeatherMetric = 'relative_humidity_2m';
@@ -4432,7 +4688,10 @@ export async function runClientReActOrchestrator(
                                             longitude: Number(lon.toFixed(4)),
                                             ...(locName ? { location_name: locName } : {}),
                                             ...(item.include_forecast === true ? { include_forecast: true } : {}),
+                                            ...(typeof item.series_type === 'string' ? { series_type: item.series_type } : {}),
                                             ...(formula ? { formula } : {}),
+                                            ...(typeof item.moving_average === 'number' && item.moving_average >= 2 ? { moving_average: item.moving_average } : {}),
+                                            ...(item.cumulative === true ? { cumulative: true } : {}),
                                             unit: (typeof item.unit === 'string' && item.unit.trim()) ? item.unit.trim() : meta.unit,
                                             decimals: typeof item.decimals === 'number' && Number.isFinite(item.decimals) ? item.decimals : meta.decimals,
                                             color: (typeof item.color === 'string' && item.color.trim()) ? item.color.trim() : meta.defaultColor,
@@ -4441,13 +4700,19 @@ export async function runClientReActOrchestrator(
                                         continue;
                                     }
 
+                                    // 3. Home Assistant Entity Series (history, statistics, attribute, snapshot, state_timeline)
                                     if (hasKnownDevices && !matched) {
                                         if (!invalidIds.includes(item.entity_id)) invalidIds.push(item.entity_id);
                                         continue;
                                     }
 
                                     const canonicalId = matched ? matched.entity_id : item.entity_id;
-                                    const source: 'history' | 'attribute' = item.source === 'attribute' ? 'attribute' : 'history';
+                                    const validSources = new Set(['history', 'statistics', 'attribute', 'snapshot', 'state_timeline']);
+                                    let source: any = validSources.has(item.source) ? item.source : 'history';
+                                    if (!item.source) {
+                                        if (SNAPSHOT_DEFAULT_TYPES.has(chartType) && cleanedInputs.length >= 2) source = 'snapshot';
+                                        else if (chartType === 'rangeBar') source = 'state_timeline';
+                                    }
 
                                     let resolvedAttrPaths: string[] | undefined = Array.isArray(item.attribute_paths)
                                         ? item.attribute_paths.map((p: any) => String(p || '').trim()).filter(Boolean)
@@ -4517,10 +4782,16 @@ export async function runClientReActOrchestrator(
                                             ? item.label.trim()
                                             : (matched?.attributes?.friendly_name || canonicalId),
                                         source,
+                                        ...(typeof item.series_type === 'string' ? { series_type: item.series_type } : {}),
+                                        ...(typeof item.stat_period === 'string' ? { stat_period: item.stat_period } : {}),
+                                        ...(typeof item.stat_type === 'string' ? { stat_type: item.stat_type } : {}),
+                                        ...(Array.isArray(item.active_states) ? { active_states: item.active_states } : {}),
                                         ...(resolvedAttrPaths && resolvedAttrPaths.length > 0 ? { attribute_paths: resolvedAttrPaths } : {}),
                                         ...(typeof item.time_key === 'string' && item.time_key.trim() ? { time_key: item.time_key.trim() } : {}),
                                         ...(typeof item.value_key === 'string' && item.value_key.trim() ? { value_key: item.value_key.trim() } : {}),
                                         ...(formula ? { formula } : {}),
+                                        ...(typeof item.moving_average === 'number' && item.moving_average >= 2 ? { moving_average: item.moving_average } : {}),
+                                        ...(item.cumulative === true ? { cumulative: true } : {}),
                                         ...(typeof item.unit === 'string' && item.unit.trim()
                                             ? { unit: item.unit.trim() }
                                             : (matched?.attributes?.unit_of_measurement ? { unit: matched.attributes.unit_of_measurement } : {})),
@@ -4530,13 +4801,13 @@ export async function runClientReActOrchestrator(
                                     });
                                 }
 
-                                // Auto-assign crisp Dual Y-Axes when mixing distinct units (e.g. °C + %) and yAxis wasn't explicitly set!
+                                // Auto-assign Dual Y-Axes on multi-unit time-series/mixed charts
+                                const supportsDualAxis = ['line', 'area', 'stepline', 'bar', 'mixed'].includes(chartType);
                                 const anyExplicitAxis = validatedSeries.some(s => s.yAxis === 'left' || s.yAxis === 'right');
-                                if (!anyExplicitAxis && validatedSeries.length >= 2) {
+                                if (supportsDualAxis && !anyExplicitAxis && validatedSeries.length >= 2) {
                                     const normalizeUnitKey = (u?: string) => (u || '').trim().toLowerCase().replace(/\s+/g, '');
                                     const distinctUnits = Array.from(new Set(validatedSeries.map(s => normalizeUnitKey(s.unit)).filter(Boolean)));
                                     if (distinctUnits.length >= 2) {
-                                        // Prefer temperature (°C / °F) on left axis and humidity (%) on right axis
                                         const leftUnitKey = distinctUnits.find(u => u.includes('°c') || u.includes('°f')) || distinctUnits[0];
                                         for (const s of validatedSeries) {
                                             const uKey = normalizeUnitKey(s.unit);
@@ -4545,8 +4816,7 @@ export async function runClientReActOrchestrator(
                                     }
                                 }
 
-                                // Ensure visually distinct colors when combining multiple series
-                                const smartPalette = ['#6366f1', '#10b981', '#f59e0b', '#06b6d4', '#ef4444', '#a78bfa'];
+                                const smartPalette = ['#6366f1', '#10b981', '#f59e0b', '#06b6d4', '#ef4444', '#a78bfa', '#ec4899', '#84cc16', '#14b8a6', '#f97316'];
                                 const usedColors = new Set<string>();
                                 validatedSeries.forEach((s, idx) => {
                                     if (!s.color || usedColors.has(s.color.toLowerCase())) {
@@ -4581,7 +4851,7 @@ export async function runClientReActOrchestrator(
                                         }));
 
                                     toolResult = {
-                                        error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Gebruik UITSLUITEND bestaande Home Assistant entity_ids; voor een berekende reeks gebruik je de echte bron-entity_id + het veld "formula".`,
+                                        error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Gebruik bestaande entity_ids (via search_home_entities of query_ha_data_batch), OF gebruik source="static" met values/points voor vrije niet-HA data!`,
                                         invalid_entity_ids: invalidIds,
                                         suggested_existing_sensors: suggestions
                                     };
@@ -4591,35 +4861,47 @@ export async function runClientReActOrchestrator(
                                     };
                                 } else if (attributeErrors.length > 0) {
                                     toolResult = {
-                                        error: 'Geen geldige tijdreeks gevonden in de opgegeven sensor-attributen. Controleer "detected_time_series_attributes" of gebruik een van de andere sensoren met tijdreeks-attributen (of source="history" voor historische data).',
+                                        error: 'Geen geldige tijdreeks gevonden in de opgegeven sensor-attributen. Controleer "detected_time_series_attributes" of gebruik source="history" voor historische data.',
                                         attribute_diagnostics: attributeErrors
                                     };
                                 } else {
+                                    const graphPayload: Record<string, any> = {
+                                        title: fnArgs.title || 'Grafiek',
+                                        ...(typeof fnArgs.subtitle === 'string' && fnArgs.subtitle.trim() ? { subtitle: fnArgs.subtitle.trim() } : {}),
+                                        period,
+                                        highResolution,
+                                        chartType,
+                                        ...(categories ? { categories } : {}),
+                                        ...(typeof fnArgs.aggregate === 'string' && fnArgs.aggregate !== 'none' ? { aggregate: fnArgs.aggregate } : {}),
+                                        ...(typeof fnArgs.agg_fn === 'string' ? { aggFn: fnArgs.agg_fn } : {}),
+                                        ...(typeof fnArgs.sort === 'string' && fnArgs.sort !== 'none' ? { sort: fnArgs.sort } : {}),
+                                        ...(typeof fnArgs.top_n === 'number' && Number.isFinite(fnArgs.top_n) ? { topN: fnArgs.top_n } : {}),
+                                        ...(fnArgs.show_trendline === true ? { showTrendline: true } : {}),
+                                        ...(validatedCorrelationX ? { correlationX: validatedCorrelationX } : {}),
+                                        ...(fnArgs.annotations && typeof fnArgs.annotations === 'object' ? { annotations: fnArgs.annotations } : {}),
+                                        ...(typeof fnArgs.x_label === 'string' && fnArgs.x_label.trim() ? { xLabel: fnArgs.x_label.trim() } : {}),
+                                        ...(typeof fnArgs.y_label === 'string' && fnArgs.y_label.trim() ? { yLabel: fnArgs.y_label.trim() } : {}),
+                                        ...(fnArgs.stacked === true ? { stacked: true } : {}),
+                                        ...(fnArgs.show_data_labels === true ? { showDataLabels: true } : {}),
+                                        ...(gaugeMin !== undefined ? { gaugeMin } : {}),
+                                        ...(gaugeMax !== undefined ? { gaugeMax } : {}),
+                                        series: validatedSeries
+                                    };
+
                                     actionsTaken.push({
                                         type: 'create_graph',
-                                        entity_id: validatedSeries[0]?.entity_id || 'graph',
+                                        entity_id: validatedSeries[0]?.entity_id || `graph.${chartType}`,
                                         service: 'graph.create',
-                                        data: {
-                                            title: fnArgs.title || 'Grafiek',
-                                            period,
-                                            highResolution,
-                                            chartType,
-                                            ...(gaugeMin !== undefined ? { gaugeMin } : {}),
-                                            ...(gaugeMax !== undefined ? { gaugeMax } : {}),
-                                            series: validatedSeries
-                                        },
+                                        data: graphPayload,
                                         result: 'success',
                                         executedLocally: false
                                     });
                                     toolResult = {
                                         success: true,
-                                        title: fnArgs.title || 'Grafiek',
-                                        period,
-                                        high_resolution: highResolution,
+                                        title: graphPayload.title,
                                         chart_type: chartType,
-                                        ...(gaugeMin !== undefined ? { gauge_min: gaugeMin } : {}),
-                                        ...(gaugeMax !== undefined ? { gauge_max: gaugeMax } : {}),
-                                        series: validatedSeries,
+                                        period,
+                                        series_count: validatedSeries.length,
                                         ...(previewStats.length > 0 ? { live_preview: previewStats } : {})
                                     };
                                 }
@@ -4630,14 +4912,12 @@ export async function runClientReActOrchestrator(
                                 : [];
                             const html = typeof fnArgs.html === 'string' ? fnArgs.html.trim() : '';
                             const height = typeof fnArgs.height === 'number' && Number.isFinite(fnArgs.height)
-                                ? Math.max(180, Math.min(520, Math.round(fnArgs.height)))
-                                : 290;
+                                ? Math.max(180, Math.min(640, Math.round(fnArgs.height)))
+                                : 320;
                             const htmlCheck = validateLiveWidgetHtml(html);
 
                             if (!htmlCheck.valid) {
                                 toolResult = { error: htmlCheck.error || 'Ongeldige widget HTML.' };
-                            } else if (rawIds.length === 0) {
-                                toolResult = { error: 'Geef minstens één bestaande Home Assistant entity_id op in entity_ids.' };
                             } else {
                                 const hasKnownDevices = Array.isArray(options.devices) && options.devices.length > 0;
                                 const deviceByLower = new Map<string, HADevice>();
@@ -4664,20 +4944,21 @@ export async function runClientReActOrchestrator(
 
                                 if (invalidIds.length > 0) {
                                     toolResult = {
-                                        error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Zoek eerst de exacte entity_ids op met search_home_entities.`
+                                        error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Zoek eerst de exacte entity_ids op met search_home_entities (of laat entity_ids weg voor een statische visualisatie met dataset).`
                                     };
                                 } else {
                                     actionsTaken.push({
                                         type: 'create_graph',
-                                        entity_id: validatedSeries[0]?.entity_id || 'widget',
+                                        entity_id: validatedSeries[0]?.entity_id || 'widget.custom',
                                         service: 'graph.create',
                                         data: {
-                                            title: fnArgs.title || 'Live Widget',
+                                            title: fnArgs.title || 'Custom Visualisatie',
                                             period: '15m',
-                                            highResolution: true,
+                                            highResolution: validatedSeries.length > 0,
                                             chartType: 'widget',
                                             widgetHtml: html,
                                             widgetHeight: height,
+                                            ...(fnArgs.dataset !== undefined ? { widgetData: fnArgs.dataset } : {}),
                                             series: validatedSeries
                                         },
                                         result: 'success',
@@ -4686,13 +4967,298 @@ export async function runClientReActOrchestrator(
                                     toolResult = {
                                         success: true,
                                         rendered_in_app: true,
-                                        title: fnArgs.title || 'Live Widget',
+                                        title: fnArgs.title || 'Custom Visualisatie',
                                         entity_ids: validatedSeries.map((s) => s.entity_id),
+                                        has_dataset: fnArgs.dataset !== undefined,
                                         height,
-                                        live_updates: '1s WebSocket push via window.onButlerData()',
-                                        message: `Live maatwerk-widget "${fnArgs.title || 'Live Widget'}" aangemaakt en direct gekoppeld aan Home Assistant!`
+                                        message: `Maatwerk-visualisatie "${fnArgs.title || 'Custom Visualisatie'}" aangemaakt en direct geopend op de Grafieken-pagina!`
                                     };
                                 }
+                            }
+                        } else if (fnName === 'manage_graphs') {
+                            const STORAGE_KEY = 'butler_graphs';
+                            const loadStoredGraphs = (): any[] => {
+                                try {
+                                    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
+                                    const parsed = raw ? JSON.parse(raw) : [];
+                                    return Array.isArray(parsed) ? parsed : [];
+                                } catch {
+                                    return [];
+                                }
+                            };
+                            const saveStoredGraphs = (list: any[]) => {
+                                try {
+                                    if (typeof localStorage !== 'undefined') {
+                                        localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+                                    }
+                                    if (typeof window !== 'undefined') {
+                                        window.dispatchEvent(new CustomEvent('butler-graphs-updated', { detail: list }));
+                                    }
+                                } catch { }
+                            };
+
+                            const action = String(fnArgs.action || 'list').trim().toLowerCase();
+                            const existing = loadStoredGraphs();
+
+                            if (action === 'list') {
+                                toolResult = {
+                                    success: true,
+                                    count: existing.length,
+                                    graphs: existing.map((g: any, idx: number) => ({
+                                        index: idx + 1,
+                                        id: g.id,
+                                        title: g.title,
+                                        chart_type: g.chartType || 'line',
+                                        period: g.period,
+                                        aggregate: g.aggregate || 'none',
+                                        series: (g.series || []).map((s: any) => ({
+                                            label: s.label,
+                                            source: s.source || 'history',
+                                            entity_id: s.entity_id || null
+                                        }))
+                                    }))
+                                };
+                            } else if (action === 'clear_all') {
+                                saveStoredGraphs([]);
+                                actionsTaken.push({
+                                    type: 'manage_graphs',
+                                    entity_id: 'graphs.all',
+                                    service: 'graph.manage',
+                                    data: { action: 'clear_all', removed_count: existing.length },
+                                    result: 'success',
+                                    executedLocally: true
+                                });
+                                toolResult = { success: true, removed_count: existing.length, message: `Alle ${existing.length} grafieken verwijderd.` };
+                            } else {
+                                const targetId = typeof fnArgs.graph_id === 'string' ? fnArgs.graph_id.trim() : '';
+                                const titleMatch = typeof fnArgs.title_match === 'string' ? fnArgs.title_match.trim().toLowerCase() : '';
+                                const idx = existing.findIndex((g: any) =>
+                                    (targetId && g.id === targetId) ||
+                                    (!targetId && titleMatch && String(g.title || '').toLowerCase().includes(titleMatch))
+                                );
+                                // If neither ID nor title_match given and only 1 graph exists (or user says "de laatste"), target newest
+                                const resolvedIdx = idx >= 0 ? idx : ((!targetId && !titleMatch && existing.length > 0) ? existing.length - 1 : -1);
+
+                                if (resolvedIdx < 0) {
+                                    toolResult = {
+                                        error: 'Geen overeenkomende grafiek gevonden. Roep eerst manage_graphs(action="list") aan om de exacte IDs en titels te zien.',
+                                        available_titles: existing.map((g: any) => ({ id: g.id, title: g.title }))
+                                    };
+                                } else if (action === 'delete') {
+                                    const removed = existing[resolvedIdx];
+                                    const updated = existing.filter((_: any, i: number) => i !== resolvedIdx);
+                                    saveStoredGraphs(updated);
+                                    actionsTaken.push({
+                                        type: 'manage_graphs',
+                                        entity_id: removed.id,
+                                        service: 'graph.manage',
+                                        data: { action: 'delete', title: removed.title },
+                                        result: 'success',
+                                        executedLocally: true
+                                    });
+                                    toolResult = { success: true, deleted_id: removed.id, deleted_title: removed.title, remaining: updated.length };
+                                } else if (action === 'update') {
+                                    const u = fnArgs.updates || {};
+                                    const current = existing[resolvedIdx];
+                                    const patched: any = {
+                                        ...current,
+                                        ...(typeof u.title === 'string' && u.title.trim() ? { title: u.title.trim() } : {}),
+                                        ...(typeof u.subtitle === 'string' ? { subtitle: u.subtitle.trim() } : {}),
+                                        ...(typeof u.chart_type === 'string' ? { chartType: normalizeChartType(u.chart_type) } : {}),
+                                        ...(typeof u.period === 'string' && u.period.trim() ? { period: u.period.trim() } : {}),
+                                        ...(typeof u.aggregate === 'string' ? { aggregate: u.aggregate } : {}),
+                                        ...(typeof u.agg_fn === 'string' ? { aggFn: u.agg_fn } : {}),
+                                        ...(typeof u.sort === 'string' ? { sort: u.sort } : {}),
+                                        ...(typeof u.top_n === 'number' ? { topN: u.top_n } : {}),
+                                        ...(typeof u.show_trendline === 'boolean' ? { showTrendline: u.show_trendline } : {}),
+                                        ...(typeof u.stacked === 'boolean' ? { stacked: u.stacked } : {}),
+                                        ...(typeof u.show_data_labels === 'boolean' ? { showDataLabels: u.show_data_labels } : {}),
+                                        ...(typeof u.high_resolution === 'boolean' ? { highResolution: u.high_resolution } : {}),
+                                        ...(typeof u.x_label === 'string' ? { xLabel: u.x_label } : {}),
+                                        ...(typeof u.y_label === 'string' ? { yLabel: u.y_label } : {}),
+                                        ...(typeof u.gauge_min === 'number' ? { gaugeMin: u.gauge_min } : {}),
+                                        ...(typeof u.gauge_max === 'number' ? { gaugeMax: u.gauge_max } : {}),
+                                        ...(u.annotations && typeof u.annotations === 'object' ? { annotations: u.annotations } : {})
+                                    };
+                                    const updated = existing.map((g: any, i: number) => (i === resolvedIdx ? patched : g));
+                                    saveStoredGraphs(updated);
+                                    actionsTaken.push({
+                                        type: 'manage_graphs',
+                                        entity_id: patched.id,
+                                        service: 'graph.manage',
+                                        data: { action: 'update', title: patched.title, chartType: patched.chartType },
+                                        result: 'success',
+                                        executedLocally: true
+                                    });
+                                    toolResult = {
+                                        success: true,
+                                        updated_id: patched.id,
+                                        title: patched.title,
+                                        chart_type: patched.chartType || 'line',
+                                        period: patched.period,
+                                        supported_chart_types: ALL_CHART_TYPES.length
+                                    };
+                                } else {
+                                    toolResult = { error: `Onbekende manage_graphs actie "${action}". Gebruik list, update, delete of clear_all.` };
+                                }
+                            }
+                        } else if (fnName === 'query_ha_data_batch') {
+                            const mode = String(fnArgs.mode || 'snapshot_group').trim().toLowerCase();
+
+                            if (mode === 'snapshot_group') {
+                                const dom = typeof fnArgs.domain === 'string' ? fnArgs.domain.trim().toLowerCase() : '';
+                                const dc = typeof fnArgs.device_class === 'string' ? fnArgs.device_class.trim().toLowerCase() : '';
+                                const areaQ = typeof fnArgs.area_query === 'string' ? fnArgs.area_query.trim().toLowerCase() : '';
+                                const nameQ = typeof fnArgs.name_query === 'string' ? fnArgs.name_query.trim().toLowerCase() : '';
+                                const unitQ = typeof fnArgs.unit_filter === 'string' ? fnArgs.unit_filter.trim().toLowerCase() : '';
+                                const sortDir = fnArgs.sort === 'asc' ? 'asc' : 'desc';
+                                const limit = Math.max(1, Math.min(50, Number(fnArgs.limit) || 20));
+
+                                const matched = (options.devices || [])
+                                    .filter(d => {
+                                        if (!d?.entity_id) return false;
+                                        if (dom && !d.entity_id.toLowerCase().startsWith(`${dom}.`)) return false;
+                                        const devClass = String(d.attributes?.device_class || '').toLowerCase();
+                                        if (dc && devClass !== dc) return false;
+                                        if (unitQ) {
+                                            const u = String(d.attributes?.unit_of_measurement || '').toLowerCase();
+                                            if (!u.includes(unitQ)) return false;
+                                        }
+                                        if (areaQ) {
+                                            const a = String(d.area_name || '').toLowerCase();
+                                            if (!a.includes(areaQ)) return false;
+                                        }
+                                        if (nameQ) {
+                                            const hay = buildDeviceSearchHaystack(d);
+                                            if (!hay.includes(nameQ)) return false;
+                                        }
+                                        const num = Number(String(d.state ?? '').trim());
+                                        return Number.isFinite(num);
+                                    })
+                                    .map(d => ({
+                                        entity_id: d.entity_id,
+                                        friendly_name: d.attributes?.friendly_name || d.entity_id,
+                                        area: d.area_name || null,
+                                        value: Number(String(d.state).trim()),
+                                        unit: d.attributes?.unit_of_measurement || '',
+                                        device_class: d.attributes?.device_class || null
+                                    }));
+
+                                matched.sort((a, b) => sortDir === 'asc' ? a.value - b.value : b.value - a.value);
+                                const sliced = matched.slice(0, limit);
+                                const vals = sliced.map(m => m.value);
+                                const sum = vals.reduce((a, b) => a + b, 0);
+
+                                toolResult = {
+                                    success: true,
+                                    mode: 'snapshot_group',
+                                    total_matching: matched.length,
+                                    returned: sliced.length,
+                                    summary: vals.length > 0 ? {
+                                        sum: Number(sum.toFixed(3)),
+                                        avg: Number((sum / vals.length).toFixed(3)),
+                                        min: Math.min(...vals),
+                                        max: Math.max(...vals)
+                                    } : null,
+                                    entities: sliced
+                                };
+                            } else if (mode === 'multi_history') {
+                                if (!options.haUrl || !options.haToken) {
+                                    toolResult = { error: 'Home Assistant is niet verbonden.' };
+                                } else {
+                                    const ids: string[] = Array.isArray(fnArgs.entity_ids)
+                                        ? fnArgs.entity_ids.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 8)
+                                        : [];
+                                    if (ids.length === 0) {
+                                        toolResult = { error: 'Geef 1 tot 8 entity_ids op voor multi_history.' };
+                                    } else {
+                                        const pMs = resolvePeriodMs(fnArgs.period || '24h');
+                                        const startIso = new Date(Date.now() - pMs).toISOString();
+                                        const token = sanitizeHAToken(options.haToken);
+                                        const bucketMode = (fnArgs.bucket && fnArgs.bucket !== 'none') ? fnArgs.bucket : 'none';
+
+                                        const results = await Promise.all(ids.map(async (eid) => {
+                                            try {
+                                                const url = `${buildHAUrl(`/api/history/period/${encodeURIComponent(startIso)}`, options.haUrl!)}?filter_entity_id=${encodeURIComponent(eid)}&minimal_response=1&no_attributes=1`;
+                                                const res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${token}` } }, 20000);
+                                                if (!res.ok) return { entity_id: eid, error: `HTTP ${res.status}` };
+                                                const raw = await res.json();
+                                                const arr: any[] = Array.isArray(raw?.[0]) ? raw[0] : [];
+                                                const pts = arr
+                                                    .map(p => ({ x: new Date(p.last_changed || p.last_updated).getTime(), y: Number(String(p.state ?? '').trim()) }))
+                                                    .filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+                                                if (pts.length === 0) return { entity_id: eid, points: 0 };
+                                                const vals = pts.map(p => p.y);
+                                                const sorted = [...vals].sort((a, b) => a - b);
+                                                const sum = vals.reduce((a, b) => a + b, 0);
+                                                const dev = options.devices.find(d => d.entity_id === eid);
+                                                const entry: any = {
+                                                    entity_id: eid,
+                                                    friendly_name: dev?.attributes?.friendly_name || eid,
+                                                    unit: dev?.attributes?.unit_of_measurement || '',
+                                                    points: pts.length,
+                                                    min: Number(sorted[0].toFixed(3)),
+                                                    max: Number(sorted[sorted.length - 1].toFixed(3)),
+                                                    avg: Number((sum / vals.length).toFixed(3)),
+                                                    median: Number(sorted[Math.floor(sorted.length / 2)].toFixed(3)),
+                                                    delta: Number((vals[vals.length - 1] - vals[0]).toFixed(3)),
+                                                    start: vals[0],
+                                                    end: vals[vals.length - 1]
+                                                };
+                                                if (bucketMode !== 'none') {
+                                                    const agg = aggregateTimeSeries(pts, bucketMode as any, 'avg', 2);
+                                                    entry.buckets = agg.points.slice(0, 48);
+                                                }
+                                                return entry;
+                                            } catch (e: any) {
+                                                return { entity_id: eid, error: e?.message || 'netwerkfout' };
+                                            }
+                                        }));
+                                        toolResult = { success: true, mode: 'multi_history', period: fnArgs.period || '24h', results };
+                                    }
+                                }
+                            } else if (mode === 'long_term_stats') {
+                                if (!options.haWebSocket || typeof options.haWebSocket.sendMessage !== 'function') {
+                                    toolResult = { error: 'Home Assistant WebSocket is niet actief voor lange-termijn statistieken; gebruik mode="multi_history" of create_graph met source="history".' };
+                                } else {
+                                    const ids: string[] = Array.isArray(fnArgs.entity_ids)
+                                        ? fnArgs.entity_ids.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 8)
+                                        : [];
+                                    if (ids.length === 0) {
+                                        toolResult = { error: 'Geef 1 tot 8 entity_ids op voor long_term_stats.' };
+                                    } else {
+                                        const pMs = resolvePeriodMs(fnArgs.period || '30d');
+                                        const startIso = new Date(Date.now() - pMs).toISOString();
+                                        const endIso = new Date().toISOString();
+                                        const statPeriod = fnArgs.stat_period || (pMs <= 48 * 3600 * 1000 ? 'hour' : pMs <= 90 * 24 * 3600 * 1000 ? 'day' : 'month');
+                                        const statType = fnArgs.stat_type || 'mean';
+                                        try {
+                                            const wsRes: any = await options.haWebSocket.sendMessage({
+                                                type: 'recorder/statistics_during_period',
+                                                start_time: startIso,
+                                                end_time: endIso,
+                                                statistic_ids: ids,
+                                                period: statPeriod,
+                                                types: Array.from(new Set([statType, 'mean', 'min', 'max', 'change', 'sum', 'state']))
+                                            });
+                                            const results = ids.map(eid => {
+                                                const rows: any[] = Array.isArray(wsRes?.[eid]) ? wsRes[eid] : [];
+                                                const points = rows.map(r => ({
+                                                    start: typeof r.start === 'number' ? new Date(r.start > 1e12 ? r.start : r.start * 1000).toISOString() : r.start,
+                                                    value: r[statType] ?? r.mean ?? r.change ?? r.state ?? r.sum ?? null,
+                                                    min: r.min ?? null,
+                                                    max: r.max ?? null
+                                                }));
+                                                return { entity_id: eid, count: points.length, stat_period: statPeriod, stat_type: statType, rows: points.slice(-60) };
+                                            });
+                                            toolResult = { success: true, mode: 'long_term_stats', period: fnArgs.period || '30d', results };
+                                        } catch (e: any) {
+                                            toolResult = { error: `Lange-termijn statistieken ophalen mislukt: ${e?.message || 'onbekende fout'}` };
+                                        }
+                                    }
+                                }
+                            } else {
+                                toolResult = { error: `Onbekende query_ha_data_batch mode "${mode}". Gebruik snapshot_group, multi_history of long_term_stats.` };
                             }
                         } else if (fnName === 'report_capability_gap') {
                             const gapData = {
