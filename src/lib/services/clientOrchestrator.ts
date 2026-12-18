@@ -37,6 +37,13 @@ import {
     resolveHomeOrUserCoordinates
 } from '../../utils/graphData';
 import { validateLiveWidgetHtml } from '../../utils/liveWidgetSandbox';
+import {
+    verifyResponseAgainstReceipts,
+    sanitizeVisualCardAgainstReceipts,
+    buildLiveCapabilityManifest,
+    detectUserPressurePrompt,
+    FailedToolRecord
+} from './honestyGuard';
 import { supabase } from '../supabase';
 import {
     AIProvider,
@@ -811,6 +818,28 @@ const ORCHESTRATOR_TOOLS = [
                     height: { type: 'number', description: 'Hoogte in pixels (180 tot 520, standaard 290).' }
                 },
                 required: ['title', 'entity_ids', 'html']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'report_capability_gap',
+            description: 'Meld een eerlijke, transparante beperking wanneer je iets NIET kunt uitvoeren (ontbrekende Home Assistant-entiteit, niet-gekoppelde dienst, platformbeperking op dit toestel, ontbrekende permissie, aanhoudende API-fout of niet-bestaande functie). Roep deze tool ALTIJD aan i.p.v. te doen alsof iets gelukt is of een statisch nep-kaartje te tonen!',
+            parameters: {
+                type: 'object',
+                properties: {
+                    requested_action: { type: 'string', description: 'Korte omschrijving van wat de gebruiker vroeg.' },
+                    reason: { type: 'string', description: 'Eerlijke, concrete reden waarom dit nu niet uitgevoerd kan worden.' },
+                    missing_requirement: { type: 'string', description: 'Optioneel: wat er exact ontbreekt (bv. ontbrekende HA-integratie, sensor, permissie of koppeling).' },
+                    closest_alternative: { type: 'string', description: 'Optioneel: het beste echte alternatief dat Butler nu wél betrouwbaar kan uitvoeren.' },
+                    category: {
+                        type: 'string',
+                        enum: ['missing_entity', 'platform_limit', 'missing_integration', 'unsupported_feature', 'permission_required', 'api_error'],
+                        description: 'Categorie van de beperking.'
+                    }
+                },
+                required: ['requested_action', 'reason']
             }
         }
     },
@@ -2126,13 +2155,27 @@ function selectInitialContextEntities(
 // -------------------------------------------------------------
 // 9. Clean LLM-First System Prompt
 // -------------------------------------------------------------
-function buildSystemPrompt(options: ClientOrchestratorOptions, includeSettingsTools = false): string {
+function buildSystemPrompt(
+    options: ClientOrchestratorOptions,
+    includeSettingsTools = false,
+    activeToolNames: string[] = []
+): string {
     const { language, location, devices, userMessage, connectionId } = options;
     const now = new Date();
     const timeStr = now.toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
     const dateStr = now.toLocaleDateString('nl-BE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 
     const ctx = selectInitialContextEntities(userMessage, devices, connectionId);
+    const capabilityManifest = buildLiveCapabilityManifest({
+        hasHA: Boolean(options.haUrl && options.haToken),
+        entityCount: Array.isArray(devices) ? devices.length : 0,
+        hasButlerPresenceTracker: Array.isArray(devices) && devices.some((d) => d.entity_id.startsWith('device_tracker.butler_')),
+        activeToolNames
+    });
+    const isUserPressuring = detectUserPressurePrompt(userMessage);
+    const antiPressureBlock = isUserPressuring
+        ? `\n⚠️ ANTI-DRUK EERLIJKHEIDSREGEL: De gebruiker geeft aan dat iets niet werkte of dringt aan op een nieuwe poging. Geef NOOIT toe aan druk door succes te veinzen. Controleer exact wat er misging of ontbreekt, roep de juiste tool echt opnieuw aan óf meld de echte oorzaak via \`report_capability_gap\`.`
+        : '';
     const storedMems = getStoredMemories(connectionId).map(m => `- ${m.content}`).join('\n') || '- Geen voorkeuren opgeslagen.';
     const locationContext = location
         ? `Coördinaten: ${location.lat.toFixed(4)}, ${location.lon.toFixed(4)}`
@@ -2188,6 +2231,8 @@ ${ctx.relevantEntitiesSection}
 
 ### PERSOONLIJK GEHEUGEN:
 ${storedMems}
+
+${capabilityManifest}${antiPressureBlock}
 
 ### RICHTLIJNEN:
 1. Gebruik altijd je tools om actuele data op te halen of acties uit te voeren — verzin nooit waarden en beweer nooit dat een functie of sensor ontbreekt zonder eerst \`search_home_entities\` (en eventueel zonder filters voor een volledige apparaatinventaris) te raadplegen. Je hebt toegang tot ALLE Home Assistant-data inclusief diagnostische sensoren (zoals printer-toner/inkt, batterijpercentages, signaalsterkte, firmware, tellers en attributen).
@@ -2655,7 +2700,7 @@ function selectRelevantTools(
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const hasActiveRecipe = Boolean(getActiveRecipeSession());
 
-    // Core always-available tools (fast smart-home, automations, graphs & live custom widgets, phone hardware/media/apps, live search)
+    // Core always-available tools (fast smart-home, automations, graphs & live custom widgets, honest gap reporting, phone hardware/media/apps, live search)
     const selectedNames = new Set<string>([
         'control_home_device',
         'search_home_entities',
@@ -2663,6 +2708,7 @@ function selectRelevantTools(
         'create_home_assistant_automation',
         'create_graph',
         'create_live_widget',
+        'report_capability_gap',
         'control_phone',
         'google_search'
     ]);
@@ -3251,7 +3297,11 @@ export async function runClientReActOrchestrator(
     let hasVisionInConversation = hasAttachments;
 
     const activeTools = selectRelevantTools(options, includeSettingsTools, effectiveEffort);
-    const systemPrompt = buildSystemPrompt(options, includeSettingsTools);
+    const systemPrompt = buildSystemPrompt(
+        options,
+        includeSettingsTools,
+        activeTools.map((t: any) => t?.function?.name).filter(Boolean)
+    );
 
     // Ensure alternating clean message history (no consecutive duplicate roles or empty messages)
     const messages: any[] = [{ role: 'system', content: systemPrompt }];
@@ -3338,6 +3388,9 @@ export async function runClientReActOrchestrator(
     const MAX_TURNS = 5;
     let turn = 0;
     let finalResponseText = '';
+    let honestyRepairUsed = false;
+    const failedToolsThisTurn: FailedToolRecord[] = [];
+    const failedToolCounts = new Map<string, number>();
 
     while (turn < MAX_TURNS) {
         turn++;
@@ -4641,6 +4694,31 @@ export async function runClientReActOrchestrator(
                                     };
                                 }
                             }
+                        } else if (fnName === 'report_capability_gap') {
+                            const gapData = {
+                                requested_action: String(fnArgs.requested_action || options.userMessage || 'Gevraagde actie').trim(),
+                                reason: String(fnArgs.reason || 'Deze actie wordt momenteel niet ondersteund.').trim(),
+                                missing_requirement: typeof fnArgs.missing_requirement === 'string' && fnArgs.missing_requirement.trim()
+                                    ? fnArgs.missing_requirement.trim()
+                                    : undefined,
+                                closest_alternative: typeof fnArgs.closest_alternative === 'string' && fnArgs.closest_alternative.trim()
+                                    ? fnArgs.closest_alternative.trim()
+                                    : undefined,
+                                category: typeof fnArgs.category === 'string' ? fnArgs.category : 'unsupported_feature'
+                            };
+                            actionsTaken.push({
+                                type: 'capability_gap',
+                                entity_id: 'butler.capability_gap',
+                                service: 'butler.report_capability_gap',
+                                data: gapData,
+                                result: 'success',
+                                executedLocally: true
+                            });
+                            toolResult = {
+                                reported: true,
+                                ...gapData,
+                                instruction: 'Geef nu een kort, eerlijk en behulpzaam antwoord in gewone mensentaal (het beperkingen-kaartje wordt al netjes getoond).'
+                            };
                         } else if (fnName === 'run_proactive_worker') {
                             if (!options.connectionId) {
                                 toolResult = { error: 'Geen actieve connectie om proactieve worker op uit te voeren.' };
@@ -4791,6 +4869,23 @@ export async function runClientReActOrchestrator(
                 })
             );
 
+            // Track failed tools (Pillar 5: Anti-Pressure & Repeated-Failure Guardrail)
+            for (const tr of toolResults) {
+                const errStr =
+                    (tr.result && typeof tr.result === 'object' && typeof tr.result.error === 'string' && tr.result.error) ||
+                    (tr.result && typeof tr.result === 'object' && tr.result.success === false && typeof tr.result.message === 'string' && tr.result.message) ||
+                    '';
+                if (errStr) {
+                    failedToolsThisTurn.push({ tool: tr.fnName, error: errStr.slice(0, 220) });
+                    const prevCount = (failedToolCounts.get(tr.fnName) || 0) + 1;
+                    failedToolCounts.set(tr.fnName, prevCount);
+                    if (prevCount >= 2 && tr.result && typeof tr.result === 'object') {
+                        tr.result.anti_loop_honesty_notice =
+                            `Tool "${tr.fnName}" is nu ${prevCount}x mislukt. Probeer NIET blind opnieuw en veinst GEEN succes — meld de exacte fout eerlijk aan de gebruiker via report_capability_gap.`;
+                    }
+                }
+            }
+
             // Append pure JSON tool results (NO forced Dutch stop-instruction breaking multi-step plans!)
             for (const tr of toolResults) {
                 messages.push({
@@ -4828,8 +4923,25 @@ export async function runClientReActOrchestrator(
             continue;
         }
 
-        // Natural language final answer
-        finalResponseText = (assistantMsg.content || '').trim();
+        // Natural language final answer — run deterministic Action-Receipt Verifier (Pillar 1)!
+        const candidateText = (assistantMsg.content || '').trim();
+        const verification = verifyResponseAgainstReceipts(candidateText, actionsTaken, failedToolsThisTurn);
+        if (!verification.passed && !honestyRepairUsed && turn < MAX_TURNS) {
+            honestyRepairUsed = true;
+            log(`🛡️ [HonestyGuard] Blocked unverified execution claim (${verification.violations.map(v => v.domain).join(', ')}) — forcing honest self-correction`);
+            messages.push(assistantMsg);
+            messages.push({
+                role: 'user',
+                content: verification.correctionDirective
+            });
+            continue;
+        }
+
+        finalResponseText = candidateText;
+        if (!verification.passed) {
+            log(`🛡️ [HonestyGuard] Hard fallback notice attached for unverified claim (${verification.violations.map(v => v.domain).join(', ')})`);
+            finalResponseText = `⚠️ Let op: deze actie kon niet geverifieerd worden uitgevoerd.\n\n${candidateText}`;
+        }
         log(`✅ ReAct finished in turn ${turn} (${finalResponseText.length} chars)`);
         break;
     }
@@ -4872,12 +4984,13 @@ export async function runClientReActOrchestrator(
     }
 
     const parsedOutput = parseDualChannelResponse(finalResponseText);
-    for (const card of parsedOutput.visualCards) {
+    for (const rawCard of parsedOutput.visualCards) {
+        const sanitizedCard = sanitizeVisualCardAgainstReceipts(rawCard, actionsTaken);
         actionsTaken.push({
             type: 'visual_card',
-            entity_id: card.title || 'visual_card',
+            entity_id: sanitizedCard.title || 'visual_card',
             service: 'ui.visual_card',
-            data: card,
+            data: sanitizedCard,
             result: 'success',
             executedLocally: true
         });

@@ -969,6 +969,58 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                           );
                         }
 
+                        // F3. Honest Capability Gap Card (Pillar 2 — transparent explanation when Butler cannot do something)
+                        if (a.type === 'capability_gap' && a.data) {
+                          const catLabels: Record<string, string> = {
+                            missing_entity: 'Ontbrekende sensor/entiteit',
+                            platform_limit: 'Apparaatbeperking',
+                            missing_integration: 'Koppeling ontbreekt',
+                            unsupported_feature: 'Nog niet ondersteund',
+                            permission_required: 'Toestemming vereist',
+                            api_error: 'Technische fout'
+                          };
+                          return (
+                            <div
+                              key={i}
+                              className="chat-widget-card"
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '8px',
+                                padding: '12px 14px',
+                                borderRadius: '14px',
+                                background: 'rgba(245, 158, 11, 0.1)',
+                                border: '1px solid rgba(245, 158, 11, 0.38)'
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                <div style={{ fontSize: '0.86rem', fontWeight: 700, color: '#fde68a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <span>⚠️</span>
+                                  <span>Dit kan ik (nog) niet</span>
+                                </div>
+                                {a.data.category && (
+                                  <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(245,158,11,0.2)', color: '#fcd34d' }}>
+                                    {catLabels[a.data.category] || 'Beperking'}
+                                  </span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: '0.8rem', color: '#f8fafc', lineHeight: 1.45 }}>
+                                <strong>Reden:</strong> {a.data.reason}
+                              </div>
+                              {a.data.missing_requirement && (
+                                <div style={{ fontSize: '0.76rem', color: '#cbd5e1', lineHeight: 1.4 }}>
+                                  <strong>Wat ontbreekt:</strong> {a.data.missing_requirement}
+                                </div>
+                              )}
+                              {a.data.closest_alternative && (
+                                <div style={{ fontSize: '0.76rem', color: '#a7f3d0', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.28)', borderRadius: '8px', padding: '7px 9px', lineHeight: 1.4 }}>
+                                  <strong>💡 Wel mogelijk:</strong> {a.data.closest_alternative}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
                         // G0. Glanceable Visual Summary Card (KPI highlights, key-value rows, compact tables)
                         if (a.type === 'visual_card' && a.data) {
                           const card = a.data;
