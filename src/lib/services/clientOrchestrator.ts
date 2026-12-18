@@ -36,6 +36,7 @@ import {
     normalizeWeatherMetric,
     resolveHomeOrUserCoordinates
 } from '../../utils/graphData';
+import { validateLiveWidgetHtml } from '../../utils/liveWidgetSandbox';
 import { supabase } from '../supabase';
 import {
     AIProvider,
@@ -781,9 +782,35 @@ const ORCHESTRATOR_TOOLS = [
                     },
                     period: { type: 'string', enum: ['5m', '15m', '30m', '1h', '6h', '12h', '24h', '48h', '7d', '14d', '30d'], description: 'Tijdsperiode voor historische + weer-grafieken (standaard 24h). Gebruik "5m", "15m" of "30m" voor korte hoge-resolutie / live grafieken.' },
                     high_resolution: { type: 'boolean', description: 'Zet op true voor 1-seconde hoge resolutie met live WebSocket-streaming (ideaal voor 5m/15m/30m P1-meter of vermogen).' },
-                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar'], description: 'Grafiektype: "stepline" voor uurtarieven/kwartierprijzen, "line" voor vloeiende sensoren/weer/P1, "bar" voor balken.' }
+                    chart_type: { type: 'string', enum: ['line', 'stepline', 'bar', 'gauge'], description: 'Grafiektype: "line" voor vloeiende sensoren/weer/P1, "stepline" voor uurtarieven, "bar" voor balken, "gauge" voor een directe live 1s ronde teller/snelheidsmeter (gebruik bv. formula="x / 1000", unit="kW", decimals=2, gauge_min=0, gauge_max=10 voor P1 in kW!).' },
+                    gauge_min: { type: 'number', description: 'Alleen bij chart_type="gauge": minimumwaarde op de schaal (standaard 0).' },
+                    gauge_max: { type: 'number', description: 'Alleen bij chart_type="gauge": maximumwaarde op de schaal (bv. 10 voor kW of 100 voor %).' }
                 },
                 required: ['title']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'create_live_widget',
+            description: 'Laat jou (Butler) ZELF een volledig maatwerk, live bijwerkende visuele widget bouwen en direct renderen (HTML + inline SVG + CSS + JS in een veilige sandbox met live 1-seconde Home Assistant data via window.onButlerData!). Gebruik dit wanneer de gebruiker vraagt om een op maat gemaakte visuele teller, 3-fase vermogensmeter, energie-flow diagram, cockpit-wijzerplaat, voortgangsring of eigen dashboard-widget die verder gaat dan een standaard lijngrafiek. (Voor een snelle enkelvoudige ronde teller mag je ook create_graph met chart_type="gauge" gebruiken, of create_live_widget voor volledig eigen ontwerp.)',
+            parameters: {
+                type: 'object',
+                properties: {
+                    title: { type: 'string', description: 'Titel van de live widget.' },
+                    entity_ids: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Lijst van exacte, bestaande Home Assistant entity_ids die live (elke seconde via WebSocket) naar de widget worden gestreamd (bv. ["sensor.p1_netto_vermogen"]).'
+                    },
+                    html: {
+                        type: 'string',
+                        description: 'Zelfstandige dark-mode HTML + <style> + SVG + <script> (max 35KB, GEEN fetch/WebSocket/externe URLs). Gebruik window.onButlerData(function(entities, meta) { const e = entities["sensor.xxx"]; ... }) waarbij elk object { state, numeric, unit, friendly_name, attributes, last_updated } bevat en elke seconde live ververst wordt!'
+                    },
+                    height: { type: 'number', description: 'Hoogte in pixels (180 tot 520, standaard 290).' }
+                },
+                required: ['title', 'entity_ids', 'html']
             }
         }
     },
@@ -2178,7 +2205,7 @@ ${deviceGuideline}
 7. Controleer bij prijzen, eenheden en sensoren altijd de daadwerkelijke eenheid (€/kWh vs €/m³ vs €/liter) en naam voordat je antwoordt.
 8. Voor een camera-snapshot analyseer je het meegestuurde beeld nauwkeurig en beschrijf je wat je ziet.
 9. **Adaptief redeneren**: Behandel snelle dagelijkse vragen direct zelf. Alleen bij complexe vragen (meerstaps-optimalisatie, complexe automatiseringen, programmeren, wiskunde/logica, diepe analyse of hoog-risico advies) roep je \`consult_deep_reasoner\` aan met alle relevante context (nadat je eventuele live data eerst hebt opgehaald).
-10. **Interactieve Multi-Source & Berekende Grafieken (\`create_graph\`)**: Gebruik nooit verzonnen Home Assistant \`entity_id\`s. Je KUNT wél moeiteloos **Home Assistant sensoren (\`source: "history"\` / \`"attribute"\`) én lokaal buitenweer via Open-Meteo (\`source: "weather"\`, met \`weather_metric\`: \`temperature_2m\`, \`relative_humidity_2m\`, \`dew_point_2m\`, \`precipitation\`, \`wind_speed_10m\`, \`cloud_cover\`, \`surface_pressure\`, \`shortwave_radiation\`) op dezelfde grafiek combineren**! Gebruik daarbij \`yAxis: "left"\` (bv. voor \`°C\`) en \`yAxis: "right"\` (bv. voor \`%\`) zodat temperatuur en luchtvochtigheid (binnen én buiten) haarscherp op één dual-axis grafiek verschijnen. Voor uurprijzen of vooruitzichten uit HA-attributen zoek je eerst de echte bronentiteit op en geef je \`source: "attribute"\`, \`attribute_paths\`, \`formula\` en \`chart_type: "stepline"\` mee.
+10. **Interactieve Grafieken & Zelfgebouwde Live Widgets (\`create_graph\`, \`create_live_widget\`)**: Gebruik nooit verzonnen Home Assistant \`entity_id\`s. Met \`create_graph\` kun je HA-sensoren (\`source: "history"\` / \`"attribute"\`), lokaal buitenweer (\`source: "weather"\`), hoge-resolutie 1-seconde grafieken (\`5m\`/\`15m\`/\`30m\`) én directe ronde tellers (\`chart_type: "gauge"\`, bv. \`formula: "x / 1000"\`, \`unit: "kW"\`) maken. Vraagt de gebruiker om een **maatwerk live widget** (bv. ronde teller met eigen ontwerp, 3-fase vermogensmeter, energie-flow diagram of cockpit-meter), bouw deze dan **zelf** met \`create_live_widget\` (HTML/SVG/CSS/JS gekoppeld aan echte HA-sensoren via \`window.onButlerData()\`). Beweer NOOIT dat je een grafiek of live widget hebt gemaakt tenzij \`create_graph\` of \`create_live_widget\` daadwerkelijk \`success: true\` teruggaf!
 11. **Home Assistant Automatiseringen (\`create_home_assistant_automation\`) — STRENGE WAARHEIDSREGEL**:
     - Wanneer de gebruiker vraagt om een regel, schema, voorwaarde of eenmalige actie (zoals *"zorg ervoor dat de lamp aangaat als ik thuiskom, enkel voor vanavond"*), zoek je eerst de echte \`entity_id\`s op met \`search_home_entities\` (bv. \`person.xxx\`, \`light.xxx\`) en roep je DIRECT \`create_home_assistant_automation\` aan (met \`one_time: true\` en \`expires_at\` als het eenmalig is!).
     - **VERBOD:** Beweer NOOIT dat een automatisering is opgeslagen, ingesteld of actief is (en toon NOOIT een \`"Actief"\`-badge in \`<card>\`) tenzij \`create_home_assistant_automation\` letterlijk \`verified_in_ha: true\` heeft teruggegeven! Vraag de gebruiker ook NOOIT om zelf YAML uit een analyse over te plakken. Als de tool een validatie- of Home Assistant-fout teruggeeft, los de fout dan direct op en probeer de tool opnieuw; mislukt het definitief, zeg dat dan eerlijk met de exacte oorzaak.
@@ -2628,13 +2655,14 @@ function selectRelevantTools(
     const hasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0;
     const hasActiveRecipe = Boolean(getActiveRecipeSession());
 
-    // Core always-available tools (fast smart-home, automations, graphs, phone hardware/media/apps, live search)
+    // Core always-available tools (fast smart-home, automations, graphs & live custom widgets, phone hardware/media/apps, live search)
     const selectedNames = new Set<string>([
         'control_home_device',
         'search_home_entities',
         'get_entity_state',
         'create_home_assistant_automation',
         'create_graph',
+        'create_live_widget',
         'control_phone',
         'google_search'
     ]);
@@ -4262,10 +4290,14 @@ export async function runClientReActOrchestrator(
                                     ...s,
                                     entity_id: typeof s.entity_id === 'string' ? s.entity_id.trim() : ''
                                 }));
-                            const period = fnArgs.period || '24h';
-                            const highResolution = fnArgs.high_resolution === true || resolvePeriodMs(period) <= 30 * 60 * 1000;
-                            const chartType: 'line' | 'stepline' | 'bar' =
-                                fnArgs.chart_type === 'stepline' || fnArgs.chart_type === 'bar' ? fnArgs.chart_type : 'line';
+                            const period = fnArgs.period || (fnArgs.chart_type === 'gauge' ? '15m' : '24h');
+                            const chartType: 'line' | 'stepline' | 'bar' | 'gauge' =
+                                fnArgs.chart_type === 'stepline' || fnArgs.chart_type === 'bar' || fnArgs.chart_type === 'gauge'
+                                    ? fnArgs.chart_type
+                                    : 'line';
+                            const highResolution = chartType === 'gauge' || fnArgs.high_resolution === true || resolvePeriodMs(period) <= 30 * 60 * 1000;
+                            const gaugeMin = typeof fnArgs.gauge_min === 'number' && Number.isFinite(fnArgs.gauge_min) ? fnArgs.gauge_min : undefined;
+                            const gaugeMax = typeof fnArgs.gauge_max === 'number' && Number.isFinite(fnArgs.gauge_max) ? fnArgs.gauge_max : undefined;
 
                             if (cleanedInputs.length === 0) {
                                 toolResult = { error: 'Geef minstens één geldige Home Assistant sensor of lokale buitenweer-reeks (source="weather") op via "series" of "entity_ids".' };
@@ -4519,6 +4551,8 @@ export async function runClientReActOrchestrator(
                                             period,
                                             highResolution,
                                             chartType,
+                                            ...(gaugeMin !== undefined ? { gaugeMin } : {}),
+                                            ...(gaugeMax !== undefined ? { gaugeMax } : {}),
                                             series: validatedSeries
                                         },
                                         result: 'success',
@@ -4530,8 +4564,80 @@ export async function runClientReActOrchestrator(
                                         period,
                                         high_resolution: highResolution,
                                         chart_type: chartType,
+                                        ...(gaugeMin !== undefined ? { gauge_min: gaugeMin } : {}),
+                                        ...(gaugeMax !== undefined ? { gauge_max: gaugeMax } : {}),
                                         series: validatedSeries,
                                         ...(previewStats.length > 0 ? { live_preview: previewStats } : {})
+                                    };
+                                }
+                            }
+                        } else if (fnName === 'create_live_widget') {
+                            const rawIds: string[] = Array.isArray(fnArgs.entity_ids)
+                                ? fnArgs.entity_ids.map((id: any) => String(id || '').trim()).filter(Boolean)
+                                : [];
+                            const html = typeof fnArgs.html === 'string' ? fnArgs.html.trim() : '';
+                            const height = typeof fnArgs.height === 'number' && Number.isFinite(fnArgs.height)
+                                ? Math.max(180, Math.min(520, Math.round(fnArgs.height)))
+                                : 290;
+                            const htmlCheck = validateLiveWidgetHtml(html);
+
+                            if (!htmlCheck.valid) {
+                                toolResult = { error: htmlCheck.error || 'Ongeldige widget HTML.' };
+                            } else if (rawIds.length === 0) {
+                                toolResult = { error: 'Geef minstens één bestaande Home Assistant entity_id op in entity_ids.' };
+                            } else {
+                                const hasKnownDevices = Array.isArray(options.devices) && options.devices.length > 0;
+                                const deviceByLower = new Map<string, HADevice>();
+                                if (hasKnownDevices) {
+                                    for (const d of options.devices) {
+                                        if (d?.entity_id) deviceByLower.set(d.entity_id.toLowerCase(), d);
+                                    }
+                                }
+                                const invalidIds: string[] = [];
+                                const validatedSeries: any[] = [];
+                                for (const eid of rawIds) {
+                                    const matched = hasKnownDevices ? deviceByLower.get(eid.toLowerCase()) : undefined;
+                                    if (hasKnownDevices && !matched) {
+                                        invalidIds.push(eid);
+                                        continue;
+                                    }
+                                    validatedSeries.push({
+                                        entity_id: matched ? matched.entity_id : eid,
+                                        label: matched?.attributes?.friendly_name || eid,
+                                        source: 'history',
+                                        ...(matched?.attributes?.unit_of_measurement ? { unit: matched.attributes.unit_of_measurement } : {})
+                                    });
+                                }
+
+                                if (invalidIds.length > 0) {
+                                    toolResult = {
+                                        error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Zoek eerst de exacte entity_ids op met search_home_entities.`
+                                    };
+                                } else {
+                                    actionsTaken.push({
+                                        type: 'create_graph',
+                                        entity_id: validatedSeries[0]?.entity_id || 'widget',
+                                        service: 'graph.create',
+                                        data: {
+                                            title: fnArgs.title || 'Live Widget',
+                                            period: '15m',
+                                            highResolution: true,
+                                            chartType: 'widget',
+                                            widgetHtml: html,
+                                            widgetHeight: height,
+                                            series: validatedSeries
+                                        },
+                                        result: 'success',
+                                        executedLocally: false
+                                    });
+                                    toolResult = {
+                                        success: true,
+                                        rendered_in_app: true,
+                                        title: fnArgs.title || 'Live Widget',
+                                        entity_ids: validatedSeries.map((s) => s.entity_id),
+                                        height,
+                                        live_updates: '1s WebSocket push via window.onButlerData()',
+                                        message: `Live maatwerk-widget "${fnArgs.title || 'Live Widget'}" aangemaakt en direct gekoppeld aan Home Assistant!`
                                     };
                                 }
                             }

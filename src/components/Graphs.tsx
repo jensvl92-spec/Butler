@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Chart from 'react-apexcharts';
 import { ApexOptions } from 'apexcharts';
 import { useApp } from '../lib/AppContext';
@@ -15,6 +15,10 @@ import {
     applyFormulaToPoints,
     extractAttributeTimeSeries
 } from '../utils/graphData';
+import {
+    buildEntitySnapshotMap,
+    buildSandboxedWidgetSrcDoc
+} from '../utils/liveWidgetSandbox';
 import { AIChat } from './AIChat';
 
 export interface GraphSeries {
@@ -41,7 +45,12 @@ export interface GraphConfig {
     title: string;
     period: '5m' | '15m' | '30m' | '1h' | '6h' | '12h' | '24h' | '48h' | '1d' | '3d' | '7d' | '10d' | '14d' | '30d' | string;
     series: GraphSeries[];
-    chartType?: 'line' | 'stepline' | 'bar';
+    chartType?: 'line' | 'stepline' | 'bar' | 'gauge' | 'widget';
+    gaugeMin?: number;
+    gaugeMax?: number;
+    widgetHtml?: string;
+    widgetHeight?: number;
+    refreshIntervalMs?: number;
     highResolution?: boolean;
     showNowLine?: boolean;
     createdAt: number;
@@ -84,10 +93,219 @@ class ChartErrorBoundary extends React.Component<{ children: React.ReactNode }, 
     }
 }
 
+// SOTA Hardware-Accelerated 270° Live 1-Second Radial Gauge (with solar export & dynamic load zones)
+const RadialGaugeView = React.memo(({
+    graph,
+    points,
+    liveEntity
+}: {
+    graph: GraphConfig;
+    points: GraphPoint[];
+    liveEntity?: any;
+}) => {
+    const primary = graph.series[0];
+    const unit = primary?.unit || liveEntity?.attributes?.unit_of_measurement || '';
+    const decimals = typeof primary?.decimals === 'number'
+        ? primary.decimals
+        : (unit.toLowerCase() === 'kw' ? 2 : unit.toLowerCase() === 'w' ? 0 : 1);
+
+    // Compute live current value (prefer real-time WebSocket entity state, fallback to latest history point)
+    let currentVal: number | null = null;
+    let lastTs = Date.now();
+    if (liveEntity && liveEntity.state !== undefined) {
+        const rawNum = Number(String(liveEntity.state).trim());
+        if (Number.isFinite(rawNum)) {
+            let pt: GraphPoint = { x: new Date(liveEntity.last_changed || liveEntity.last_updated || Date.now()).getTime(), y: rawNum };
+            if (primary?.formula || typeof primary?.decimals === 'number') {
+                try {
+                    const out = applyFormulaToPoints([pt], primary.formula, primary.decimals);
+                    if (out.length > 0) pt = out[0];
+                } catch { }
+            }
+            currentVal = pt.y;
+            lastTs = pt.x;
+        }
+    }
+    if (currentVal === null && points.length > 0) {
+        currentVal = points[points.length - 1].y;
+        lastTs = points[points.length - 1].x;
+    }
+
+    const stats = useMemo(() => {
+        const vals = points.map(p => p.y).filter(Number.isFinite);
+        if (currentVal !== null && Number.isFinite(currentVal)) vals.push(currentVal);
+        if (vals.length === 0) return null;
+        const min = Math.min(...vals);
+        const max = Math.max(...vals);
+        const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+        return { min, max, avg };
+    }, [points, currentVal]);
+
+    const unitLower = unit.trim().toLowerCase();
+    const minVal = typeof graph.gaugeMin === 'number' && Number.isFinite(graph.gaugeMin) ? graph.gaugeMin : 0;
+    const defaultMax = unitLower === 'kw' ? 10 : unitLower === 'w' ? 6000 : unitLower === '%' ? 100 : unitLower.includes('°c') ? 35 : 100;
+    const baseMax = typeof graph.gaugeMax === 'number' && Number.isFinite(graph.gaugeMax) && graph.gaugeMax > minVal ? graph.gaugeMax : defaultMax;
+    const maxVal = currentVal !== null && Math.abs(currentVal) > baseMax ? Math.ceil(Math.abs(currentVal) * 1.2) : baseMax;
+
+    const val = currentVal ?? 0;
+    const isExporting = val < 0 && minVal >= 0;
+    const pct = isExporting
+        ? Math.min(1, Math.abs(val) / Math.max(0.001, maxVal))
+        : Math.max(0, Math.min(1, (val - minVal) / Math.max(0.001, maxVal - minVal)));
+
+    const arcColor = isExporting
+        ? '#10b981'
+        : pct < 0.25 ? '#10b981'
+            : pct < 0.55 ? '#6366f1'
+                : pct < 0.8 ? '#f59e0b'
+                    : '#ef4444';
+
+    const radius = 92;
+    const circumference = 2 * Math.PI * radius;
+    const arcLength = circumference * 0.75; // 270° cockpit arc
+    const dashOffset = arcLength * (1 - pct);
+    const fmt = (n: number) => n.toFixed(decimals);
+    const timeStr = new Date(lastTs).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '8px 0 4px' }}>
+            <div style={{ position: 'relative', width: 232, height: 214, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <svg width="232" height="214" viewBox="0 0 232 214" style={{ overflow: 'visible' }}>
+                    <g transform="rotate(135 116 116)">
+                        <circle
+                            cx="116"
+                            cy="116"
+                            r={radius}
+                            fill="none"
+                            stroke="rgba(148, 163, 184, 0.16)"
+                            strokeWidth="16"
+                            strokeDasharray={`${arcLength} ${circumference}`}
+                            strokeLinecap="round"
+                        />
+                        <circle
+                            cx="116"
+                            cy="116"
+                            r={radius}
+                            fill="none"
+                            stroke={arcColor}
+                            strokeWidth="16"
+                            strokeDasharray={`${arcLength} ${circumference}`}
+                            strokeDashoffset={dashOffset}
+                            strokeLinecap="round"
+                            style={{
+                                transition: 'stroke-dashoffset 0.35s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.35s ease',
+                                filter: `drop-shadow(0 0 8px ${arcColor}66)`
+                            }}
+                        />
+                    </g>
+                    <text x="42" y="198" fill="rgba(148,163,184,0.8)" fontSize="11" textAnchor="start">
+                        {minVal}{unit ? ` ${unit}` : ''}
+                    </text>
+                    <text x="190" y="198" fill="rgba(148,163,184,0.8)" fontSize="11" textAnchor="end">
+                        {maxVal}{unit ? ` ${unit}` : ''}
+                    </text>
+                </svg>
+
+                <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', paddingTop: '8px' }}>
+                    <div style={{ fontSize: '2.25rem', fontWeight: 800, fontVariantNumeric: 'tabular-nums', color: '#f8fafc', lineHeight: 1.05, letterSpacing: '-0.02em' }}>
+                        {currentVal !== null ? fmt(currentVal) : '--'}
+                    </div>
+                    <div style={{ fontSize: '0.9rem', fontWeight: 700, color: arcColor, marginTop: '2px' }}>
+                        {unit || primary?.label || ''}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '8px', fontSize: '0.72rem', color: '#94a3b8' }}>
+                        <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 6px #10b981' }} />
+                        <span>{isExporting ? '☀️ Teruglevering' : 'Live 1s'} • {timeStr}</span>
+                    </div>
+                </div>
+            </div>
+
+            {stats && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', width: '100%', marginTop: '6px' }}>
+                    {[
+                        { label: 'Min', value: `${fmt(stats.min)} ${unit}`.trim() },
+                        { label: 'Gem.', value: `${fmt(stats.avg)} ${unit}`.trim() },
+                        { label: 'Piek', value: `${fmt(stats.max)} ${unit}`.trim() }
+                    ].map((st) => (
+                        <div key={st.label} style={{ background: 'rgba(15, 23, 42, 0.55)', border: '1px solid rgba(148,163,184,0.16)', borderRadius: '10px', padding: '7px 8px', textAlign: 'center' }}>
+                            <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>{st.label}</div>
+                            <div style={{ fontSize: '0.84rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: '#f8fafc', marginTop: '2px' }}>{st.value}</div>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+});
+
+// SOTA Zero-Network Sandboxed Generative Live Widget (Butler designs & renders ANY custom live HTML/SVG/JS widget!)
+const SandboxedLiveWidgetView = React.memo(({
+    graph,
+    entityStates
+}: {
+    graph: GraphConfig;
+    entityStates: Record<string, any>;
+}) => {
+    const iframeRef = useRef<HTMLIFrameElement | null>(null);
+    const entityIds = useMemo(
+        () => (graph.series || []).map(s => s.entity_id).filter(Boolean),
+        [graph.series]
+    );
+
+    const initialSnapshotRef = useRef<Record<string, any> | null>(null);
+    if (!initialSnapshotRef.current) {
+        initialSnapshotRef.current = buildEntitySnapshotMap(entityIds, entityStates);
+    }
+
+    const srcDoc = useMemo(
+        () => buildSandboxedWidgetSrcDoc(graph.widgetHtml || '', initialSnapshotRef.current || {}),
+        [graph.id, graph.widgetHtml]
+    );
+
+    const entityVersionKey = entityIds
+        .map(id => `${id}=${entityStates?.[id]?.state ?? ''}:${entityStates?.[id]?.last_updated ?? ''}`)
+        .join('|');
+
+    const pushSnapshot = useCallback(() => {
+        const win = iframeRef.current?.contentWindow;
+        if (!win) return;
+        const entities = buildEntitySnapshotMap(entityIds, entityStates);
+        try {
+            win.postMessage({ type: 'butler_ha_update', timestamp: Date.now(), entities }, '*');
+        } catch { }
+    }, [entityIds, entityStates]);
+
+    // Push instantly on every HA WebSocket state update (1-second precision for P1-meter!)
+    useEffect(() => {
+        pushSnapshot();
+    }, [entityVersionKey, pushSnapshot]);
+
+    const widgetHeight = Math.max(180, Math.min(520, Number(graph.widgetHeight) || 290));
+
+    return (
+        <iframe
+            ref={iframeRef}
+            title={graph.title}
+            sandbox="allow-scripts"
+            srcDoc={srcDoc}
+            onLoad={pushSnapshot}
+            style={{
+                width: '100%',
+                height: `${widgetHeight}px`,
+                border: 'none',
+                borderRadius: '12px',
+                background: 'transparent',
+                display: 'block'
+            }}
+        />
+    );
+});
+
 // Memoized Graph Card Component to prevent unnecessary re-renders
-const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, warning }: {
+const GraphCard = React.memo(({ graph, seriesData, entityStates, onDelete, loading, error, warning }: {
     graph: GraphConfig;
     seriesData: GraphPoint[][] | undefined;
+    entityStates: Record<string, any>;
     onDelete: (id: string) => void;
     loading: boolean;
     error: string | undefined;
@@ -283,11 +501,13 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
         };
     }, [graph, apexType, isAttributeGraph, hasWeatherSeries, isHighRes, minDataX, maxDataX]);
 
+    const isWidget = graph.chartType === 'widget' && Boolean(graph.widgetHtml);
+    const isGauge = graph.chartType === 'gauge';
     const subtitleBadges = [
-        isAttributeGraph ? 'Live' : graph.period,
-        isHighRes ? '⚡ Live 1s' : null,
+        isWidget ? '✨ Live Custom Widget' : isGauge ? '🎯 Live Teller' : (isAttributeGraph ? 'Live' : graph.period),
+        (isWidget || isGauge || isHighRes) ? '⚡ Live 1s' : null,
         hasWeatherSeries ? 'Lokaal Weer' : null,
-        `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}`,
+        !isWidget && !isGauge ? `${graph.series.length} ${graph.series.length === 1 ? 'reeks' : 'reeksen'}` : null,
         hasFormula ? 'Formule' : null
     ].filter(Boolean).join(' • ');
 
@@ -344,8 +564,20 @@ const GraphCard = React.memo(({ graph, seriesData, onDelete, loading, error, war
                 </div>
             )}
 
-            {/* Chart */}
-            {loading ? (
+            {/* Chart / Gauge / Sandboxed Live Widget */}
+            {isWidget ? (
+                <ChartErrorBoundary>
+                    <SandboxedLiveWidgetView graph={graph} entityStates={entityStates} />
+                </ChartErrorBoundary>
+            ) : isGauge ? (
+                <ChartErrorBoundary>
+                    <RadialGaugeView
+                        graph={graph}
+                        points={(seriesData && seriesData[0]) || []}
+                        liveEntity={graph.series[0]?.entity_id ? entityStates?.[graph.series[0].entity_id] : undefined}
+                    />
+                </ChartErrorBoundary>
+            ) : loading ? (
                 <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <span>Loading...</span>
                 </div>
@@ -440,6 +672,10 @@ export function Graphs({ onBack }: GraphsProps) {
 
     // Fetch live HA history/attribute time-series AND/OR local Open-Meteo weather series + evaluate any AI formulas
     const fetchGraphData = useCallback(async (graph: GraphConfig, signal?: AbortSignal) => {
+        if (graph.chartType === 'widget') {
+            setLoading(prev => ({ ...prev, [graph.id]: false }));
+            return;
+        }
         const hasHASeries = graph.series.some(s => s.source !== 'weather');
         if (hasHASeries && !activeConnection) return;
 
@@ -908,6 +1144,7 @@ export function Graphs({ onBack }: GraphsProps) {
                         key={graph.id}
                         graph={graph}
                         seriesData={chartData[graph.id]}
+                        entityStates={entityStates}
                         onDelete={deleteGraph}
                         loading={!!loading[graph.id]}
                         error={errors[graph.id]}

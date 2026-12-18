@@ -939,10 +939,14 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                             >
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#e0e7ff' }}>
-                                  📊 {a.data.title || 'Grafiek toegevoegd'}
+                                  {a.data.chartType === 'widget' ? '✨' : a.data.chartType === 'gauge' ? '🎯' : '📊'} {a.data.title || 'Grafiek toegevoegd'}
                                 </div>
                                 <div style={{ fontSize: '0.72rem', color: '#a5b4fc', marginTop: '2px' }}>
-                                  {a.data.period || '24h'}{a.data.highResolution ? ' • ⚡ Live 1s' : ''}
+                                  {a.data.chartType === 'widget'
+                                    ? 'Live Custom Widget • ⚡ Live 1s'
+                                    : a.data.chartType === 'gauge'
+                                      ? 'Live Ronde Teller • ⚡ Live 1s'
+                                      : `${a.data.period || '24h'}${a.data.highResolution ? ' • ⚡ Live 1s' : ''}`}
                                 </div>
                               </div>
                               <button
