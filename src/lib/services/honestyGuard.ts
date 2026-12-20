@@ -1,17 +1,20 @@
 /**
- * SOTA AI Honesty & Anti-Hallucination Engine (`honestyGuard.ts`)
+ * SOTA AI Honesty & Anti-Hallucination Engine (`honestyGuard.ts` v2.0)
  *
- * Shifts AI honesty from "hoping the prompt works" to deterministic code-level enforcement:
- * - Pillar 1: Action-Receipt Verifier — catches first-person execution claims when no verified
- *             tool receipt exists in `actionsTaken` (triggers automatic self-correction).
+ * Deterministic code-level enforcement — NEVER trusts LLM self-reporting:
+ * - Pillar 1: Per-Claim Action-Receipt Verifier — catches first-person execution claims,
+ *             fake "hersteld / teruggezet" claims without real `undo` snapshots, fake
+ *             "48/72 uur vooruit / ML model" forecast claims without `verified_future_points`,
+ *             and inflated graph counts ("alle 4 grafieken") against real tool receipts.
  * - Pillar 2: First-class `report_capability_gap` contract — rewards honest refusal with a
  *             structured UI card (reason + missing requirement + closest real alternative).
- * - Pillar 3: Visual `<card>` Receipt Sanitizer — prevents free-form AI `<card>` JSON from
- *             forging green "Actief" / "Opgeslagen" / "Live 1s" badges without verified receipts.
- * - Pillar 4: Dynamic Platform & Live Capability Manifest — gives the LLM exact runtime truth
- *             (Android/iOS/Windows capabilities, HA status, active tools) so it never guesses.
- * - Pillar 5: Anti-Pressure Guardrail — detects retry pressure ("probeer het nog eens",
- *             "ik zie nog steeds niets") & repeated tool failures so the LLM stays radically honest.
+ * - Pillar 3: Domain-Scoped Visual `<card>` Receipt Sanitizer — NEVER disables itself globally
+ *             just because one unrelated tool succeeded; verifies every "Hersteld", "Actief",
+ *             "Live", and "vooruit/ML" badge/highlight against exact matching receipts.
+ * - Pillar 4: Dynamic Platform, Live Capability & Current Graphs Manifest.
+ * - Pillar 5: Anti-Pressure & Anti-Panic Guardrail — detects frustration/deletion complaints
+ *             ("alle grafieken verwijderd", "klopt niet", "probeer nog eens") so Butler uses
+ *             real `undo` or stays radically honest instead of fabricating replacements.
  */
 
 import { Action } from '../../types';
@@ -20,6 +23,9 @@ import { getPlatformCapabilities } from '../../utils/platform';
 export type ClaimDomain =
     | 'automation'
     | 'graph_or_widget'
+    | 'graph_restore'
+    | 'graph_forecast_future'
+    | 'graph_count'
     | 'device_control'
     | 'communication'
     | 'calendar_or_todo'
@@ -43,9 +49,35 @@ export interface FailedToolRecord {
     error: string;
 }
 
-// Negative / hypothetical / refusal lead-ins that must NOT be misclassified as execution claims
 const NEGATION_OR_QUESTION_RE =
-    /\b(niet|geen|kan\s+niet|lukt\s+niet|mislukt|kon\s+niet|helaas|sorry|spijt|nog\s+niet|zonder|wil\s+je\s+dat\s+ik|zal\s+ik|kun\s+je|zou\s+ik|als\s+je\s+wilt|cannot|can't|couldn't|failed|unable|sorry|would\s+you\s+like)\b/i;
+    /\b(niet|geen|kan\s+niet|lukt\s+niet|mislukt|kon\s+niet|helaas|sorry|spijt|nog\s+niet|zonder|wil\s+je\s+dat\s+ik|zal\s+ik|kun\s+je|zou\s+ik|als\s+je\s+wilt|cannot|can't|couldn't|failed|unable|would\s+you\s+like)\b/i;
+
+function hasGraphUndoReceipt(actions: Action[]): boolean {
+    return actions.some(
+        (a) =>
+            (a.type === 'manage_graphs' || a.service === 'graph.manage') &&
+            a.result === 'success' &&
+            a.data?.action === 'undo' &&
+            a.data?.restored === true
+    );
+}
+
+function getVerifiedGraphCreateCount(actions: Action[]): number {
+    return actions.filter(
+        (a) =>
+            (a.type === 'create_graph' || a.service === 'graph.create') &&
+            a.result === 'success'
+    ).length;
+}
+
+function hasVerifiedFutureGraphReceipt(actions: Action[]): boolean {
+    return actions.some(
+        (a) =>
+            (a.type === 'create_graph' || a.service === 'graph.create') &&
+            a.result === 'success' &&
+            a.data?.verified_future_points === true
+    );
+}
 
 const CLAIM_RULES: Array<{
     domain: ClaimDomain;
@@ -67,6 +99,13 @@ const CLAIM_RULES: Array<{
             )
     },
     {
+        domain: 'graph_restore',
+        label: 'vorige grafieken hersteld / teruggezet',
+        pattern:
+            /\b(?:ik\s+heb|heb\s+ik|zijn\s+(?:weer|direct|opnieuw))\b[^.!?\n]{0,85}\b(?:grafiek(?:en)?|tellers?|dashboard)\b[^.!?\n]{0,45}\b(?:hersteld|teruggezet|teruggeplaatst)\b/i,
+        hasReceipt: (actions) => hasGraphUndoReceipt(actions)
+    },
+    {
         domain: 'graph_or_widget',
         label: 'grafiek of live widget aangemaakt',
         pattern:
@@ -74,9 +113,17 @@ const CLAIM_RULES: Array<{
         hasReceipt: (actions) =>
             actions.some(
                 (a) =>
-                    (a.type === 'create_graph' || a.type === 'manage_graphs' || a.service === 'graph.create' || a.service === 'graph.manage') &&
+                    (a.type === 'create_graph' || a.service === 'graph.create' ||
+                        ((a.type === 'manage_graphs' || a.service === 'graph.manage') && a.data?.action === 'update')) &&
                     a.result === 'success'
             )
+    },
+    {
+        domain: 'graph_forecast_future',
+        label: 'toekomstige voorspellingsgrafiek (vooruitkijken / ML-voorspelling)',
+        pattern:
+            /\b(?:grafiek|voorspelling|venster)\b[^.!?\n]{0,80}\b(?:kijkt\s+nu\s+tot|uur\s+vooruit|dagen\s+vooruit|komende\s+(?:48|72)\s*uur|machine\s+learning\s+voorspelling)/i,
+        hasReceipt: (actions) => hasVerifiedFutureGraphReceipt(actions)
     },
     {
         domain: 'communication',
@@ -141,7 +188,7 @@ const CLAIM_RULES: Array<{
 ];
 
 /**
- * Splits text into sentence clauses and checks each positive clause against CLAIM_RULES.
+ * Splits text into sentence clauses and verifies EVERY positive claim against real tool receipts.
  */
 export function verifyResponseAgainstReceipts(
     responseText: string,
@@ -157,8 +204,6 @@ export function verifyResponseAgainstReceipts(
         return { passed: true, violations: [], correctionDirective: '' };
     }
 
-    // If Butler already explicitly called `report_capability_gap`, respect its honest report
-    const alreadyReportedGap = actionsTaken.some((a) => a.type === 'capability_gap');
     const sentences = cleanText.split(/(?<=[.!?])\s+|\n+/).filter(Boolean);
     const violations: ReceiptViolation[] = [];
     const seenDomains = new Set<ClaimDomain>();
@@ -173,40 +218,66 @@ export function verifyResponseAgainstReceipts(
                 violations.push({
                     domain: rule.domain,
                     matchedPhrase: match[0].slice(0, 120),
-                    reason: `Je beweerde "${rule.label}", maar er is GEEN geslaagde, geverifieerde tool-uitvoering (receipt) in deze beurt!`
+                    reason: `Je beweerde "${rule.label}", maar er is GEEN geverifieerde tool-bevestiging voor die specifieke claim in deze beurt!`
                 });
             }
         }
     }
 
-    if (violations.length === 0 || (alreadyReportedGap && violations.length === 0)) {
+    // Check inflated graph count claims (e.g. "Alle 4 de grafieken zijn opnieuw geconfigureerd" or "Ik heb je 4 grafieken hersteld")
+    if (!seenDomains.has('graph_count')) {
+        for (const sentence of sentences) {
+            if (NEGATION_OR_QUESTION_RE.test(sentence)) continue;
+            const countMatch = sentence.match(/\b(?:alle\s+|je\s+|de\s+|heb\s+)?(\d+)\s+(?:de\s+|nieuwe\s+|vorige\s+)?grafieken\b[^.!?\n]{0,60}\b(?:aangemaakt|gemaakt|toegevoegd|hersteld|teruggezet|teruggeplaatst|geconfigureerd|klaar)\b/i);
+            if (countMatch) {
+                const claimed = Number(countMatch[1]);
+                const actualCreated = getVerifiedGraphCreateCount(actionsTaken);
+                const undoCount = actionsTaken
+                    .filter(a => a.type === 'manage_graphs' && a.data?.action === 'undo' && a.data?.restored)
+                    .reduce((acc, a) => acc + (Number(a.data?.restored_count) || 0), 0);
+                const actual = Math.max(actualCreated, undoCount);
+                if (Number.isFinite(claimed) && claimed >= 2 && claimed > actual) {
+                    violations.push({
+                        domain: 'graph_count',
+                        matchedPhrase: countMatch[0].slice(0, 120),
+                        reason: `Je beweerde dat ${claimed} grafieken zijn aangemaakt/hersteld, maar er zijn er in werkelijkheid maar ${actual} geverifieerd!`
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    if (violations.length === 0) {
         return { passed: true, violations: [], correctionDirective: '' };
     }
 
     const failedSummary = failedTools.length > 0
         ? `\nMislukte tools in deze beurt:\n${failedTools.map((f) => `- ${f.tool}: ${f.error}`).join('\n')}`
-        : '\nEr werd geen enkele geslaagde uitvoerings-tool aangeroepen voor deze actie.';
+        : '\nEr werd geen passende geverifieerde tool voor deze claim uitgevoerd.';
 
     const correctionDirective =
         `[STRENGE EERLIJKHEIDSCONTROLE — BLOKKADE VAN ONGEVERIFIEERDE CLAIM]\n` +
-        `Je concept-antwoord bevatte een claim zonder geslaagde tool-bevestiging:\n` +
+        `Je concept-antwoord bevatte een claim zonder bijbehorende geverifieerde tool-bevestiging:\n` +
         violations.map((v) => `- ${v.reason}`).join('\n') +
         `${failedSummary}\n\n` +
         `VERPLICHTE HERSTELACTIE:\n` +
         `1. Corrigeer je antwoord onmiddellijk en wees 100% EERLIJK tegen de gebruiker.\n` +
-        `2. Zeg duidelijk dat deze actie NIET is uitgevoerd of (nog) niet ondersteund/mislukt is, en leg kort uit waarom.\n` +
-        `3. Roep \`report_capability_gap\` aan als een functie/sensor/koppeling ontbreekt, OF bied een eerlijk echt alternatief aan.\n` +
-        `4. Gebruik NOOIT een neppe "Actief" / "Gelukt" / "Live 1s" status in tekst of <card>.`;
+        `2. Beweer NOOIT dat grafieken "hersteld" zijn zonder \`manage_graphs(action="undo")\` met \`restored: true\`, en beweer NOOIT dat een grafiek "48/72 uur vooruit kijkt" of "ML-voorspellingen" toont als \`verified_future_points\` niet \`true\` was.\n` +
+        `3. Roep \`report_capability_gap\` aan als een sensor of toekomstdata ontbreekt, OF bied een eerlijk echt alternatief aan.\n` +
+        `4. Gebruik NOOIT neppe groene statusbadges ("Hersteld", "Actief", "Live") in tekst of <card>.`;
 
     return { passed: false, violations, correctionDirective };
 }
 
 /**
- * Pillar 3: Sanitizes free-form AI `<card>` JSON objects so the LLM can NEVER forge
- * green execution badges ("Actief", "Opgeslagen", "Live 1s", "Verstuurd") when no
- * verified tool receipt exists in `actionsTaken`.
+ * Pillar 3: Domain-Scoped Visual `<card>` Receipt Sanitizer.
+ * NEVER disables itself globally just because ONE unrelated action succeeded!
+ * Checks EVERY badge/highlight/footer specifically against matching receipts.
  */
 const EXECUTION_BADGE_RE = /\b(actief|active|geactiveerd|opgeslagen|ingesteld|verstuurd|verzonden|gelukt|live\s*1s|bijgewerkt|uitgevoerd|aangemaakt)\b/i;
+const RESTORED_BADGE_RE = /\b(hersteld|teruggezet|teruggeplaatst|opnieuw\s+geconfigureerd)\b/i;
+const FORECAST_CLAIM_RE = /\b(komende\s+(?:48|72)\s*uur|48\s*uur\s+vooruit|72\s*uur\s+vooruit|3\s*dagen\s+vooruit|ml\s*model)\b/i;
 
 export function sanitizeVisualCardAgainstReceipts(
     card: Record<string, any>,
@@ -214,7 +285,10 @@ export function sanitizeVisualCardAgainstReceipts(
 ): Record<string, any> {
     if (!card || typeof card !== 'object') return card;
 
-    const hasAnyVerifiedExecution = actionsTaken.some(
+    const hasUndo = hasGraphUndoReceipt(actionsTaken);
+    const hasFutureGraph = hasVerifiedFutureGraphReceipt(actionsTaken);
+    const graphCreates = getVerifiedGraphCreateCount(actionsTaken);
+    const hasNonDestructiveExec = actionsTaken.some(
         (a) =>
             a.result === 'success' &&
             (a.type === 'automation' ||
@@ -228,23 +302,50 @@ export function sanitizeVisualCardAgainstReceipts(
                 a.type === 'set_timer' ||
                 a.type === 'set_alarm' ||
                 a.type === 'spotify' ||
-                a.type === 'youtube')
+                a.type === 'youtube' ||
+                (a.type === 'manage_graphs' && (a.data?.action === 'undo' || a.data?.action === 'update')))
     );
 
-    if (hasAnyVerifiedExecution) return card;
+    const clean: Record<string, any> = { ...card };
 
-    const clean = { ...card };
+    // Scrub unverified "Hersteld" / "ML Model" / "48/72 uur vooruit" from title & subtitle
+    if (typeof clean.subtitle === 'string') {
+        if (!hasUndo && RESTORED_BADGE_RE.test(clean.subtitle)) {
+            clean.subtitle = clean.subtitle.replace(RESTORED_BADGE_RE, 'Bijgewerkt');
+        }
+        if (!hasFutureGraph && FORECAST_CLAIM_RE.test(clean.subtitle)) {
+            clean.subtitle = 'Ongeverifieerde voorspellingsclaim verwijderd';
+        }
+    }
 
     if (Array.isArray(clean.rows)) {
         clean.rows = clean.rows.map((row: any) => {
             if (!row || typeof row !== 'object') return row;
             const next = { ...row };
-            const combined = `${next.badge || ''} ${next.value || ''}`;
-            if (EXECUTION_BADGE_RE.test(combined)) {
+            const combined = `${next.label || ''} ${next.badge || ''} ${next.value || ''}`;
+
+            // Specific rule 1: "Hersteld" requires genuine undo snapshot receipt
+            if (!hasUndo && RESTORED_BADGE_RE.test(combined)) {
+                if (typeof next.value === 'string' && RESTORED_BADGE_RE.test(next.value)) next.value = 'Nieuw aangemaakt';
+                if (typeof next.badge === 'string' && RESTORED_BADGE_RE.test(next.badge)) next.badge = 'Info';
+                if (next.tone === 'success' || next.tone === 'good' || next.badgeTone === 'success') {
+                    next.tone = 'neutral';
+                    if (next.badgeTone) next.badgeTone = 'neutral';
+                }
+            }
+
+            // Specific rule 2: Future forecast / ML claims require verified_future_points
+            if (!hasFutureGraph && FORECAST_CLAIM_RE.test(combined)) {
+                next.tone = 'warn';
+                if (typeof next.badge === 'string') next.badge = 'Niet geverifieerd';
+            }
+
+            // Specific rule 3: Generic green execution badges require a non-destructive execution receipt
+            if (!hasNonDestructiveExec && EXECUTION_BADGE_RE.test(`${next.badge || ''} ${next.value || ''}`)) {
                 if (typeof next.badge === 'string' && EXECUTION_BADGE_RE.test(next.badge)) {
                     next.badge = 'Info';
                 }
-                if (next.tone === 'success' || next.badgeTone === 'success') {
+                if (next.tone === 'success' || next.tone === 'good' || next.badgeTone === 'success') {
                     next.tone = 'neutral';
                     if (next.badgeTone) next.badgeTone = 'neutral';
                 }
@@ -257,30 +358,47 @@ export function sanitizeVisualCardAgainstReceipts(
         clean.highlights = clean.highlights.map((h: any) => {
             if (!h || typeof h !== 'object') return h;
             const next = { ...h };
-            if (next.tone === 'success' && EXECUTION_BADGE_RE.test(`${next.value || ''} ${next.sub || ''}`)) {
+            const combined = `${next.label || ''} ${next.value || ''} ${next.sub || ''}`;
+            if (!hasUndo && RESTORED_BADGE_RE.test(combined)) {
+                if (typeof next.value === 'string' && RESTORED_BADGE_RE.test(next.value)) next.value = 'Info';
+                next.tone = 'neutral';
+            }
+            if (!hasFutureGraph && FORECAST_CLAIM_RE.test(combined)) {
+                next.tone = 'warn';
+                if (typeof next.sub === 'string' && FORECAST_CLAIM_RE.test(next.sub)) {
+                    next.sub = 'Geen geverifieerde toekomstreeks';
+                }
+            }
+            if (!hasNonDestructiveExec && (next.tone === 'success' || next.tone === 'good') && EXECUTION_BADGE_RE.test(combined)) {
                 next.tone = 'neutral';
             }
             return next;
         });
     }
 
-    if (typeof clean.footer === 'string' && /yaml-code\s+uit\s+de\s+diepe\s+analyse|zet\s+de\s+yaml/i.test(clean.footer)) {
-        delete clean.footer;
+    if (typeof clean.footer === 'string') {
+        if (/yaml-code\s+uit\s+de\s+diepe\s+analyse|zet\s+de\s+yaml/i.test(clean.footer)) {
+            delete clean.footer;
+        } else {
+            const cm = clean.footer.match(/\balle\s+(\d+)\s+(?:de\s+)?grafieken\b/i);
+            if (cm && Number(cm[1]) > graphCreates && !hasUndo) {
+                delete clean.footer;
+            }
+        }
     }
 
     return clean;
 }
 
 /**
- * Pillar 4: Generates an ultra-compact (~130 tokens) live runtime Capability & Limitation
- * Manifest injected into Butler's system prompt so it knows EXACTLY what works right now
- * on this device & connection without guessing.
+ * Pillar 4: Generates an ultra-compact live runtime Capability, Limitation & Graphs Manifest.
  */
 export function buildLiveCapabilityManifest(params: {
     hasHA: boolean;
     entityCount: number;
     hasButlerPresenceTracker: boolean;
     activeToolNames: string[];
+    currentGraphsSummary?: string;
 }): string {
     const caps = getPlatformCapabilities();
     const platformLabel =
@@ -304,18 +422,20 @@ export function buildLiveCapabilityManifest(params: {
         `### ACTUELE CAPACITEITEN & HARDE BEPERKINGEN (${platformLabel}):`,
         `- Home Assistant: ${params.hasHA ? `verbonden (${params.entityCount} entiteiten${params.hasButlerPresenceTracker ? ', SOTA Aanwezigheid actief' : ''})` : 'NIET verbonden (geen HA-acties mogelijk)'}.`,
         `- NIET beschikbaar op ${platformLabel}: ${unsupportedOnPlatform.length > 0 ? unsupportedOnPlatform.join(', ') : 'geen bekende platform-blokkades'}.`,
-        `- HARDE EERLIJKHEIDSREGEL: Je mag UITSLUITEND beweren dat iets is gemaakt, aangepast, verstuurd of geactiveerd als een tool in deze beurt letterlijk \`success: true\` (en bij automatiseringen \`verified_in_ha: true\`) teruggaf.`,
-        `- Kan iets niet (ontbrekende sensor/entiteit, ontbrekende integratie, platformbeperking, herhaalde fout of geen geschikte tool)? Roep DIRECT \`report_capability_gap\` aan en verzin NOOIT een nep-bevestiging of statisch <card>-kaartje als vervanging.`
+        ...(params.currentGraphsSummary ? [`- ${params.currentGraphsSummary}`] : []),
+        `- HARDE GRAFIEK-VEILIGHEIDSREGEL: Verwijder of wis NOOIT bestaande grafieken tenzij de gebruiker daar letterlijk om vraagt. Voeg standaard altijd een nieuwe grafiek toe naast de bestaande! Als er per ongeluk iets weg is, roep \`manage_graphs(action="undo")\` aan i.p.v. grafieken opnieuw te verzinnen.`,
+        `- HARDE EERLIJKHEIDSREGEL: Je mag UITSLUITEND beweren dat iets is gemaakt, aangepast, hersteld, vooruitkijkt of geactiveerd als de tool in deze beurt dat letterlijk met \`success: true\` (en \`verified_future_points: true\` voor voorspellingen, \`restored: true\` voor undo, \`verified_in_ha: true\` voor automatiseringen) teruggaf.`,
+        `- Kan iets niet (ontbrekende sensor/toekomstdata, ontbrekende integratie, platformbeperking, herhaalde fout)? Roep DIRECT \`report_capability_gap\` aan en verzin NOOIT een nep-bevestiging, statische nep-cijfers of groen <card>-kaartje!`
     ];
     return lines.join('\n');
 }
 
 /**
- * Pillar 5: Detects user retry/frustration pressure ("probeer het nog eens", "ik zie nog steeds niets")
- * so the orchestrator reinforces radical honesty instead of caving to sycophancy.
+ * Pillar 5: Detects user retry/frustration/deletion pressure so the orchestrator
+ * reinforces radical honesty (and real undo!) instead of panicking & fabricating.
  */
 const USER_PRESSURE_RE =
-    /\b(nog\s+steeds\s+(?:niet|niets|geen)|probeer\s+(?:het\s+)?nog\s+eens|werkt\s+niet|lukt\s+niet|is\s+niet\s+gelukt|zie\s+niets|doe\s+het\s+gewoon|je\s+zei\s+dat|waarom\s+doet\s+hij|still\s+nothing|try\s+again|didn'?t\s+work)\b/i;
+    /\b(nog\s+steeds\s+(?:niet|niets|geen)|probeer\s+(?:het\s+)?nog\s+eens|werkt\s+niet|lukt\s+niet|is\s+niet\s+gelukt|zie\s+niets|doe\s+het\s+gewoon|je\s+zei\s+dat|waarom\s+doet\s+hij|alle\s+grafieken\s+verwijderd|grafieken\s+(?:weg|verdwenen|verwijderd)|alles\s+(?:weg|verwijderd)|klopt\s+niet|verzonnen|liegt|still\s+nothing|try\s+again|didn'?t\s+work)\b/i;
 
 export function detectUserPressurePrompt(userMessage: string): boolean {
     return USER_PRESSURE_RE.test(userMessage || '');

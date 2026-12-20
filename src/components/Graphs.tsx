@@ -37,19 +37,28 @@ import {
     buildEntitySnapshotMap,
     buildSandboxedWidgetSrcDoc
 } from '../utils/liveWidgetSandbox';
+import {
+    GRAPHS_STORAGE_KEY,
+    MAX_GRAPHS,
+    loadStoredGraphs,
+    loadGraphHistory,
+    appendGraphSync,
+    deleteGraphSync,
+    undoLastGraphChange,
+    scrollToGraphCard
+} from '../utils/graphStore';
 import { AIChat } from './AIChat';
 
 // Re-export legacy names for backward compatibility
 export type GraphSeries = UniversalGraphSeries;
 export type GraphConfig = UniversalGraphConfig;
+export { GRAPHS_STORAGE_KEY, MAX_GRAPHS };
 
 interface GraphsProps {
     onBack: () => void;
 }
 
-export const GRAPHS_STORAGE_KEY = 'butler_graphs';
-export const MAX_GRAPHS = 16;
-const GRAPHS_APP_VERSION = 'v3.17.2';
+const GRAPHS_APP_VERSION = 'v3.18.0';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -184,9 +193,11 @@ const RadialGaugeView = React.memo(({
     }
 
     const stats = useMemo(() => {
-        const vals = points.map(p => p.y).filter(Number.isFinite);
-        if (currentVal !== null && Number.isFinite(currentVal)) vals.push(currentVal);
-        if (vals.length === 0) return null;
+        const historyVals = points.map(p => p.y).filter(Number.isFinite);
+        // Only display Min / Gem. / Piek when we have real history (>= 2 points),
+        // preventing misleading identical 461 / 461 / 461 cards from a single live reading!
+        if (historyVals.length < 2) return null;
+        const vals = currentVal !== null && Number.isFinite(currentVal) ? [...historyVals, currentVal] : historyVals;
         return {
             min: Math.min(...vals),
             max: Math.max(...vals),
@@ -1388,50 +1399,37 @@ const GraphCard = React.memo(({ graph, payload, entityStates, onDelete, loading,
 // ============================================================================
 export function Graphs({ onBack }: GraphsProps) {
     const { activeConnection, entityStates, haWebSocket } = useApp();
-    const [graphs, setGraphs] = useState<GraphConfig[]>(() => {
-        try {
-            const stored = localStorage.getItem(GRAPHS_STORAGE_KEY);
-            const parsed = stored ? JSON.parse(stored) : [];
-            return Array.isArray(parsed) ? parsed : [];
-        } catch (e) {
-            console.error('Failed to parse stored graphs:', e);
-            return [];
-        }
-    });
+    const [graphs, setGraphs] = useState<GraphConfig[]>(() => loadStoredGraphs());
+    const [undoCount, setUndoCount] = useState<number>(() => loadGraphHistory().length);
     const [chartPayloads, setChartPayloads] = useState<Record<string, LoadedGraphPayload>>({});
     const [loading, setLoading] = useState<Record<string, boolean>>({});
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [warnings, setWarnings] = useState<Record<string, string>>({});
     const [refreshNonce, setRefreshNonce] = useState(0);
 
-    // Stay in sync when Butler creates, updates, or deletes graphs while Graphs view is open
+    // Stay in sync when Butler creates, updates, deletes, or undoes graphs while Graphs view is open
     useEffect(() => {
         const handleExternalUpdate = (e: Event) => {
             const detail = (e as CustomEvent).detail;
-            if (Array.isArray(detail)) {
-                setGraphs(detail);
-                const newest = detail[detail.length - 1];
-                if (newest?.id) {
-                    setTimeout(() => {
-                        const el = document.getElementById(`graph-card-${newest.id}`);
-                        if (el) {
-                            el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                        } else {
-                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }
-                    }, 120);
-                }
+            const nextGraphs = Array.isArray(detail)
+                ? detail
+                : (detail && Array.isArray(detail.graphs) ? detail.graphs : null);
+            if (!nextGraphs) return;
+
+            setGraphs(nextGraphs);
+            setUndoCount(loadGraphHistory().length);
+
+            const targetId = !Array.isArray(detail) && typeof detail?.scrollToId === 'string'
+                ? detail.scrollToId
+                : (Array.isArray(detail) ? nextGraphs[nextGraphs.length - 1]?.id : undefined);
+
+            if (targetId) {
+                setTimeout(() => scrollToGraphCard(targetId), 120);
             }
         };
         window.addEventListener('butler-graphs-updated', handleExternalUpdate);
         return () => window.removeEventListener('butler-graphs-updated', handleExternalUpdate);
     }, []);
-
-    useEffect(() => {
-        try {
-            localStorage.setItem(GRAPHS_STORAGE_KEY, JSON.stringify(graphs));
-        } catch { }
-    }, [graphs]);
 
     // Fetch data for ALL 7 data sources (history, statistics, attribute, weather, snapshot, state_timeline, static)
     const fetchGraphData = useCallback(async (graph: GraphConfig, signal?: AbortSignal) => {
@@ -1915,13 +1913,29 @@ export function Graphs({ onBack }: GraphsProps) {
     }, [graphSignature, activeConnection?.id, activeConnection?.api_url, liveAttributeVersion, refreshNonce]);
 
     const deleteGraph = (id: string) => {
-        setGraphs(prev => prev.filter(g => g.id !== id));
+        const current = loadStoredGraphs();
+        const idx = current.findIndex(g => g.id === id);
+        if (idx >= 0) {
+            const { remaining } = deleteGraphSync(idx);
+            setGraphs(remaining);
+            setUndoCount(loadGraphHistory().length);
+        } else {
+            setGraphs(prev => prev.filter(g => g.id !== id));
+        }
+    };
+
+    const handleUndo = () => {
+        const res = undoLastGraphChange();
+        if (res.restored) {
+            setGraphs(res.graphs);
+            setUndoCount(res.remainingSnapshots);
+        }
     };
 
     return (
         <div style={{ padding: '16px', minHeight: '100vh', background: 'var(--bg-primary)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <button
                         onClick={onBack}
                         style={{
@@ -1939,18 +1953,38 @@ export function Graphs({ onBack }: GraphsProps) {
                         {GRAPHS_APP_VERSION}
                     </span>
                 </div>
-                {graphs.length > 0 && (
-                    <button
-                        onClick={() => setRefreshNonce(n => n + 1)}
-                        title="Vernieuw live data"
-                        style={{
-                            background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '8px',
-                            padding: '8px 12px', color: 'var(--text-primary)', cursor: 'pointer'
-                        }}
-                    >
-                        ↻
-                    </button>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {undoCount > 0 && (
+                        <button
+                            onClick={handleUndo}
+                            title={`Vorige grafieken-staat herstellen (${undoCount} snapshot${undoCount === 1 ? '' : 's'})`}
+                            style={{
+                                background: 'rgba(245, 158, 11, 0.14)',
+                                border: '1px solid rgba(245, 158, 11, 0.38)',
+                                borderRadius: '8px',
+                                padding: '8px 11px',
+                                color: '#fde68a',
+                                fontSize: '0.8rem',
+                                fontWeight: 600,
+                                cursor: 'pointer'
+                            }}
+                        >
+                            ↩️ Ongedaan maken
+                        </button>
+                    )}
+                    {graphs.length > 0 && (
+                        <button
+                            onClick={() => setRefreshNonce(n => n + 1)}
+                            title="Vernieuw live data"
+                            style={{
+                                background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '8px',
+                                padding: '8px 12px', color: 'var(--text-primary)', cursor: 'pointer'
+                            }}
+                        >
+                            ↻
+                        </button>
+                    )}
+                </div>
             </div>
 
             {graphs.length === 0 && (
@@ -2003,17 +2037,6 @@ export function addGraph(
     config: Omit<GraphConfig, 'id' | 'createdAt'>,
     setGraphs: React.Dispatch<React.SetStateAction<GraphConfig[]>>
 ) {
-    const newGraph: GraphConfig = {
-        ...config,
-        id: `graph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        createdAt: Date.now()
-    };
-
-    setGraphs(prev => {
-        const updated = prev.length >= MAX_GRAPHS
-            ? [...prev.slice(1), newGraph]
-            : [...prev, newGraph];
-        localStorage.setItem(GRAPHS_STORAGE_KEY, JSON.stringify(updated));
-        return updated;
-    });
+    appendGraphSync(config, { openPage: false });
+    setGraphs(loadStoredGraphs());
 }

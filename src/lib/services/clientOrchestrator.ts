@@ -44,6 +44,16 @@ import {
     aggregateTimeSeries
 } from '../../utils/chartTransforms';
 import {
+    loadStoredGraphs,
+    loadGraphHistory,
+    appendGraphSync,
+    updateGraphSync,
+    deleteGraphSync,
+    undoLastGraphChange,
+    buildCompactGraphsContext,
+    guardAndNormalizeSeriesUnit
+} from '../../utils/graphStore';
+import {
     verifyResponseAgainstReceipts,
     sanitizeVisualCardAgainstReceipts,
     buildLiveCapabilityManifest,
@@ -946,14 +956,14 @@ const ORCHESTRATOR_TOOLS = [
         type: 'function',
         function: {
             name: 'manage_graphs',
-            description: 'Beheert bestaande grafieken en widgets op de Grafieken-pagina: lijst opvragen ("list"), een bestaande grafiek aanpassen/omzetten ("update", bv. ander grafiektype, periode, titel, trendlijn, drempellijn, aggregatie of sortering), een grafiek verwijderen ("delete") of alles opschonen ("clear_all").',
+            description: 'Beheert bestaande grafieken en widgets op de Grafieken-pagina: lijst opvragen ("list"), de vorige staat 1-op-1 herstellen via de automatische snapshot-geschiedenis ("undo"), één bestaande grafiek aanpassen ("update"), één specifieke grafiek verwijderen ("delete", vereist graph_id of title_match) of een veilige bevestigingskaart klaarzetten om alle grafieken te wissen ("propose_clear_all" — wist NOOIT direct zonder gebruikersbevestiging!).',
             parameters: {
                 type: 'object',
                 properties: {
                     action: {
                         type: 'string',
-                        enum: ['list', 'update', 'delete', 'clear_all'],
-                        description: 'Actie: "list" toont alle huidige grafieken + IDs, "update" past een grafiek direct aan, "delete" verwijdert er één, "clear_all" wist alle grafieken.'
+                        enum: ['list', 'undo', 'update', 'delete', 'propose_clear_all'],
+                        description: 'Actie: "list" toont alle huidige grafieken + IDs + aantal undo-snapshots; "undo" herstelt de vorige grafieken-snapshot exact; "update" past één grafiek aan; "delete" verwijdert één specifieke grafiek (met automatische backup); "propose_clear_all" toont een bevestigingskaart aan de gebruiker (wist NIET direct!).'
                     },
                     graph_id: { type: 'string', description: 'Exacte ID van de grafiek (uit action="list") voor update/delete.' },
                     title_match: { type: 'string', description: 'Optioneel alternatief voor graph_id: deel van de titel om de grafiek op te zoeken.' },
@@ -2349,7 +2359,8 @@ function buildSystemPrompt(
         hasHA: Boolean(options.haUrl && options.haToken),
         entityCount: Array.isArray(devices) ? devices.length : 0,
         hasButlerPresenceTracker: Array.isArray(devices) && devices.some((d) => d.entity_id.startsWith('device_tracker.butler_')),
-        activeToolNames
+        activeToolNames,
+        currentGraphsSummary: buildCompactGraphsContext()
     });
     const isUserPressuring = detectUserPressurePrompt(userMessage);
     const antiPressureBlock = isUserPressuring
@@ -2433,7 +2444,7 @@ ${deviceGuideline}
     - Je kunt **ELK soort grafiek** bouwen! Gebruik \`create_graph\` voor: \`line\`, \`area\`, \`stacked_area\`, \`stepline\`, \`bar\`, \`stacked_bar\`, \`horizontal_bar\`, \`mixed\` (combo van kolommen + lijnen), \`pie\`, \`donut\`, \`polarArea\`, \`radar\`, \`radialBar\`, \`treemap\`, \`scatter\` (inclusief \`correlation_x\` + Pearson r & trendlijn), \`bubble\`, \`heatmap\` (automatische 7×24 uur×weekdag warmtekaart uit HA-historie!), \`rangeArea\` (min/max band), \`rangeBar\` (Gantt / aan-uit tijdlijn met \`source: "state_timeline"\`), \`candlestick\`, \`boxPlot\` en \`gauge\` (live 1s ronde teller).
     - Je hebt 7 databronnen: HA \`history\`, HA lange-termijn \`statistics\` (tot 365d!), HA \`attribute\`, Open-Meteo \`weather\`, live multi-entity \`snapshot\` (bv. alle batterijen of kamertemperaturen in pie/donut/horizontal_bar/radar/treemap), \`state_timeline\` (Gantt aan/uit-periodes), én vrije \`static\` datasets (uit PDFs, Google Sheets, webdata, berekeningen of getallen van de gebruiker — géén HA-sensor voor nodig!).
     - Gebruik \`query_ha_data_batch\` om snel hele groepen sensoren te filteren/sorteren (bv. alle \`battery\` of \`power\` sensoren) of om multi-entity statistieken/lange-termijn data op te halen vóór je plot.
-    - Gebruik \`manage_graphs\` om bestaande grafieken te bekijken, aan te passen (type, periode, drempellijn, trendlijn, aggregatie) of te verwijderen.
+    - Gebruik \`manage_graphs\` om bestaande grafieken te bekijken (\`list\`), één specifieke grafiek aan te passen (\`update\`) of te verwijderen (\`delete\`), de vorige staat exact terug te zetten (\`undo\`), of een veilige bevestigingskaart te tonen (\`propose_clear_all\`). **HARDE VEILIGHEIDSREGELS:** (a) Wis of verwijder NOOIT bestaande grafieken tenzij de gebruiker daar expliciet om vraagt; (b) Verzin NOOIT statische getallen (\`source: "static"\`) voor HA-sensoren, stroomprijzen of voorspellingen — gebruik echte sensoren of \`report_capability_gap\`; (c) Let op eenheden (\`W\` vs \`kW\`, \`Wh\` vs \`kWh\`): als de sensor in \`W\` rapporteert en de gebruiker \`kW\` vraagt, gebruik dan \`formula: "x / 1000"\` met \`unit: "kW"\`; (d) Beweer NOOIT dat een grafiek 48u/72u vooruit kijkt of een ML-model gebruikt tenzij \`create_graph\` letterlijk \`verified_future_points: true\` teruggeeft met de exacte eindtijd; (e) Beweer NOOIT dat grafieken "hersteld" zijn tenzij \`manage_graphs(action="undo")\` letterlijk \`restored: true\` teruggaf!
     - Gebruik \`create_live_widget\` (werkt met én zonder \`entity_ids\`, plus optionele \`dataset\`) voor visualisaties die nóg verder gaan: Sankey energie-flow diagrammen, Waterfall-charts, Funnel-charts, Sunbursts, 3-fase vermogensmeters of volledig eigen SVG/Canvas-ontwerpen.
     - Gebruik nooit verzonnen Home Assistant \`entity_id\`s en beweer NOOIT dat je een grafiek of widget hebt gemaakt tenzij de tool daadwerkelijk \`success: true\` teruggaf!
 11. **Home Assistant Automatiseringen (\`create_home_assistant_automation\`) — STRENGE WAARHEIDSREGEL**:
@@ -4572,9 +4583,22 @@ export async function runClientReActOrchestrator(
 
                                 const invalidIds: string[] = [];
                                 const formulaErrors: string[] = [];
+                                const unitErrors: string[] = [];
+                                const fabricationErrors: string[] = [];
+                                const unitConversions: string[] = [];
                                 const attributeErrors: any[] = [];
                                 const validatedSeries: any[] = [];
                                 const previewStats: any[] = [];
+                                let verifiedFuturePoints = false;
+                                let furthestFutureIso: string | null = null;
+
+                                const userAskedLiveOrForecastDomain = /\b(belpex|epex|frank\s*energie|dynamisch|energieprijs|energieprijzen|stroomprijs|stroomprijzen|p1[\s-]*meter|watt|kilowatt|kw\b|kwh|voorspel|forecast|vooruit|sensor|meter|home\s*assistant)\b/i.test(options.userMessage || '');
+                                const userAskedFutureForecast = /\b(vooruit|morgen|overmorgen|voorspel|voorspelling|forecast|toekomst|komende\s+\d+\s*(?:u|uur|dagen)|48\s*u|72\s*u|3[\s-]*daags)\b/i.test(options.userMessage || '');
+                                const hasExternalDataReceipt = hasAttachments || messages.some((m: any) =>
+                                    m?.role === 'tool' && ['google_search', 'get_energy_prices', 'query_ha_data_batch', 'manage_google_sheets', 'get_ha_history_and_statistics', 'get_weather'].includes(m?.name)
+                                );
+                                const userNumericMatches = (options.userMessage || '').match(/\b\d+(?:[.,]\d+)?\b/g) || [];
+                                const userSuppliedDataset = userNumericMatches.length >= 4;
 
                                 // Validate optional correlation_x
                                 let validatedCorrelationX: any = undefined;
@@ -4606,7 +4630,7 @@ export async function runClientReActOrchestrator(
                                 }
 
                                 for (const item of cleanedInputs) {
-                                    const formula = typeof item.formula === 'string' && item.formula.trim() ? item.formula.trim() : undefined;
+                                    let formula = typeof item.formula === 'string' && item.formula.trim() ? item.formula.trim() : undefined;
                                     if (formula) {
                                         const check = validateFormula(formula);
                                         if (!check.valid) {
@@ -4615,10 +4639,16 @@ export async function runClientReActOrchestrator(
                                         }
                                     }
 
-                                    // 1. Static / Arbitrary Dataset (no HA entity required!)
+                                    // 1. Static / Arbitrary Dataset (no HA entity required — but NEVER allowed to fabricate HA/energy/forecast numbers!)
                                     const isStaticItem = item.source === 'static' ||
                                         (!item.entity_id && !item.weather_metric && (Array.isArray(item.values) || Array.isArray(item.points)));
                                     if (isStaticItem) {
+                                        if (userAskedLiveOrForecastDomain && !hasExternalDataReceipt && !userSuppliedDataset) {
+                                            fabricationErrors.push(
+                                                `Geweigerd: source="static" is NIET toegestaan voor live sensoren, stroomprijzen of voorspellingen zonder echte tool-data. Gebruik echte HA entity_ids (via search_home_entities), Open-Meteo (source="weather"), of meld eerlijk met report_capability_gap wat ontbreekt.`
+                                            );
+                                            continue;
+                                        }
                                         const valuesArr = Array.isArray(item.values)
                                             ? item.values.map((v: any) => Number(v)).filter((n: number) => Number.isFinite(n))
                                             : undefined;
@@ -4677,6 +4707,11 @@ export async function runClientReActOrchestrator(
                                             }
                                         }
 
+                                        const weatherIncludesForecast = item.include_forecast === true || userAskedFutureForecast;
+                                        if (weatherIncludesForecast) {
+                                            verifiedFuturePoints = true;
+                                        }
+
                                         validatedSeries.push({
                                             entity_id: `weather.open_meteo.${metric}`,
                                             label: (typeof item.label === 'string' && item.label.trim())
@@ -4687,7 +4722,7 @@ export async function runClientReActOrchestrator(
                                             latitude: Number(lat.toFixed(4)),
                                             longitude: Number(lon.toFixed(4)),
                                             ...(locName ? { location_name: locName } : {}),
-                                            ...(item.include_forecast === true ? { include_forecast: true } : {}),
+                                            ...(weatherIncludesForecast ? { include_forecast: true } : {}),
                                             ...(typeof item.series_type === 'string' ? { series_type: item.series_type } : {}),
                                             ...(formula ? { formula } : {}),
                                             ...(typeof item.moving_average === 'number' && item.moving_average >= 2 ? { moving_average: item.moving_average } : {}),
@@ -4712,6 +4747,33 @@ export async function runClientReActOrchestrator(
                                     if (!item.source) {
                                         if (SNAPSHOT_DEFAULT_TYPES.has(chartType) && cleanedInputs.length >= 2) source = 'snapshot';
                                         else if (chartType === 'rangeBar') source = 'state_timeline';
+                                    }
+
+                                    // Deterministic Unit Compatibility & Auto-Conversion Guard (prevents "462.00 kW" when sensor is in W!)
+                                    const haNativeUnit = matched?.attributes?.unit_of_measurement || null;
+                                    const requestedUnit = typeof item.unit === 'string' && item.unit.trim() ? item.unit.trim() : null;
+                                    const unitCheck = guardAndNormalizeSeriesUnit({
+                                        haUnit: haNativeUnit,
+                                        requestedUnit,
+                                        formula,
+                                        entityId: canonicalId
+                                    });
+                                    if (!unitCheck.ok) {
+                                        unitErrors.push(unitCheck.error || `Ongeldige eenheid voor ${canonicalId}.`);
+                                        continue;
+                                    }
+                                    formula = unitCheck.effectiveFormula;
+                                    const effectiveUnit = unitCheck.effectiveUnit;
+                                    if (unitCheck.autoConvertedNote) {
+                                        unitConversions.push(`${canonicalId}: ${unitCheck.autoConvertedNote}`);
+                                    }
+
+                                    // Auto-upgrade `history` -> `attribute` if user asked for future forecast and sensor actually has future attribute points!
+                                    if (source === 'history' && userAskedFutureForecast && matched) {
+                                        const probe = extractAttributeTimeSeries(matched.attributes, { extendLastStep: false });
+                                        if (probe.points.length > 0 && probe.hasFuturePoints) {
+                                            source = 'attribute';
+                                        }
                                     }
 
                                     let resolvedAttrPaths: string[] | undefined = Array.isArray(item.attribute_paths)
@@ -4762,14 +4824,23 @@ export async function runClientReActOrchestrator(
                                         );
                                         if (computed.length > 0) {
                                             const vals = computed.map(p => p.y);
+                                            const lastPointTs = computed[computed.length - 1].x;
+                                            const lastIso = new Date(lastPointTs).toISOString();
+                                            if (extracted.hasFuturePoints) {
+                                                verifiedFuturePoints = true;
+                                                if (!furthestFutureIso || lastPointTs > Date.parse(furthestFutureIso)) {
+                                                    furthestFutureIso = lastIso;
+                                                }
+                                            }
                                             previewStats.push({
                                                 label: item.label || matched.attributes?.friendly_name || canonicalId,
                                                 entity_id: canonicalId,
                                                 attribute_paths: resolvedAttrPaths,
                                                 points_count: computed.length,
                                                 from: new Date(computed[0].x).toISOString(),
-                                                until: new Date(computed[computed.length - 1].x).toISOString(),
+                                                until: lastIso,
                                                 includes_future: extracted.hasFuturePoints,
+                                                future_hours_ahead: extracted.hasFuturePoints ? Math.max(0, Math.round((lastPointTs - Date.now()) / 3600000)) : 0,
                                                 min: Math.min(...vals),
                                                 max: Math.max(...vals)
                                             });
@@ -4792,9 +4863,7 @@ export async function runClientReActOrchestrator(
                                         ...(formula ? { formula } : {}),
                                         ...(typeof item.moving_average === 'number' && item.moving_average >= 2 ? { moving_average: item.moving_average } : {}),
                                         ...(item.cumulative === true ? { cumulative: true } : {}),
-                                        ...(typeof item.unit === 'string' && item.unit.trim()
-                                            ? { unit: item.unit.trim() }
-                                            : (matched?.attributes?.unit_of_measurement ? { unit: matched.attributes.unit_of_measurement } : {})),
+                                        ...(effectiveUnit ? { unit: effectiveUnit } : {}),
                                         ...(typeof item.decimals === 'number' && Number.isFinite(item.decimals) ? { decimals: item.decimals } : {}),
                                         ...(typeof item.color === 'string' && item.color.trim() ? { color: item.color.trim() } : {}),
                                         ...(item.yAxis === 'left' || item.yAxis === 'right' ? { yAxis: item.yAxis } : {})
@@ -4855,17 +4924,29 @@ export async function runClientReActOrchestrator(
                                         invalid_entity_ids: invalidIds,
                                         suggested_existing_sensors: suggestions
                                     };
+                                } else if (fabricationErrors.length > 0) {
+                                    toolResult = {
+                                        success: false,
+                                        error: fabricationErrors.join(' | ')
+                                    };
+                                } else if (unitErrors.length > 0) {
+                                    toolResult = {
+                                        success: false,
+                                        error: `Eenheid-mismatch in create_graph: ${unitErrors.join(' | ')}`
+                                    };
                                 } else if (formulaErrors.length > 0) {
                                     toolResult = {
+                                        success: false,
                                         error: `Ongeldige formule in create_graph: ${formulaErrors.join('; ')}. Corrigeer de formule-syntaxis en probeer opnieuw.`
                                     };
                                 } else if (attributeErrors.length > 0) {
                                     toolResult = {
+                                        success: false,
                                         error: 'Geen geldige tijdreeks gevonden in de opgegeven sensor-attributen. Controleer "detected_time_series_attributes" of gebruik source="history" voor historische data.',
                                         attribute_diagnostics: attributeErrors
                                     };
                                 } else {
-                                    const graphPayload: Record<string, any> = {
+                                    const graphPayload: any = {
                                         title: fnArgs.title || 'Grafiek',
                                         ...(typeof fnArgs.subtitle === 'string' && fnArgs.subtitle.trim() ? { subtitle: fnArgs.subtitle.trim() } : {}),
                                         period,
@@ -4888,20 +4969,34 @@ export async function runClientReActOrchestrator(
                                         series: validatedSeries
                                     };
 
+                                    // Synchronous write to graphStore (zero race condition with manage_graphs in same turn!)
+                                    const savedGraph = appendGraphSync(graphPayload, { openPage: true });
                                     actionsTaken.push({
                                         type: 'create_graph',
                                         entity_id: validatedSeries[0]?.entity_id || `graph.${chartType}`,
                                         service: 'graph.create',
-                                        data: graphPayload,
+                                        data: {
+                                            ...savedGraph,
+                                            verified_future_points: verifiedFuturePoints,
+                                            ...(furthestFutureIso ? { furthest_future_iso: furthestFutureIso } : {})
+                                        },
                                         result: 'success',
-                                        executedLocally: false
+                                        executedLocally: true
                                     });
                                     toolResult = {
                                         success: true,
-                                        title: graphPayload.title,
+                                        graph_id: savedGraph.id,
+                                        title: savedGraph.title,
                                         chart_type: chartType,
                                         period,
                                         series_count: validatedSeries.length,
+                                        total_graphs_now: loadStoredGraphs().length,
+                                        verified_future_points: verifiedFuturePoints,
+                                        ...(furthestFutureIso ? { furthest_future_iso: furthestFutureIso } : {}),
+                                        ...(unitConversions.length > 0 ? { unit_conversions_applied: unitConversions } : {}),
+                                        ...(userAskedFutureForecast && !verifiedFuturePoints ? {
+                                            forecast_warning: 'LET OP: Deze grafiek bevat GEEN geverifieerde toekomstige voorspellingspunten (alleen historie tot nu). Beweer NIET dat de grafiek 48u/72u vooruit kijkt of een ML-voorspelling bevat!'
+                                        } : {}),
                                         ...(previewStats.length > 0 ? { live_preview: previewStats } : {})
                                     };
                                 }
@@ -4947,63 +5042,47 @@ export async function runClientReActOrchestrator(
                                         error: `Volgende entity_id(s) bestaan NIET in Home Assistant: ${invalidIds.join(', ')}. Zoek eerst de exacte entity_ids op met search_home_entities (of laat entity_ids weg voor een statische visualisatie met dataset).`
                                     };
                                 } else {
+                                    const savedWidget = appendGraphSync({
+                                        title: fnArgs.title || 'Custom Visualisatie',
+                                        period: '15m',
+                                        highResolution: validatedSeries.length > 0,
+                                        chartType: 'widget',
+                                        widgetHtml: html,
+                                        widgetHeight: height,
+                                        ...(fnArgs.dataset !== undefined ? { widgetData: fnArgs.dataset } : {}),
+                                        series: validatedSeries
+                                    }, { openPage: true });
                                     actionsTaken.push({
                                         type: 'create_graph',
                                         entity_id: validatedSeries[0]?.entity_id || 'widget.custom',
                                         service: 'graph.create',
-                                        data: {
-                                            title: fnArgs.title || 'Custom Visualisatie',
-                                            period: '15m',
-                                            highResolution: validatedSeries.length > 0,
-                                            chartType: 'widget',
-                                            widgetHtml: html,
-                                            widgetHeight: height,
-                                            ...(fnArgs.dataset !== undefined ? { widgetData: fnArgs.dataset } : {}),
-                                            series: validatedSeries
-                                        },
+                                        data: savedWidget,
                                         result: 'success',
-                                        executedLocally: false
+                                        executedLocally: true
                                     });
                                     toolResult = {
                                         success: true,
                                         rendered_in_app: true,
-                                        title: fnArgs.title || 'Custom Visualisatie',
+                                        graph_id: savedWidget.id,
+                                        title: savedWidget.title,
                                         entity_ids: validatedSeries.map((s) => s.entity_id),
                                         has_dataset: fnArgs.dataset !== undefined,
                                         height,
-                                        message: `Maatwerk-visualisatie "${fnArgs.title || 'Custom Visualisatie'}" aangemaakt en direct geopend op de Grafieken-pagina!`
+                                        total_graphs_now: loadStoredGraphs().length,
+                                        message: `Maatwerk-visualisatie "${savedWidget.title}" aangemaakt en direct geopend op de Grafieken-pagina!`
                                     };
                                 }
                             }
                         } else if (fnName === 'manage_graphs') {
-                            const STORAGE_KEY = 'butler_graphs';
-                            const loadStoredGraphs = (): any[] => {
-                                try {
-                                    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
-                                    const parsed = raw ? JSON.parse(raw) : [];
-                                    return Array.isArray(parsed) ? parsed : [];
-                                } catch {
-                                    return [];
-                                }
-                            };
-                            const saveStoredGraphs = (list: any[]) => {
-                                try {
-                                    if (typeof localStorage !== 'undefined') {
-                                        localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-                                    }
-                                    if (typeof window !== 'undefined') {
-                                        window.dispatchEvent(new CustomEvent('butler-graphs-updated', { detail: list }));
-                                    }
-                                } catch { }
-                            };
-
                             const action = String(fnArgs.action || 'list').trim().toLowerCase();
                             const existing = loadStoredGraphs();
 
                             if (action === 'list') {
+                                const historyCount = loadGraphHistory().length;
                                 toolResult = {
                                     success: true,
                                     count: existing.length,
+                                    undo_snapshots_available: historyCount,
                                     graphs: existing.map((g: any, idx: number) => ({
                                         index: idx + 1,
                                         id: g.id,
@@ -5014,21 +5093,79 @@ export async function runClientReActOrchestrator(
                                         series: (g.series || []).map((s: any) => ({
                                             label: s.label,
                                             source: s.source || 'history',
-                                            entity_id: s.entity_id || null
+                                            entity_id: s.entity_id || null,
+                                            unit: s.unit || null,
+                                            formula: s.formula || null
                                         }))
                                     }))
                                 };
-                            } else if (action === 'clear_all') {
-                                saveStoredGraphs([]);
-                                actionsTaken.push({
-                                    type: 'manage_graphs',
-                                    entity_id: 'graphs.all',
-                                    service: 'graph.manage',
-                                    data: { action: 'clear_all', removed_count: existing.length },
-                                    result: 'success',
-                                    executedLocally: true
-                                });
-                                toolResult = { success: true, removed_count: existing.length, message: `Alle ${existing.length} grafieken verwijderd.` };
+                            } else if (action === 'undo') {
+                                const undoRes = undoLastGraphChange();
+                                if (!undoRes.restored) {
+                                    toolResult = {
+                                        success: false,
+                                        restored: false,
+                                        error: 'Er is geen eerdere grafieken-snapshot meer beschikbaar om te herstellen.'
+                                    };
+                                } else {
+                                    actionsTaken.push({
+                                        type: 'manage_graphs',
+                                        entity_id: 'graphs.undo',
+                                        service: 'graph.manage',
+                                        data: {
+                                            action: 'undo',
+                                            restored: true,
+                                            restored_count: undoRes.graphs.length,
+                                            reason: undoRes.reason,
+                                            titles: undoRes.graphs.map(g => g.title)
+                                        },
+                                        result: 'success',
+                                        executedLocally: true
+                                    });
+                                    toolResult = {
+                                        success: true,
+                                        restored: true,
+                                        restored_count: undoRes.graphs.length,
+                                        reason: undoRes.reason,
+                                        remaining_snapshots: undoRes.remainingSnapshots,
+                                        restored_titles: undoRes.graphs.map(g => g.title),
+                                        message: `Vorige staat hersteld (${undoRes.graphs.length} grafieken teruggezet).`
+                                    };
+                                }
+                            } else if (action === 'propose_clear_all' || action === 'clear_all') {
+                                // HARD SAFETY GUARD: Butler NEVER wipes all graphs autonomously!
+                                // Always emit a human-in-the-loop confirmation card instead.
+                                if (existing.length === 0) {
+                                    toolResult = {
+                                        success: true,
+                                        cleared: false,
+                                        current_count: 0,
+                                        message: 'Er staan momenteel al 0 grafieken op de Grafieken-pagina.'
+                                    };
+                                } else {
+                                    const proposalId = `gclear_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                                    const titles = existing.map(g => g.title || 'Grafiek');
+                                    actionsTaken.push({
+                                        type: 'graph_clear_proposal',
+                                        entity_id: 'graphs.clear_proposal',
+                                        service: 'graph.propose_clear_all',
+                                        data: {
+                                            proposal_id: proposalId,
+                                            count: existing.length,
+                                            titles
+                                        },
+                                        result: 'pending',
+                                        executedLocally: true
+                                    });
+                                    toolResult = {
+                                        success: true,
+                                        requires_user_confirmation: true,
+                                        cleared: false,
+                                        current_count: existing.length,
+                                        titles,
+                                        message: `Ik heb een veilige bevestigingskaart klaargezet om alle ${existing.length} grafieken te wissen. Er is nog NIETS verwijderd totdat de gebruiker op Bevestigen tikt.`
+                                    };
+                                }
                             } else {
                                 const targetId = typeof fnArgs.graph_id === 'string' ? fnArgs.graph_id.trim() : '';
                                 const titleMatch = typeof fnArgs.title_match === 'string' ? fnArgs.title_match.trim().toLowerCase() : '';
@@ -5036,27 +5173,37 @@ export async function runClientReActOrchestrator(
                                     (targetId && g.id === targetId) ||
                                     (!targetId && titleMatch && String(g.title || '').toLowerCase().includes(titleMatch))
                                 );
-                                // If neither ID nor title_match given and only 1 graph exists (or user says "de laatste"), target newest
-                                const resolvedIdx = idx >= 0 ? idx : ((!targetId && !titleMatch && existing.length > 0) ? existing.length - 1 : -1);
+
+                                // For delete, NEVER guess or silently delete the last graph without explicit graph_id or title_match!
+                                const resolvedIdx = idx >= 0
+                                    ? idx
+                                    : (action === 'update' && !targetId && !titleMatch && existing.length === 1 ? 0 : -1);
 
                                 if (resolvedIdx < 0) {
                                     toolResult = {
-                                        error: 'Geen overeenkomende grafiek gevonden. Roep eerst manage_graphs(action="list") aan om de exacte IDs en titels te zien.',
+                                        success: false,
+                                        error: action === 'delete'
+                                            ? 'Geef een expliciete graph_id of title_match op om één specifieke grafiek te verwijderen. Roep eerst manage_graphs(action="list") aan.'
+                                            : 'Geen overeenkomende grafiek gevonden. Roep eerst manage_graphs(action="list") aan om de exacte IDs en titels te zien.',
                                         available_titles: existing.map((g: any) => ({ id: g.id, title: g.title }))
                                     };
                                 } else if (action === 'delete') {
-                                    const removed = existing[resolvedIdx];
-                                    const updated = existing.filter((_: any, i: number) => i !== resolvedIdx);
-                                    saveStoredGraphs(updated);
+                                    const { removed, remaining } = deleteGraphSync(resolvedIdx);
                                     actionsTaken.push({
                                         type: 'manage_graphs',
                                         entity_id: removed.id,
                                         service: 'graph.manage',
-                                        data: { action: 'delete', title: removed.title },
+                                        data: { action: 'delete', title: removed.title, undo_available: true },
                                         result: 'success',
                                         executedLocally: true
                                     });
-                                    toolResult = { success: true, deleted_id: removed.id, deleted_title: removed.title, remaining: updated.length };
+                                    toolResult = {
+                                        success: true,
+                                        deleted_id: removed.id,
+                                        deleted_title: removed.title,
+                                        remaining: remaining.length,
+                                        undo_available: true
+                                    };
                                 } else if (action === 'update') {
                                     const u = fnArgs.updates || {};
                                     const current = existing[resolvedIdx];
@@ -5080,8 +5227,7 @@ export async function runClientReActOrchestrator(
                                         ...(typeof u.gauge_max === 'number' ? { gaugeMax: u.gauge_max } : {}),
                                         ...(u.annotations && typeof u.annotations === 'object' ? { annotations: u.annotations } : {})
                                     };
-                                    const updated = existing.map((g: any, i: number) => (i === resolvedIdx ? patched : g));
-                                    saveStoredGraphs(updated);
+                                    updateGraphSync(resolvedIdx, patched);
                                     actionsTaken.push({
                                         type: 'manage_graphs',
                                         entity_id: patched.id,
@@ -5099,7 +5245,7 @@ export async function runClientReActOrchestrator(
                                         supported_chart_types: ALL_CHART_TYPES.length
                                     };
                                 } else {
-                                    toolResult = { error: `Onbekende manage_graphs actie "${action}". Gebruik list, update, delete of clear_all.` };
+                                    toolResult = { success: false, error: `Onbekende manage_graphs actie "${action}". Gebruik list, undo, update, delete of propose_clear_all.` };
                                 }
                             }
                         } else if (fnName === 'query_ha_data_batch') {

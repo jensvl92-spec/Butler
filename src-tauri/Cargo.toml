@@ -1,6 +1,6 @@
 [package]
 name = "butler-desktop"
-version = "3.17.2"
+version = "3.18.0"
 description = "Butler — SOTA AI Personal Assistant & Home Assistant Desktop App"
 authors = ["Jens"]
 edition = "2021"

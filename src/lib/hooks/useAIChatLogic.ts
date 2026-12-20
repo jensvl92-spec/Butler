@@ -179,8 +179,12 @@ export function useAIChatLogic() {
                 }
             }
 
-            // GRAPH.CREATE: Create visualization
+            // GRAPH.CREATE: Create visualization (skip if already saved synchronously by clientOrchestrator!)
             if (action.service === 'graph.create') {
+                if (action.executedLocally) {
+                    logger.info("ℹ️ Skipping duplicate graph.create (already saved synchronously via graphStore)");
+                    continue;
+                }
                 logger.info("📊 Graph Create Action:", action.data);
                 if (onGraphCreate && action.data) {
                     onGraphCreate(action.data);
@@ -233,7 +237,8 @@ export function useAIChatLogic() {
                     'camera', 'camera_live', 'todo', 'calendar', 'automation', 'search', 'visual_card',
                     'deep_reasoning', 'proactive_worker', 'phone_control', 'cooking',
                     'google_docs', 'google_sheets', 'gmail', 'spotify', 'youtube', 'communicate',
-                    'settings_proposal', 'secure_setup_trigger', 'notification_reply_proposal', 'phone_permission_card'
+                    'settings_proposal', 'secure_setup_trigger', 'notification_reply_proposal', 'phone_permission_card',
+                    'create_graph', 'manage_graphs', 'graph_clear_proposal', 'capability_gap'
                 ].includes(action.type) ||
                 (typeof action.entity_id === 'string' && (
                     action.entity_id.startsWith('weather.open_meteo') ||

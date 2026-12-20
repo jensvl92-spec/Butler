@@ -25,6 +25,7 @@ import { NotificationReplyProposalCard, PhonePermissionCard } from './PhoneActio
 
 import { isAndroidNative } from '../utils/platform'
 import { getChartTypeDisplayLabel, normalizeChartType } from '../utils/chartTransforms'
+import { scrollToGraphCard, clearAllGraphsConfirmed, undoLastGraphChange } from '../utils/graphStore'
 // @ts-ignore
 import { logger } from '../utils/logger'
 
@@ -34,6 +35,122 @@ interface FloatingButtonPlugin {
 }
 
 const FloatingButton = registerPlugin<FloatingButtonPlugin>('FloatingButton');
+
+const GraphClearProposalCard: React.FC<{
+  data: { proposal_id?: string; count: number; titles?: string[] };
+}> = ({ data }) => {
+  const [status, setStatus] = useState<'pending' | 'cleared' | 'cancelled' | 'undone'>('pending');
+  const [removedCount, setRemovedCount] = useState<number>(data.count || 0);
+  const titles = Array.isArray(data.titles) ? data.titles : [];
+
+  return (
+    <div
+      className="chat-widget-card"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '9px',
+        padding: '12px 14px',
+        borderRadius: '14px',
+        background: status === 'cleared'
+          ? 'rgba(239, 68, 68, 0.12)'
+          : status === 'undone'
+            ? 'rgba(16, 185, 129, 0.14)'
+            : 'rgba(245, 158, 11, 0.12)',
+        border: status === 'cleared'
+          ? '1px solid rgba(239, 68, 68, 0.38)'
+          : status === 'undone'
+            ? '1px solid rgba(16, 185, 129, 0.38)'
+            : '1px solid rgba(245, 158, 11, 0.42)'
+      }}
+    >
+      <div style={{ fontSize: '0.86rem', fontWeight: 700, color: status === 'undone' ? '#6ee7b7' : status === 'cleared' ? '#fca5a5' : '#fde68a' }}>
+        {status === 'pending' && `🗑️ Alle ${data.count} grafieken wissen?`}
+        {status === 'cleared' && `✅ Alle ${removedCount} grafieken gewist`}
+        {status === 'undone' && `↩️ Alle ${removedCount} grafieken hersteld!`}
+        {status === 'cancelled' && '🛡️ Geannuleerd — alle grafieken behouden'}
+      </div>
+
+      {status === 'pending' && titles.length > 0 && (
+        <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '0.76rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          {titles.slice(0, 6).map((t, idx) => (
+            <li key={idx}>{t}</li>
+          ))}
+          {titles.length > 6 && <li>…en nog {titles.length - 6} andere</li>}
+        </ul>
+      )}
+
+      {status === 'pending' && (
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => {
+              const res = clearAllGraphsConfirmed();
+              setRemovedCount(res.removedCount);
+              setStatus('cleared');
+            }}
+            style={{
+              flex: 1,
+              minWidth: '140px',
+              padding: '7px 12px',
+              borderRadius: '9px',
+              border: 'none',
+              background: 'linear-gradient(135deg, #ef4444, #dc2626)',
+              color: '#ffffff',
+              fontSize: '0.78rem',
+              fontWeight: 700,
+              cursor: 'pointer'
+            }}
+          >
+            🗑️ Ja, wis alle {data.count} grafieken
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatus('cancelled')}
+            style={{
+              padding: '7px 12px',
+              borderRadius: '9px',
+              border: '1px solid rgba(148, 163, 184, 0.35)',
+              background: 'rgba(255,255,255,0.06)',
+              color: '#e2e8f0',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            Annuleren
+          </button>
+        </div>
+      )}
+
+      {status === 'cleared' && (
+        <button
+          type="button"
+          onClick={() => {
+            const res = undoLastGraphChange();
+            if (res.restored) {
+              setRemovedCount(res.graphs.length);
+              setStatus('undone');
+            }
+          }}
+          style={{
+            alignSelf: 'flex-start',
+            padding: '6px 11px',
+            borderRadius: '9px',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            background: 'rgba(245, 158, 11, 0.16)',
+            color: '#fde68a',
+            fontSize: '0.76rem',
+            fontWeight: 700,
+            cursor: 'pointer'
+          }}
+        >
+          ↩️ Ongedaan maken
+        </button>
+      )}
+    </div>
+  );
+};
 
 const ChatCameraCard: React.FC<{
   entityId: string;
@@ -950,7 +1067,7 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                                 </div>
                               </div>
                               <button
-                                onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                                onClick={() => scrollToGraphCard(a.data.id)}
                                 style={{
                                   padding: '6px 10px',
                                   borderRadius: '8px',
@@ -965,6 +1082,38 @@ export function AIChat({ disableGlobalVoiceListeners = false }: AIChatProps = {}
                               >
                                 ⬆️ Bekijk
                               </button>
+                            </div>
+                          );
+                        }
+
+                        // F2b. Safe Human-in-the-loop Clear All Graphs Confirmation Card
+                        if (a.type === 'graph_clear_proposal' && a.data) {
+                          return <GraphClearProposalCard key={a.data.proposal_id || i} data={a.data} />;
+                        }
+
+                        // F2c. Clean Manage Graphs Action Pill (Undo / Update / Delete)
+                        if (a.type === 'manage_graphs' && a.data) {
+                          const act = a.data.action;
+                          const pillText =
+                            act === 'undo'
+                              ? `↩️ Vorige grafieken hersteld (${a.data.restored_count ?? ''})`
+                              : act === 'delete'
+                                ? `🗑️ Grafiek verwijderd: ${a.data.title || ''}`
+                                : act === 'update'
+                                  ? `✏️ Grafiek aangepast: ${a.data.title || ''}`
+                                  : `📊 Grafieken bijgewerkt`;
+                          return (
+                            <div
+                              key={i}
+                              className="action-badge"
+                              style={{
+                                alignSelf: 'flex-start',
+                                background: act === 'delete' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+                                color: act === 'delete' ? '#fde68a' : '#6ee7b7',
+                                border: act === 'delete' ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(16, 185, 129, 0.35)'
+                              }}
+                            >
+                              {pillText}
                             </div>
                           );
                         }

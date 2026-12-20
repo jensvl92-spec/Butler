@@ -16,6 +16,7 @@ import { ActiveTimersBar } from './components/ActiveTimersBar'
 import { SecureSetupTarget } from './lib/services/settingsCatalog'
 import { registerPushNotifications, setActionListener, setSuggestionsListener } from './utils/pushNotifications'
 import { setGraphCreateCallback } from './lib/hooks/useAIChatLogic'
+import { appendGraphSync } from './utils/graphStore'
 import { supabase } from './lib/supabase'
 import { syncGoogleTokens } from './utils/auth'
 import { normalizeHAUrl, sanitizeHAToken, callHAService, fetchWithTimeout } from './utils/home-assistant'
@@ -379,34 +380,28 @@ function App() {
     }
   }, [setShouldTriggerVoice])
 
-  // Wire up graph creation callback with live refresh event
+  // Wire up graph creation callback + live openPage listener via centralized graphStore
   useEffect(() => {
     setGraphCreateCallback((config: any) => {
       try {
-        const STORAGE_KEY = 'butler_graphs'
-        const stored = localStorage.getItem(STORAGE_KEY)
-        const graphs = stored ? JSON.parse(stored) : []
-        const safeGraphs = Array.isArray(graphs) ? graphs : []
-
-        const newGraph = {
-          ...config,
-          id: `graph_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          createdAt: Date.now()
-        }
-
-        const updated = safeGraphs.length >= 16
-          ? [...safeGraphs.slice(1), newGraph]
-          : [...safeGraphs, newGraph]
-
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
-        window.dispatchEvent(new CustomEvent('butler-graphs-updated', { detail: updated }))
+        appendGraphSync(config, { openPage: true })
         setShowGraphs(true)
-        logger.info('📊 Graph created and navigating to Graphs page')
+        logger.info('📊 Graph created via callback and navigating to Graphs page')
       } catch (e) {
         logger.error('❌ Failed to create graph', e)
       }
     })
-    return () => setGraphCreateCallback(null as any)
+    const onGraphsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent).detail
+      if (detail && !Array.isArray(detail) && detail.openPage === true) {
+        setShowGraphs(true)
+      }
+    }
+    window.addEventListener('butler-graphs-updated', onGraphsUpdated)
+    return () => {
+      setGraphCreateCallback(null as any)
+      window.removeEventListener('butler-graphs-updated', onGraphsUpdated)
+    }
   }, [])
 
   // Auto-select first connection only on initial load (never override explicit user Disconnect!)
@@ -850,7 +845,7 @@ function App() {
       )}
 
       {showGraphs && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 5000, background: 'var(--bg-primary)', overflow: 'auto' }}>
+        <div id="butler-graphs-overlay" style={{ position: 'fixed', inset: 0, zIndex: 5000, background: 'var(--bg-primary)', overflow: 'auto' }}>
           <Graphs onBack={() => setShowGraphs(false)} />
         </div>
       )}
