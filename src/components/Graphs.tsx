@@ -59,7 +59,7 @@ interface GraphsProps {
     onBack: () => void;
 }
 
-const GRAPHS_APP_VERSION = 'v3.19.0';
+const GRAPHS_APP_VERSION = 'v3.19.1';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -470,6 +470,7 @@ const GraphCard = React.memo(({
     isPressing,
     isDragging,
     isAnyDragging,
+    onCardTouchStart,
     onCardPointerDown
 }: {
     graph: GraphConfig;
@@ -483,6 +484,7 @@ const GraphCard = React.memo(({
     isPressing?: boolean;
     isDragging?: boolean;
     isAnyDragging?: boolean;
+    onCardTouchStart?: (e: React.TouchEvent<HTMLDivElement>, id: string, fromGrip: boolean) => void;
     onCardPointerDown?: (e: React.PointerEvent<HTMLDivElement>, id: string, fromGrip: boolean) => void;
 }) => {
     const chartType: UniversalChartType = normalizeChartType(graph.chartType);
@@ -1317,44 +1319,72 @@ const GraphCard = React.memo(({
         <div
             id={`graph-card-${graph.id}`}
             data-graph-id={graph.id}
-            onPointerDown={canReorder && onCardPointerDown ? (e) => onCardPointerDown(e, graph.id, false) : undefined}
-            onContextMenu={isDragging || isPressing ? (e) => e.preventDefault() : undefined}
+            className={isDragging ? 'butler-graph-card-dragging' : isPressing ? 'butler-graph-card-pressing' : undefined}
+            onTouchStartCapture={canReorder && onCardTouchStart ? (e) => onCardTouchStart(e, graph.id, false) : undefined}
+            onPointerDownCapture={canReorder && onCardPointerDown ? (e) => onCardPointerDown(e, graph.id, false) : undefined}
+            onContextMenu={canReorder ? (e) => e.preventDefault() : undefined}
             style={{
                 background: 'var(--bg-card)',
                 borderRadius: '16px',
                 border: isDragging
-                    ? '2px solid rgba(99, 102, 241, 0.92)'
+                    ? '2px solid rgba(129, 140, 248, 0.98)'
                     : isPressing
-                        ? '1px solid rgba(99, 102, 241, 0.65)'
+                        ? '2px solid rgba(99, 102, 241, 0.72)'
                         : '1px solid var(--border)',
                 padding: '16px',
                 position: 'relative',
                 overflow: 'hidden',
                 zIndex: isDragging ? 50 : 1,
                 boxShadow: isDragging
-                    ? '0 22px 48px rgba(0, 0, 0, 0.58), 0 0 24px rgba(99, 102, 241, 0.28)'
+                    ? '0 22px 48px rgba(0, 0, 0, 0.62), 0 0 28px rgba(99, 102, 241, 0.38)'
                     : isPressing
-                        ? '0 6px 20px rgba(99, 102, 241, 0.18)'
+                        ? '0 8px 22px rgba(99, 102, 241, 0.24)'
                         : undefined,
-                transform: isPressing && !isDragging ? 'scale(0.99)' : undefined,
                 transition: isDragging
-                    ? 'box-shadow 160ms ease, border-color 160ms ease'
-                    : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, border-color 180ms ease, opacity 180ms ease',
-                opacity: isAnyDragging && !isDragging ? 0.88 : 1,
-                userSelect: isDragging || isPressing ? 'none' : undefined,
-                WebkitUserSelect: isDragging || isPressing ? 'none' : undefined,
+                    ? 'box-shadow 140ms ease, border-color 140ms ease'
+                    : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, border-color 160ms ease, opacity 160ms ease',
+                opacity: isAnyDragging && !isDragging ? 0.84 : 1,
+                userSelect: canReorder ? 'none' : undefined,
+                WebkitUserSelect: canReorder ? 'none' : undefined,
                 WebkitTouchCallout: canReorder ? 'none' : undefined,
+                touchAction: isDragging ? 'none' : 'pan-y',
                 willChange: isDragging ? 'transform' : undefined,
                 cursor: isDragging ? 'grabbing' : undefined
             }}
         >
+            {isDragging && (
+                <div style={{
+                    position: 'absolute',
+                    top: '8px',
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 60,
+                    padding: '3px 10px',
+                    borderRadius: '999px',
+                    background: 'rgba(99, 102, 241, 0.95)',
+                    color: '#ffffff',
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    letterSpacing: '0.02em',
+                    boxShadow: '0 4px 12px rgba(0,0,0,0.35)',
+                    pointerEvents: 'none',
+                    whiteSpace: 'nowrap'
+                }}>
+                    ↕️ Sleep naar nieuwe plek
+                </div>
+            )}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '8px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
                     {canReorder && (
                         <div
                             title="Houd ingedrukt en sleep om te verplaatsen"
                             aria-label="Sleep om grafiek te verplaatsen"
+                            onTouchStart={onCardTouchStart ? (e) => {
+                                e.stopPropagation();
+                                onCardTouchStart(e, graph.id, true);
+                            } : undefined}
                             onPointerDown={onCardPointerDown ? (e) => {
+                                if (e.pointerType === 'touch') return;
                                 e.stopPropagation();
                                 onCardPointerDown(e, graph.id, true);
                             } : undefined}
@@ -1362,12 +1392,13 @@ const GraphCard = React.memo(({
                                 display: 'flex',
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                width: '24px',
-                                height: '32px',
-                                borderRadius: '7px',
-                                background: isDragging ? 'rgba(99, 102, 241, 0.28)' : 'rgba(148, 163, 184, 0.1)',
-                                color: isDragging ? '#c7d2fe' : 'var(--text-secondary)',
-                                fontSize: '1rem',
+                                width: '32px',
+                                height: '36px',
+                                borderRadius: '9px',
+                                background: isDragging ? 'rgba(99, 102, 241, 0.38)' : 'rgba(148, 163, 184, 0.14)',
+                                border: isDragging ? '1px solid rgba(165, 180, 252, 0.7)' : '1px solid rgba(148, 163, 184, 0.2)',
+                                color: isDragging ? '#e0e7ff' : '#cbd5e1',
+                                fontSize: '1.08rem',
                                 lineHeight: 1,
                                 letterSpacing: '-2px',
                                 cursor: isDragging ? 'grabbing' : 'grab',
@@ -1382,7 +1413,7 @@ const GraphCard = React.memo(({
                     )}
                     <div style={{ minWidth: 0 }}>
                         <h3 style={{ margin: 0, fontSize: '1.08rem', overflowWrap: 'break-word' }}>{graph.title}</h3>
-                        <span style={{ color: 'var(--text-secondary)', fontSize: '0.78rem' }}>
+                        <span style={{ color: isDragging ? '#c7d2fe' : 'var(--text-secondary)', fontSize: '0.78rem', fontWeight: isDragging ? 600 : 400 }}>
                             {isDragging
                                 ? '↕️ Sleep omhoog of omlaag om te verplaatsen'
                                 : `${graph.subtitle ? `${graph.subtitle} • ` : ''}${subtitleBadges}`}
@@ -1404,6 +1435,8 @@ const GraphCard = React.memo(({
                     Delete
                 </button>
             </div>
+
+            <div style={{ pointerEvents: isAnyDragging ? 'none' : undefined }}>
 
             {warning && !loading && !error && (
                 <div style={{
@@ -1466,6 +1499,7 @@ const GraphCard = React.memo(({
                     />
                 </ChartErrorBoundary>
             )}
+            </div>
         </div>
     );
 });
@@ -2021,7 +2055,9 @@ export function Graphs({ onBack }: GraphsProps) {
     const flipBeforeRef = useRef<Map<string, number> | null>(null);
     const dragStateRef = useRef<{
         pointerId: number;
+        touchId: number | null;
         isTouch: boolean;
+        fromGrip: boolean;
         graphId: string;
         startX: number;
         startY: number;
@@ -2035,13 +2071,12 @@ export function Graphs({ onBack }: GraphsProps) {
         activateTimer: number | null;
         autoScrollRaf: number | null;
         lastSwapTs: number;
-        cleanupListeners: (() => void) | null;
     } | null>(null);
 
     const applyDraggedTransform = useCallback((graphId: string, offsetY: number) => {
         const el = document.getElementById(`graph-card-${graphId}`);
         if (!el) return;
-        el.style.transform = `translate3d(0, ${offsetY}px, 0) scale(1.02)`;
+        el.style.transform = `translate3d(0, ${offsetY}px, 0) scale(1.025)`;
     }, []);
 
     const clearDraggedTransform = useCallback((graphId: string) => {
@@ -2065,7 +2100,7 @@ export function Graphs({ onBack }: GraphsProps) {
             if (draggedEl) {
                 const baseTop = draggedEl.getBoundingClientRect().top - ds.currentOffsetY;
                 ds.currentOffsetY = ds.lastClientY - ds.pointerOffsetInCard - baseTop;
-                draggedEl.style.transform = `translate3d(0, ${ds.currentOffsetY}px, 0) scale(1.02)`;
+                draggedEl.style.transform = `translate3d(0, ${ds.currentOffsetY}px, 0) scale(1.025)`;
             }
         }
 
@@ -2092,12 +2127,16 @@ export function Graphs({ onBack }: GraphsProps) {
         if (ds.primeTimer !== null) window.clearTimeout(ds.primeTimer);
         if (ds.activateTimer !== null) window.clearTimeout(ds.activateTimer);
         if (ds.autoScrollRaf !== null) window.cancelAnimationFrame(ds.autoScrollRaf);
-        if (ds.cleanupListeners) ds.cleanupListeners();
 
         const wasActive = ds.active;
         const draggedGraphId = ds.graphId;
         const initialSnapshot = ds.initialGraphs;
         dragStateRef.current = null;
+
+        const overlay = document.getElementById('butler-graphs-overlay');
+        if (overlay) {
+            overlay.style.touchAction = '';
+        }
 
         setPressingId(null);
         setDraggingId(null);
@@ -2115,12 +2154,6 @@ export function Graphs({ onBack }: GraphsProps) {
         }
     }, [clearDraggedTransform]);
 
-    useEffect(() => {
-        return () => {
-            stopActiveDrag(false);
-        };
-    }, [stopActiveDrag]);
-
     const updateDragPositionAndSwap = useCallback((clientY: number) => {
         const ds = dragStateRef.current;
         if (!ds || !ds.active) return;
@@ -2134,7 +2167,7 @@ export function Graphs({ onBack }: GraphsProps) {
         applyDraggedTransform(ds.graphId, ds.currentOffsetY);
 
         const now = performance.now();
-        if (now - ds.lastSwapTs < 110) return;
+        if (now - ds.lastSwapTs < 100) return;
 
         const list = graphsRef.current;
         const curIdx = list.findIndex(g => g.id === ds.graphId);
@@ -2147,7 +2180,7 @@ export function Graphs({ onBack }: GraphsProps) {
             const prevEl = document.getElementById(`graph-card-${list[curIdx - 1].id}`);
             if (prevEl) {
                 const prevRect = prevEl.getBoundingClientRect();
-                if (dragCenterY < prevRect.top + prevRect.height * 0.55) {
+                if (dragCenterY < prevRect.top + prevRect.height * 0.58) {
                     swapWithIdx = curIdx - 1;
                 }
             }
@@ -2157,7 +2190,7 @@ export function Graphs({ onBack }: GraphsProps) {
             const nextEl = document.getElementById(`graph-card-${list[curIdx + 1].id}`);
             if (nextEl) {
                 const nextRect = nextEl.getBoundingClientRect();
-                if (dragCenterY > nextRect.top + nextRect.height * 0.45) {
+                if (dragCenterY > nextRect.top + nextRect.height * 0.42) {
                     swapWithIdx = curIdx + 1;
                 }
             }
@@ -2165,7 +2198,6 @@ export function Graphs({ onBack }: GraphsProps) {
 
         if (swapWithIdx >= 0) {
             ds.lastSwapTs = now;
-            // Capture sibling positions for smooth FLIP animation
             const before = new Map<string, number>();
             for (const g of list) {
                 const el = document.getElementById(`graph-card-${g.id}`);
@@ -2179,155 +2211,133 @@ export function Graphs({ onBack }: GraphsProps) {
             graphsRef.current = nextList;
             setGraphs(nextList);
 
-            try { navigator.vibrate?.(12); } catch { }
+            try { navigator.vibrate?.(15); } catch { }
         }
     }, [applyDraggedTransform]);
 
-    const handleCardPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>, graphId: string, fromGrip: boolean) => {
-        if (graphsRef.current.length < 2) return;
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const activateDragState = useCallback(() => {
+        const ds = dragStateRef.current;
+        if (!ds || ds.active) return;
+        if (ds.primeTimer !== null) { window.clearTimeout(ds.primeTimer); ds.primeTimer = null; }
+        if (ds.activateTimer !== null) { window.clearTimeout(ds.activateTimer); ds.activateTimer = null; }
 
-        const target = e.target as HTMLElement | null;
-        if (!fromGrip && target && target.closest('button, a, input, select, textarea, iframe, .apexcharts-toolbar')) {
-            return;
+        const liveEl = document.getElementById(`graph-card-${ds.graphId}`);
+        if (liveEl) {
+            const liveRect = liveEl.getBoundingClientRect();
+            ds.pointerOffsetInCard = ds.lastClientY - liveRect.top;
+            ds.cardHeight = liveRect.height;
+        }
+        const overlay = document.getElementById('butler-graphs-overlay');
+        if (overlay) {
+            overlay.style.touchAction = 'none';
         }
 
-        stopActiveDrag(false);
-
-        const cardEl = document.getElementById(`graph-card-${graphId}`);
-        if (!cardEl) return;
-        const rect = cardEl.getBoundingClientRect();
-
-        const isTouch = e.pointerType === 'touch';
-
-        const state = {
-            pointerId: e.pointerId,
-            isTouch,
-            graphId,
-            startX: e.clientX,
-            startY: e.clientY,
-            lastClientY: e.clientY,
-            pointerOffsetInCard: e.clientY - rect.top,
-            cardHeight: rect.height,
-            currentOffsetY: 0,
-            active: false,
-            initialGraphs: [...graphsRef.current],
-            primeTimer: null as number | null,
-            activateTimer: null as number | null,
-            autoScrollRaf: null as number | null,
-            lastSwapTs: 0,
-            cleanupListeners: null as (() => void) | null
-        };
-        dragStateRef.current = state;
+        ds.active = true;
+        setPressingId(null);
+        setDraggingId(ds.graphId);
+        applyDraggedTransform(ds.graphId, 0);
+        try { navigator.vibrate?.(35); } catch { }
 
         const runAutoScrollLoop = () => {
-            const ds = dragStateRef.current;
-            if (!ds || !ds.active) return;
+            const cur = dragStateRef.current;
+            if (!cur || !cur.active) return;
 
-            const overlay = document.getElementById('butler-graphs-overlay');
-            const topBound = overlay ? overlay.getBoundingClientRect().top : 0;
-            const bottomBound = overlay ? overlay.getBoundingClientRect().bottom : window.innerHeight;
+            const scroller = document.getElementById('butler-graphs-overlay');
+            const topBound = scroller ? scroller.getBoundingClientRect().top : 0;
+            const bottomBound = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
             const edgeZone = 88;
 
             let scrollDelta = 0;
-            if (ds.lastClientY < topBound + edgeZone) {
-                const ratio = Math.min(1, (topBound + edgeZone - ds.lastClientY) / edgeZone);
+            if (cur.lastClientY < topBound + edgeZone) {
+                const ratio = Math.min(1, (topBound + edgeZone - cur.lastClientY) / edgeZone);
                 scrollDelta = -Math.ceil(ratio * 14);
-            } else if (ds.lastClientY > bottomBound - edgeZone) {
-                const ratio = Math.min(1, (ds.lastClientY - (bottomBound - edgeZone)) / edgeZone);
+            } else if (cur.lastClientY > bottomBound - edgeZone) {
+                const ratio = Math.min(1, (cur.lastClientY - (bottomBound - edgeZone)) / edgeZone);
                 scrollDelta = Math.ceil(ratio * 14);
             }
 
             if (scrollDelta !== 0) {
-                if (overlay) {
-                    overlay.scrollTop += scrollDelta;
+                if (scroller) {
+                    scroller.scrollTop += scrollDelta;
                 } else {
                     window.scrollBy(0, scrollDelta);
                 }
-                updateDragPositionAndSwap(ds.lastClientY);
+                updateDragPositionAndSwap(cur.lastClientY);
             }
 
-            ds.autoScrollRaf = window.requestAnimationFrame(runAutoScrollLoop);
+            cur.autoScrollRaf = window.requestAnimationFrame(runAutoScrollLoop);
         };
+        ds.autoScrollRaf = window.requestAnimationFrame(runAutoScrollLoop);
+    }, [applyDraggedTransform, updateDragPositionAndSwap]);
 
-        const activateDragNow = () => {
-            if (dragStateRef.current !== state || state.active) return;
-            if (state.primeTimer !== null) { window.clearTimeout(state.primeTimer); state.primeTimer = null; }
-            if (state.activateTimer !== null) { window.clearTimeout(state.activateTimer); state.activateTimer = null; }
-            const liveEl = document.getElementById(`graph-card-${graphId}`);
-            if (liveEl) {
-                const liveRect = liveEl.getBoundingClientRect();
-                state.pointerOffsetInCard = state.lastClientY - liveRect.top;
-                state.cardHeight = liveRect.height;
-            }
-            state.active = true;
-            setPressingId(null);
-            setDraggingId(graphId);
-            applyDraggedTransform(graphId, 0);
-            try { navigator.vibrate?.(25); } catch { }
-            state.autoScrollRaf = window.requestAnimationFrame(runAutoScrollLoop);
-        };
-
-        const handleMoveCoords = (clientX: number, clientY: number, cancelableEvent?: Event) => {
+    // CRITICAL FOR ANDROID WEBVIEW / CHROMIUM COMPOSITOR:
+    // Register permanent non-passive touchmove + mouse pointer listeners on mount
+    // BEFORE the user touches the screen so Chromium keeps `ev.cancelable === true`!
+    useEffect(() => {
+        const handleMoveCoords = (clientX: number, clientY: number, ev: Event) => {
             const ds = dragStateRef.current;
             if (!ds) return;
             ds.lastClientY = clientY;
 
             if (!ds.active) {
                 const movedDist = Math.hypot(clientX - ds.startX, clientY - ds.startY);
-                if (fromGrip && movedDist > 6) {
-                    // Instant pickup when dragging the dedicated ⋮⋮ grip handle
-                    activateDragNow();
-                    if (cancelableEvent?.cancelable) cancelableEvent.preventDefault();
+                if (ds.fromGrip && movedDist > 5) {
+                    activateDragState();
+                    if (ev.cancelable) ev.preventDefault();
                     updateDragPositionAndSwap(clientY);
                     return;
                 }
-                if (movedDist > 10) {
-                    // User is scrolling normally before long-press finished -> abort cleanly
+                if (movedDist > 18) {
                     stopActiveDrag(false);
                 }
                 return;
             }
 
-            if (cancelableEvent?.cancelable) cancelableEvent.preventDefault();
+            if (ev.cancelable) ev.preventDefault();
             updateDragPositionAndSwap(clientY);
         };
 
-        // Dedicated Touch stream (bulletproof on Android WebView & iOS WKWebView even if Chromium fires pointercancel!)
-        const onWindowTouchMove = (ev: TouchEvent) => {
+        const onTouchMove = (ev: TouchEvent) => {
             const ds = dragStateRef.current;
             if (!ds || !ds.isTouch) return;
-            const t = ev.touches[0];
-            if (!t) return;
-            handleMoveCoords(t.clientX, t.clientY, ev);
+            let matchedTouch: Touch | null = null;
+            for (let i = 0; i < ev.touches.length; i++) {
+                if (ev.touches[i].identifier === ds.touchId) {
+                    matchedTouch = ev.touches[i];
+                    break;
+                }
+            }
+            if (!matchedTouch) matchedTouch = ev.touches[0] || null;
+            if (!matchedTouch) return;
+            handleMoveCoords(matchedTouch.clientX, matchedTouch.clientY, ev);
         };
 
-        const onWindowTouchEnd = () => {
+        const onTouchEnd = () => {
             const ds = dragStateRef.current;
             if (!ds || !ds.isTouch) return;
             stopActiveDrag(true);
         };
 
-        const onWindowTouchCancel = () => {
+        const onTouchCancel = () => {
             const ds = dragStateRef.current;
             if (!ds || !ds.isTouch) return;
-            stopActiveDrag(false);
+            // If drag was already active, commit current order rather than silently losing work
+            stopActiveDrag(ds.active);
         };
 
-        // Pointer stream for Mouse / Trackpad / Stylus (and non-touch fallback)
-        const onWindowPointerMove = (ev: PointerEvent) => {
+        const onPointerMove = (ev: PointerEvent) => {
             const ds = dragStateRef.current;
             if (!ds || ds.isTouch || ev.pointerId !== ds.pointerId) return;
             handleMoveCoords(ev.clientX, ev.clientY, ev);
         };
 
-        const onWindowPointerUp = (ev: PointerEvent) => {
+        const onPointerUp = (ev: PointerEvent) => {
             const ds = dragStateRef.current;
             if (!ds || ds.isTouch || ev.pointerId !== ds.pointerId) return;
             stopActiveDrag(true);
         };
 
-        const onWindowPointerCancel = (ev: PointerEvent) => {
+        const onPointerCancel = (ev: PointerEvent) => {
             const ds = dragStateRef.current;
             if (!ds || ds.isTouch || ev.pointerId !== ds.pointerId) return;
             stopActiveDrag(false);
@@ -2339,44 +2349,120 @@ export function Graphs({ onBack }: GraphsProps) {
             }
         };
 
-        if (isTouch) {
-            window.addEventListener('touchmove', onWindowTouchMove, { passive: false });
-            window.addEventListener('touchend', onWindowTouchEnd);
-            window.addEventListener('touchcancel', onWindowTouchCancel);
-        } else {
-            window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
-            window.addEventListener('pointerup', onWindowPointerUp);
-            window.addEventListener('pointercancel', onWindowPointerCancel);
-        }
+        window.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+        window.addEventListener('touchend', onTouchEnd, { capture: true });
+        window.addEventListener('touchcancel', onTouchCancel, { capture: true });
+        window.addEventListener('pointermove', onPointerMove, { passive: false });
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerCancel);
         window.addEventListener('keydown', onKeyDown);
 
-        state.cleanupListeners = () => {
-            if (isTouch) {
-                window.removeEventListener('touchmove', onWindowTouchMove);
-                window.removeEventListener('touchend', onWindowTouchEnd);
-                window.removeEventListener('touchcancel', onWindowTouchCancel);
-            } else {
-                window.removeEventListener('pointermove', onWindowPointerMove);
-                window.removeEventListener('pointerup', onWindowPointerUp);
-                window.removeEventListener('pointercancel', onWindowPointerCancel);
-            }
+        return () => {
+            window.removeEventListener('touchmove', onTouchMove, { capture: true });
+            window.removeEventListener('touchend', onTouchEnd, { capture: true });
+            window.removeEventListener('touchcancel', onTouchCancel, { capture: true });
+            window.removeEventListener('pointermove', onPointerMove);
+            window.removeEventListener('pointerup', onPointerUp);
+            window.removeEventListener('pointercancel', onPointerCancel);
             window.removeEventListener('keydown', onKeyDown);
+            stopActiveDrag(false);
         };
+    }, [activateDragState, stopActiveDrag, updateDragPositionAndSwap]);
 
-        const primeDelayMs = fromGrip ? 30 : 120;
-        const activateDelayMs = fromGrip ? 120 : 350;
+    const beginDragWatch = useCallback((params: {
+        graphId: string;
+        fromGrip: boolean;
+        isTouch: boolean;
+        pointerId: number;
+        touchId: number | null;
+        clientX: number;
+        clientY: number;
+        target: HTMLElement | null;
+    }) => {
+        if (graphsRef.current.length < 2) return;
+        if (!params.fromGrip && params.target && params.target.closest('button, a, input, select, textarea, iframe, .apexcharts-toolbar')) {
+            return;
+        }
+
+        stopActiveDrag(false);
+
+        const cardEl = document.getElementById(`graph-card-${params.graphId}`);
+        if (!cardEl) return;
+        const rect = cardEl.getBoundingClientRect();
+
+        const state = {
+            pointerId: params.pointerId,
+            touchId: params.touchId,
+            isTouch: params.isTouch,
+            fromGrip: params.fromGrip,
+            graphId: params.graphId,
+            startX: params.clientX,
+            startY: params.clientY,
+            lastClientY: params.clientY,
+            pointerOffsetInCard: params.clientY - rect.top,
+            cardHeight: rect.height,
+            currentOffsetY: 0,
+            active: false,
+            initialGraphs: [...graphsRef.current],
+            primeTimer: null as number | null,
+            activateTimer: null as number | null,
+            autoScrollRaf: null as number | null,
+            lastSwapTs: 0
+        };
+        dragStateRef.current = state;
+
+        const primeDelayMs = params.fromGrip ? 20 : 90;
+        const activateDelayMs = params.fromGrip ? 100 : 280;
 
         state.primeTimer = window.setTimeout(() => {
             if (dragStateRef.current === state && !state.active) {
-                setPressingId(graphId);
+                setPressingId(params.graphId);
             }
         }, primeDelayMs);
 
-        state.activateTimer = window.setTimeout(activateDragNow, activateDelayMs);
-    }, [applyDraggedTransform, stopActiveDrag, updateDragPositionAndSwap]);
+        state.activateTimer = window.setTimeout(() => {
+            if (dragStateRef.current === state) {
+                activateDragState();
+            }
+        }, activateDelayMs);
+    }, [activateDragState, stopActiveDrag]);
+
+    const handleCardTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>, graphId: string, fromGrip: boolean) => {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        beginDragWatch({
+            graphId,
+            fromGrip,
+            isTouch: true,
+            pointerId: -1,
+            touchId: t.identifier,
+            clientX: t.clientX,
+            clientY: t.clientY,
+            target: e.target as HTMLElement | null
+        });
+    }, [beginDragWatch]);
+
+    const handleCardPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>, graphId: string, fromGrip: boolean) => {
+        // Touch is handled directly by the native TouchEvent stream above
+        if (e.pointerType === 'touch') return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        beginDragWatch({
+            graphId,
+            fromGrip,
+            isTouch: false,
+            pointerId: e.pointerId,
+            touchId: null,
+            clientX: e.clientX,
+            clientY: e.clientY,
+            target: e.target as HTMLElement | null
+        });
+    }, [beginDragWatch]);
 
     return (
         <div style={{ padding: '16px', minHeight: '100vh', background: 'var(--bg-primary)' }}>
+            <style>{`
+                .butler-graph-card-pressing { transform: scale(0.985); }
+            `}</style>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px', flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <button
@@ -2474,6 +2560,7 @@ export function Graphs({ onBack }: GraphsProps) {
                         isPressing={pressingId === graph.id}
                         isDragging={draggingId === graph.id}
                         isAnyDragging={draggingId !== null}
+                        onCardTouchStart={handleCardTouchStart}
                         onCardPointerDown={handleCardPointerDown}
                     />
                 ))}
