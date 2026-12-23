@@ -59,7 +59,7 @@ interface GraphsProps {
     onBack: () => void;
 }
 
-const GRAPHS_APP_VERSION = 'v3.19.2';
+const GRAPHS_APP_VERSION = 'v3.19.3';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -1320,34 +1320,25 @@ const GraphCard = React.memo(({
             id={`graph-card-${graph.id}`}
             data-graph-id={graph.id}
             className={isDragging ? 'butler-graph-card-dragging' : isPressing ? 'butler-graph-card-pressing' : undefined}
-            onTouchStartCapture={canReorder && onCardTouchStart ? (e) => onCardTouchStart(e, graph.id, false) : undefined}
-            onPointerDownCapture={canReorder && onCardPointerDown ? (e) => onCardPointerDown(e, graph.id, false) : undefined}
-            onContextMenu={canReorder ? (e) => e.preventDefault() : undefined}
             style={{
                 background: 'var(--bg-card)',
                 borderRadius: '16px',
                 border: isDragging
                     ? '2px solid rgba(129, 140, 248, 0.98)'
-                    : isPressing
-                        ? '2px solid rgba(99, 102, 241, 0.72)'
-                        : '1px solid var(--border)',
+                    : '1px solid var(--border)',
                 padding: '16px',
                 position: 'relative',
                 overflow: 'hidden',
                 zIndex: isDragging ? 50 : 1,
                 boxShadow: isDragging
                     ? '0 22px 48px rgba(0, 0, 0, 0.62), 0 0 28px rgba(99, 102, 241, 0.38)'
-                    : isPressing
-                        ? '0 8px 22px rgba(99, 102, 241, 0.24)'
-                        : undefined,
+                    : undefined,
                 transition: isDragging
                     ? 'box-shadow 140ms ease, border-color 140ms ease'
                     : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, border-color 160ms ease, opacity 160ms ease',
                 opacity: isAnyDragging && !isDragging ? 0.84 : 1,
-                userSelect: canReorder ? 'none' : undefined,
-                WebkitUserSelect: canReorder ? 'none' : undefined,
-                WebkitTouchCallout: canReorder ? 'none' : undefined,
-                touchAction: isDragging ? 'none' : 'pan-y',
+                userSelect: isDragging ? 'none' : undefined,
+                WebkitUserSelect: isDragging ? 'none' : undefined,
                 willChange: isDragging ? 'transform' : undefined,
                 cursor: isDragging ? 'grabbing' : undefined
             }}
@@ -1377,8 +1368,10 @@ const GraphCard = React.memo(({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
                     {canReorder && (
                         <div
-                            title="Houd ingedrukt en sleep om te verplaatsen"
+                            data-drag-grip="true"
+                            title="Sleep aan deze handgreep om te verplaatsen"
                             aria-label="Sleep om grafiek te verplaatsen"
+                            onContextMenu={(e) => e.preventDefault()}
                             onTouchStart={onCardTouchStart ? (e) => {
                                 e.stopPropagation();
                                 onCardTouchStart(e, graph.id, true);
@@ -1392,19 +1385,20 @@ const GraphCard = React.memo(({
                                 display: 'flex',
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                width: '32px',
-                                height: '36px',
-                                borderRadius: '9px',
-                                background: isDragging ? 'rgba(99, 102, 241, 0.38)' : 'rgba(148, 163, 184, 0.14)',
-                                border: isDragging ? '1px solid rgba(165, 180, 252, 0.7)' : '1px solid rgba(148, 163, 184, 0.2)',
+                                width: '36px',
+                                height: '38px',
+                                borderRadius: '10px',
+                                background: isDragging ? 'rgba(99, 102, 241, 0.42)' : 'rgba(148, 163, 184, 0.16)',
+                                border: isDragging ? '1px solid rgba(165, 180, 252, 0.8)' : '1px solid rgba(148, 163, 184, 0.25)',
                                 color: isDragging ? '#e0e7ff' : '#cbd5e1',
-                                fontSize: '1.08rem',
+                                fontSize: '1.15rem',
                                 lineHeight: 1,
                                 letterSpacing: '-2px',
                                 cursor: isDragging ? 'grabbing' : 'grab',
                                 touchAction: 'none',
                                 userSelect: 'none',
                                 WebkitUserSelect: 'none',
+                                WebkitTouchCallout: 'none',
                                 flexShrink: 0
                             }}
                         >
@@ -2411,20 +2405,9 @@ export function Graphs({ onBack }: GraphsProps) {
         };
         dragStateRef.current = state;
 
-        const primeDelayMs = params.fromGrip ? 20 : 90;
-        const activateDelayMs = params.fromGrip ? 100 : 280;
-
-        state.primeTimer = window.setTimeout(() => {
-            if (dragStateRef.current === state && !state.active) {
-                setPressingId(params.graphId);
-            }
-        }, primeDelayMs);
-
-        state.activateTimer = window.setTimeout(() => {
-            if (dragStateRef.current === state) {
-                activateDragState();
-            }
-        }, activateDelayMs);
+        // Strictly grip-handle driven: lift immediately with zero delay and never interfere with chart body interaction!
+        if (!params.fromGrip) return;
+        activateDragState();
     }, [activateDragState, stopActiveDrag]);
 
     const handleCardTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>, graphId: string, fromGrip: boolean) => {
@@ -2541,7 +2524,7 @@ export function Graphs({ onBack }: GraphsProps) {
                     gap: '6px',
                     transition: 'color 180ms ease'
                 }}>
-                    <span>{draggingId ? '↕️ Sleep de grafiek naar de gewenste plek en laat los' : '💡 Houd een grafiek kort ingedrukt (of pak ⋮⋮) en sleep om de volgorde aan te passen'}</span>
+                    <span>{draggingId ? '↕️ Sleep de grafiek naar de gewenste plek en laat los' : '💡 Sleep aan de ⋮⋮ handgreep om de volgorde van je grafieken aan te passen'}</span>
                 </div>
             )}
 
