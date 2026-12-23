@@ -2566,10 +2566,11 @@ function parseDualChannelResponse(rawText: string): ParsedDualChannel {
 // -------------------------------------------------------------
 
 /**
- * SOTA Live Google Search Tool (3-Tier, Zero Extra API Key Required):
- * 1. Native Google Gemini Search Grounding (`tools: [{ google_search: {} }]`) using the user's Gemini key
- * 2. OpenRouter native Web Search plugin (`plugins: [{ id: 'web' }]`) for OpenRouter users
- * 3. DuckDuckGo Instant Answer fallback
+ * SOTA Live Google Search Tool (4-Tier, Cross-Platform Android/iOS/Windows/Web):
+ * 1. Butler `web-search` Supabase Edge Function (Real Live Google Search + Google News via server-side Serper.dev + RSS/Wiki fallback; zero CORS, zero client key leak!)
+ * 2. Native Google Gemini Search Grounding (`tools: [{ google_search: {} }]`, using CapacitorHttp on native)
+ * 3. OpenRouter native Web Search plugin (`plugins: [{ id: 'web' }]`, using CapacitorHttp on native)
+ * 4. Zero-key Wikipedia NL/EN + DuckDuckGo Instant Answer fallback
  */
 async function executeGoogleSearchTool(
     args: { query?: string; region?: string },
@@ -2585,16 +2586,110 @@ async function executeGoogleSearchTool(
     const defaultRegion = language.toLowerCase().includes('be') ? 'België' : language.toLowerCase().startsWith('nl') ? 'België / Nederland' : 'International';
     const regionHint = (args.region || '').trim() || defaultRegion;
 
+    // Helper: native CapacitorHttp on Android/iOS (immune to WebView CORS) or fetchWithTimeout on Windows/Web
+    const postJsonCrossPlatform = async (
+        url: string,
+        headers: Record<string, string>,
+        body: Record<string, any>,
+        timeoutMs: number
+    ): Promise<{ ok: boolean; status: number; data: any; errText: string }> => {
+        if (Capacitor.isNativePlatform()) {
+            const capRes = await CapacitorHttp.post({
+                url,
+                headers,
+                data: body,
+                connectTimeout: 8000,
+                readTimeout: timeoutMs
+            });
+            const ok = capRes.status >= 200 && capRes.status < 300;
+            let parsed = capRes.data;
+            if (typeof parsed === 'string') {
+                try { parsed = JSON.parse(parsed); } catch { }
+            }
+            return {
+                ok,
+                status: capRes.status,
+                data: ok ? parsed : null,
+                errText: ok ? '' : (typeof capRes.data === 'string' ? capRes.data : JSON.stringify(capRes.data || ''))
+            };
+        }
+        const res = await fetchWithTimeout(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body)
+        }, timeoutMs);
+        if (res.ok) {
+            return { ok: true, status: res.status, data: await res.json().catch(() => null), errText: '' };
+        }
+        return { ok: false, status: res.status, data: null, errText: await res.text().catch(() => '') };
+    };
+
+    const getJsonCrossPlatform = async (
+        url: string,
+        timeoutMs: number
+    ): Promise<any | null> => {
+        if (Capacitor.isNativePlatform()) {
+            const capRes = await CapacitorHttp.get({
+                url,
+                headers: { Accept: 'application/json' },
+                connectTimeout: 5000,
+                readTimeout: timeoutMs
+            });
+            if (capRes.status < 200 || capRes.status >= 300) return null;
+            if (typeof capRes.data === 'string') {
+                try { return JSON.parse(capRes.data); } catch { return null; }
+            }
+            return capRes.data;
+        }
+        const res = await fetchWithTimeout(url, {}, timeoutMs);
+        return res.ok ? await res.json().catch(() => null) : null;
+    };
+
+    // TIER 1: Butler `web-search` Supabase Edge Function (Real Live Google Search + Google News via Serper.dev!)
+    try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+            log(`🌐 Live Google Search (Serper Backend): "${query}"`);
+            const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('web-search', {
+                body: {
+                    query,
+                    region: regionHint,
+                    language: language || 'nl-BE'
+                }
+            });
+            if (!edgeErr && edgeData && !edgeData.error && (edgeData.answer || (Array.isArray(edgeData.results) && edgeData.results.length > 0))) {
+                const srcCount = Array.isArray(edgeData.sources) ? edgeData.sources.length : 0;
+                log(`✅ Live Google Search voltooid (${edgeData.engine || 'Serper'}, ${srcCount} bronnen)`);
+                return {
+                    engine: edgeData.engine || 'Google Search (Serper Live)',
+                    date: edgeData.date || dateStr,
+                    query,
+                    answer_box: edgeData.answer_box || undefined,
+                    knowledge_graph: edgeData.knowledge_graph || undefined,
+                    answer: edgeData.answer,
+                    results: edgeData.results || [],
+                    news: edgeData.news || [],
+                    sources: edgeData.sources || []
+                };
+            }
+            if (edgeErr) {
+                logger.warn('[GoogleSearch] web-search Edge Function error:', edgeErr.message || edgeErr);
+            }
+        }
+    } catch (err: any) {
+        logger.warn('[GoogleSearch] web-search Edge Function exception:', err?.message || err);
+    }
+
     // Resolve Gemini API key (active provider or stored Gemini key)
     const geminiKey = (
         (config.provider === 'gemini' ? config.apiKey : '') ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('butler.gemini_api_key') : '') ||
+        (typeof localStorage !== 'undefined' ? (localStorage.getItem('butler.gemini_api_key') || localStorage.getItem('butler_gemini_api_key')) : '') ||
         ((import.meta as any).env?.VITE_GEMINI_API_KEY || '')
     ).trim();
 
-    // TIER 1: Native Google Gemini Google Search Grounding (real live Google Search + citations!)
+    // TIER 2: Native Google Gemini Google Search Grounding (backup when logged out or backend unavailable)
     if (geminiKey) {
-        const groundingModels = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+        const groundingModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
         const searchPrompt = `Zoek live op Google naar de meest actuele en geverifieerde feiten voor deze vraag.
 Datum vandaag: ${dateStr}. Regio/context: ${regionHint}.
 Geef een concreet, feitelijk en beknopt overzicht met exacte cijfers, datums en eventuele vergelijkingen (bv. gisteren / vandaag / morgen). Verzin geen cijfers als ze niet in de zoekresultaten staan.
@@ -2605,23 +2700,24 @@ Zoekvraag: ${query}`;
             try {
                 log(`🌐 Google Search Grounding via ${model}: "${query}"`);
                 const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-                const res = await fetchWithTimeout(url, {
-                    method: 'POST',
-                    headers: {
+                const res = await postJsonCrossPlatform(
+                    url,
+                    {
                         'Content-Type': 'application/json',
                         'x-goog-api-key': geminiKey
                     },
-                    body: JSON.stringify({
+                    {
                         contents: [{ role: 'user', parts: [{ text: searchPrompt }] }],
                         tools: [{ google_search: {} }]
-                    })
-                }, 22000);
+                    },
+                    20000
+                );
 
-                if (res.ok) {
-                    const data = await res.json();
-                    const candidate = data?.candidates?.[0];
+                if (res.ok && res.data) {
+                    const candidate = res.data?.candidates?.[0];
                     const textParts = (candidate?.content?.parts || [])
-                        .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+                        .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+                        .map((p: any) => p.text)
                         .filter(Boolean);
                     const answer = textParts.join('\n').trim();
 
@@ -2652,9 +2748,8 @@ Zoekvraag: ${query}`;
                         };
                     }
                 } else {
-                    const errText = await res.text().catch(() => '');
-                    logger.warn(`[GoogleSearch] ${model} failed (${res.status}): ${errText.slice(0, 180)}`);
-                    if (res.status === 401 || res.status === 403) break;
+                    logger.warn(`[GoogleSearch] ${model} failed (${res.status}): ${res.errText.slice(0, 180)}`);
+                    if (res.status === 401 || res.status === 403 || res.status === 429) break;
                 }
             } catch (err: any) {
                 logger.warn(`[GoogleSearch] ${model} error:`, err?.message || err);
@@ -2662,20 +2757,24 @@ Zoekvraag: ${query}`;
         }
     }
 
-    // TIER 2: OpenRouter Built-in Live Web Search Plugin
-    if (config.provider === 'openrouter' && config.apiKey) {
+    // TIER 3: OpenRouter Built-in Live Web Search Plugin (only if an OpenRouter key is configured)
+    const openRouterKey = (
+        (config.provider === 'openrouter' ? config.apiKey : '') ||
+        (typeof localStorage !== 'undefined' ? (localStorage.getItem('butler.openrouter_api_key') || localStorage.getItem('butler_openrouter_api_key') || '') : '')
+    ).trim();
+    if (openRouterKey) {
         try {
             log(`🌐 OpenRouter Live Web Search: "${query}"`);
-            const res = await fetchWithTimeout(OPENROUTER_API_URL, {
-                method: 'POST',
-                headers: {
+            const res = await postJsonCrossPlatform(
+                OPENROUTER_API_URL,
+                {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${config.apiKey}`,
+                    'Authorization': `Bearer ${openRouterKey}`,
                     'HTTP-Referer': 'https://butler.aiha.app',
                     'X-Title': 'Butler AI App (Web Search)'
                 },
-                body: JSON.stringify({
-                    model: config.model,
+                {
+                    model: config.provider === 'openrouter' ? config.model : DEFAULT_OPENROUTER_MODEL,
                     plugins: [{ id: 'web', max_results: 5 }],
                     messages: [
                         {
@@ -2683,14 +2782,14 @@ Zoekvraag: ${query}`;
                             content: `Datum vandaag: ${dateStr}. Regio: ${regionHint}. Zoek live op internet en geef concrete, actuele cijfers en bronnen voor: ${query}`
                         }
                     ],
-                    max_tokens: 1500
-                })
-            }, 22000);
+                    max_tokens: 1200
+                },
+                20000
+            );
 
-            if (res.ok) {
-                const data = await res.json();
-                const answer = data?.choices?.[0]?.message?.content?.trim();
-                const annotations: any[] = data?.choices?.[0]?.message?.annotations || [];
+            if (res.ok && res.data) {
+                const answer = res.data?.choices?.[0]?.message?.content?.trim();
+                const annotations: any[] = res.data?.choices?.[0]?.message?.annotations || [];
                 const sources = annotations
                     .filter(a => a?.type === 'url_citation' && a?.url_citation?.url)
                     .slice(0, 5)
@@ -2710,27 +2809,45 @@ Zoekvraag: ${query}`;
         }
     }
 
-    // TIER 3: DuckDuckGo Instant Answer zero-key fallback
+    // TIER 4: Zero-Key Wikipedia + DuckDuckGo Instant Answer fallback
     try {
+        const wikiLang = language.toLowerCase().startsWith('en') ? 'en' : 'nl';
+        const wikiUrl = `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=3&format=json&origin=*`;
         const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
-        const ddgRes = await fetchWithTimeout(ddgUrl, {}, 8000);
-        if (ddgRes.ok) {
-            const ddg = await ddgRes.json();
-            const snippet = ddg?.AbstractText || ddg?.Answer || (ddg?.RelatedTopics?.[0]?.Text || '');
-            if (snippet) {
-                return {
-                    engine: 'DuckDuckGo Instant Answer',
-                    date: dateStr,
-                    query,
-                    answer: snippet,
-                    sources: ddg?.AbstractURL ? [{ title: ddg.AbstractSource || 'Bron', url: ddg.AbstractURL }] : []
-                };
+        const [wikiData, ddgData] = await Promise.all([
+            getJsonCrossPlatform(wikiUrl, 7000).catch(() => null),
+            getJsonCrossPlatform(ddgUrl, 7000).catch(() => null)
+        ]);
+
+        const ddgSnippet = ddgData?.AbstractText || ddgData?.Answer || (ddgData?.RelatedTopics?.[0]?.Text || '');
+        const wikiHits: any[] = Array.isArray(wikiData?.query?.search) ? wikiData.query.search : [];
+        if (ddgSnippet || wikiHits.length > 0) {
+            const parts: string[] = [];
+            const sources: Array<{ title: string; url: string }> = [];
+            if (ddgSnippet) {
+                parts.push(ddgSnippet);
+                if (ddgData?.AbstractURL) sources.push({ title: ddgData.AbstractSource || 'Bron', url: ddgData.AbstractURL });
             }
+            for (const h of wikiHits.slice(0, 3)) {
+                const clean = String(h.snippet || '').replace(/<[^>]+>/g, '').trim();
+                parts.push(`${h.title}: ${clean}`);
+                sources.push({
+                    title: `Wikipedia — ${h.title}`,
+                    url: `https://${wikiLang}.wikipedia.org/wiki/${encodeURIComponent(String(h.title).replace(/\s+/g, '_'))}`
+                });
+            }
+            return {
+                engine: 'Wikipedia & DuckDuckGo Fallback',
+                date: dateStr,
+                query,
+                answer: parts.join('\n'),
+                sources
+            };
         }
     } catch { }
 
     return {
-        error: `Kon geen live zoekresultaten ophalen voor "${query}". Controleer je internetverbinding of Gemini API-sleutel.`
+        error: `Kon geen live zoekresultaten ophalen voor "${query}". Controleer of je bent ingelogd in Butler en een actieve internetverbinding hebt.`
     };
 }
 

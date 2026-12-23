@@ -119,3 +119,8 @@ entrypoint = "./functions/energy-scheduler/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/ha-event-webhook/index.ts"
+
+[functions.web-search]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/web-search/index.ts"

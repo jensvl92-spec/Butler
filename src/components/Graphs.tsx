@@ -59,7 +59,7 @@ interface GraphsProps {
     onBack: () => void;
 }
 
-const GRAPHS_APP_VERSION = 'v3.19.1';
+const GRAPHS_APP_VERSION = 'v3.19.2';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
