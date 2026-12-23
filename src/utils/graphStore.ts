@@ -178,6 +178,23 @@ export function deleteGraphSync(targetIndex: number): { removed: UniversalGraphC
 }
 
 /**
+ * Synchronously persists a reordered graph list (recording an Undo snapshot first).
+ * No-ops cleanly if the ID order did not actually change.
+ */
+export function reorderGraphsSync(reordered: UniversalGraphConfig[]): { changed: boolean; graphs: UniversalGraphConfig[] } {
+    const existing = loadStoredGraphs();
+    const prevOrder = existing.map(g => g.id).join(',');
+    const nextOrder = reordered.map(g => g.id).join(',');
+    if (prevOrder === nextOrder) {
+        return { changed: false, graphs: existing };
+    }
+    pushGraphSnapshot('Vóór herschikken van grafieken', existing);
+    safeStorageSet(GRAPHS_STORAGE_KEY, JSON.stringify(reordered));
+    dispatchGraphsUpdated(reordered, { openPage: false });
+    return { changed: true, graphs: reordered };
+}
+
+/**
  * Synchronously clears all graphs ONLY after explicit user confirmation (always saves snapshot first!).
  */
 export function clearAllGraphsConfirmed(): { removedCount: number } {
