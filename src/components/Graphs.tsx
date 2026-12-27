@@ -59,7 +59,7 @@ interface GraphsProps {
     onBack: () => void;
 }
 
-const GRAPHS_APP_VERSION = 'v3.19.3';
+const GRAPHS_APP_VERSION = 'v3.20.0';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -453,6 +453,62 @@ function buildApexAnnotations(graph: GraphConfig, showNowMarker: boolean, now: n
 
     if (xaxis.length === 0 && yaxis.length === 0) return undefined;
     return { ...(xaxis.length > 0 ? { xaxis } : {}), ...(yaxis.length > 0 ? { yaxis } : {}) };
+}
+
+interface ScrubSeriesMeta {
+    name: string;
+    color: string;
+    unit?: string;
+    decimals?: number;
+    points: GraphPoint[];
+}
+
+interface ScrubMeta {
+    minTime: number;
+    maxTime: number;
+    isStepline: boolean;
+    series: ScrubSeriesMeta[];
+}
+
+function findPointAtTimestamp(
+    points: GraphPoint[],
+    targetTs: number,
+    isStepline: boolean
+): { point: GraphPoint; index: number } | null {
+    const n = points.length;
+    if (n === 0) return null;
+    if (n === 1) return { point: points[0], index: 0 };
+
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (points[mid].x < targetTs) lo = mid + 1;
+        else hi = mid;
+    }
+
+    if (isStepline) {
+        if (points[lo].x <= targetTs) return { point: points[lo], index: lo };
+        if (lo > 0) return { point: points[lo - 1], index: lo - 1 };
+        return { point: points[0], index: 0 };
+    }
+
+    if (lo === 0) return { point: points[0], index: 0 };
+    const prev = points[lo - 1];
+    const curr = points[lo];
+    return Math.abs(targetTs - prev.x) <= Math.abs(curr.x - targetTs)
+        ? { point: prev, index: lo - 1 }
+        : { point: curr, index: lo };
+}
+
+function formatScrubTimestamp(ts: number, isHighRes: boolean, spanMs: number): string {
+    const d = new Date(ts);
+    if (isHighRes || spanMs <= 30 * 60 * 1000) {
+        return d.toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+    const datePart = d.toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' });
+    const timePart = d.toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
+    return `${datePart} • ${timePart}`;
 }
 
 // ============================================================================
@@ -1244,6 +1300,33 @@ const GraphCard = React.memo(({
             ? [...graph.series.map(s => (hasBothIndoorAndWeather && s.source === 'weather' ? 6 : 0)), 6]
             : (hasBothIndoorAndWeather ? graph.series.map(s => (s.source === 'weather' ? 6 : 0)) : 0);
 
+        const isScrubbable = !isCategoricalAgg && hasData && Number.isFinite(minTime) && Number.isFinite(maxTime) && maxTime > minTime;
+
+        const scrubMeta: ScrubMeta | undefined = isScrubbable
+            ? {
+                minTime,
+                maxTime,
+                isStepline: chartType === 'stepline',
+                series: builtSeries
+                    .map((bs: any, idx: number) => {
+                        const sCfg = graph.series[idx];
+                        const pts: GraphPoint[] = Array.isArray(bs.data)
+                            ? bs.data
+                                .filter((p: any) => p && typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y))
+                                .sort((a: GraphPoint, b: GraphPoint) => a.x - b.x)
+                            : [];
+                        return {
+                            name: String(bs.name || sCfg?.label || `Reeks ${idx + 1}`),
+                            color: seriesColors[idx] || DEFAULT_COLORS[idx % DEFAULT_COLORS.length],
+                            unit: sCfg?.unit ?? primaryUnit,
+                            decimals: sCfg?.decimals ?? primaryDecimals,
+                            points: pts
+                        };
+                    })
+                    .filter((sm: ScrubSeriesMeta) => sm.points.length > 0)
+            }
+            : undefined;
+
         const opts: ApexOptions = {
             chart: { ...baseChart, type: apexType, height: 300, stacked: isStacked },
             theme: { mode: 'dark' },
@@ -1270,26 +1353,31 @@ const GraphCard = React.memo(({
                     labels: { datetimeUTC: false, ...(isHighRes ? { format: 'HH:mm:ss' } : {}) },
                     min: minTime,
                     max: maxTime,
-                    tooltip: { enabled: false }
+                    tooltip: { enabled: false },
+                    ...(isScrubbable ? { crosshairs: { show: false } } : {})
                 },
             yaxis: yaxisConfig,
             ...(buildApexAnnotations(graph, showNowMarker, now) ? { annotations: buildApexAnnotations(graph, showNowMarker, now) } : {}),
-            tooltip: {
-                ...(isCategoricalAgg ? {} : { x: { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' } }),
-                y: {
-                    formatter: (val: number, optsCtx?: { seriesIndex?: number }) => {
-                        if (!Number.isFinite(val)) return '-';
-                        const sCfg = typeof optsCtx?.seriesIndex === 'number' ? graph.series[optsCtx.seriesIndex] : undefined;
-                        return formatVal(val, sCfg?.unit ?? primaryUnit, sCfg?.decimals ?? primaryDecimals);
+            tooltip: isScrubbable
+                ? { enabled: false }
+                : {
+                    shared: true,
+                    intersect: false,
+                    ...(isCategoricalAgg ? {} : { x: { format: isHighRes ? 'HH:mm:ss' : 'dd MMM HH:mm' } }),
+                    y: {
+                        formatter: (val: number, optsCtx?: { seriesIndex?: number }) => {
+                            if (!Number.isFinite(val)) return '-';
+                            const sCfg = typeof optsCtx?.seriesIndex === 'number' ? graph.series[optsCtx.seriesIndex] : undefined;
+                            return formatVal(val, sCfg?.unit ?? primaryUnit, sCfg?.decimals ?? primaryDecimals);
+                        }
                     }
-                }
-            },
+                },
             legend: { position: 'top' },
             colors: seriesColors,
             grid: { borderColor: 'var(--border)' }
         };
 
-        return { apexType, apexSeries: builtSeries, apexOptions: opts, hasData, correlationNote: '', chartHeight: 300 };
+        return { apexType, apexSeries: builtSeries, apexOptions: opts, hasData, correlationNote: '', chartHeight: 300, scrubMeta };
     }, [graph, chartType, isWidget, isGauge, isStaticOnly, isSnapshotGraph, isAttributeGraph, hasWeatherSeries, isHighRes, periodMs, seriesData, payload, entityStates, formatVal, primaryUnit, primaryDecimals]);
 
     const safeApexOptions = useMemo<ApexOptions>(() => {
@@ -1303,6 +1391,295 @@ const GraphCard = React.memo(({
         };
         return cleaned as ApexOptions;
     }, [computedChart.apexOptions]);
+
+    // ========================================================================
+    // SOTA Apple Stocks / TradingView Fixed Readout Bar + Touch/Mouse Scrubber
+    // ========================================================================
+    const scrubMeta: ScrubMeta | undefined = (computedChart as any).scrubMeta;
+    const chartWrapRef = useRef<HTMLDivElement | null>(null);
+    const [scrubTs, setScrubTs] = useState<number | null>(null);
+    const [scrubPinned, setScrubPinned] = useState(false);
+    const [plotBox, setPlotBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+
+    const scrubMetaRef = useRef<ScrubMeta | undefined>(scrubMeta);
+    scrubMetaRef.current = scrubMeta;
+    const scrubPinnedRef = useRef<boolean>(scrubPinned);
+    scrubPinnedRef.current = scrubPinned;
+
+    const measurePlotBox = useCallback(() => {
+        const wrap = chartWrapRef.current;
+        if (!wrap) return null;
+        const wrapRect = wrap.getBoundingClientRect();
+        const plotEl = (wrap.querySelector('.apexcharts-grid') || wrap.querySelector('.apexcharts-inner')) as Element | null;
+        if (plotEl) {
+            const pr = plotEl.getBoundingClientRect();
+            if (pr.width > 20 && pr.height > 20) {
+                const box = {
+                    left: pr.left - wrapRect.left,
+                    top: pr.top - wrapRect.top,
+                    width: pr.width,
+                    height: pr.height
+                };
+                setPlotBox(box);
+                return { box, screenLeft: pr.left, screenWidth: pr.width };
+            }
+        }
+        // Fallback padding estimate when SVG grid hasn't laid out yet (e.g. headless DOM tests)
+        const fallbackLeft = 44;
+        const fallbackRight = 16;
+        const w = Math.max(40, wrapRect.width - fallbackLeft - fallbackRight);
+        const h = Math.max(120, wrapRect.height - 56);
+        const box = { left: fallbackLeft, top: 28, width: w, height: h };
+        setPlotBox(box);
+        return { box, screenLeft: wrapRect.left + fallbackLeft, screenWidth: w };
+    }, []);
+
+    // Direction-aware Touch Scrubber + Desktop Mouse Hover (permanent non-passive listener on chartWrapRef!)
+    useEffect(() => {
+        const wrap = chartWrapRef.current;
+        if (!wrap || !scrubMeta) return;
+
+        let touchActive = false;
+        let touchId: number | null = null;
+        let startX = 0;
+        let startY = 0;
+        let gestureMode: 'undecided' | 'scrub' | 'scroll' = 'undecided';
+        let cachedLeft = 0;
+        let cachedWidth = 1;
+        let lastVibeTs = 0;
+        let lastSnappedIdx = -1;
+
+        const mapClientXToTs = (clientX: number): number | null => {
+            const meta = scrubMetaRef.current;
+            if (!meta || cachedWidth <= 0) return null;
+            const ratio = Math.max(0, Math.min(1, (clientX - cachedLeft) / cachedWidth));
+            return meta.minTime + ratio * (meta.maxTime - meta.minTime);
+        };
+
+        const emitHapticIfPointChanged = (ts: number) => {
+            const meta = scrubMetaRef.current;
+            const primaryPts = meta?.series[0]?.points;
+            if (!meta || !primaryPts || primaryPts.length === 0) return;
+            const hit = findPointAtTimestamp(primaryPts, ts, meta.isStepline);
+            if (!hit || hit.index === lastSnappedIdx) return;
+            lastSnappedIdx = hit.index;
+            const nowPerf = performance.now();
+            if (nowPerf - lastVibeTs >= 45) {
+                lastVibeTs = nowPerf;
+                try { navigator.vibrate?.(6); } catch { }
+            }
+        };
+
+        const onTouchStart = (ev: TouchEvent) => {
+            if (ev.touches.length !== 1) return;
+            const target = ev.target as HTMLElement | null;
+            if (target && target.closest('button, .apexcharts-toolbar, .apexcharts-legend')) return;
+            const measured = measurePlotBox();
+            if (!measured) return;
+            cachedLeft = measured.screenLeft;
+            cachedWidth = measured.screenWidth;
+
+            const t = ev.touches[0];
+            touchActive = true;
+            touchId = t.identifier;
+            startX = t.clientX;
+            startY = t.clientY;
+            gestureMode = 'undecided';
+            lastSnappedIdx = -1;
+        };
+
+        const onTouchMove = (ev: TouchEvent) => {
+            if (!touchActive) return;
+            let matched: Touch | null = null;
+            for (let i = 0; i < ev.touches.length; i++) {
+                if (ev.touches[i].identifier === touchId) {
+                    matched = ev.touches[i];
+                    break;
+                }
+            }
+            if (!matched) matched = ev.touches[0] || null;
+            if (!matched) return;
+
+            const dx = Math.abs(matched.clientX - startX);
+            const dy = Math.abs(matched.clientY - startY);
+
+            if (gestureMode === 'undecided') {
+                if (dy > 8 && dy > dx * 1.15) {
+                    // User is scrolling vertically -> release immediately for 100% native page scroll!
+                    gestureMode = 'scroll';
+                    touchActive = false;
+                    return;
+                }
+                if (dx > 6 && dx >= dy) {
+                    gestureMode = 'scrub';
+                } else {
+                    return;
+                }
+            }
+
+            if (gestureMode === 'scrub') {
+                if (ev.cancelable) ev.preventDefault();
+                const ts = mapClientXToTs(matched.clientX);
+                if (ts !== null) {
+                    setScrubTs(ts);
+                    setScrubPinned(false);
+                    emitHapticIfPointChanged(ts);
+                }
+            }
+        };
+
+        const onTouchEnd = (ev: TouchEvent) => {
+            if (!touchActive) return;
+            const changed = ev.changedTouches?.[0];
+            const finalX = changed ? changed.clientX : startX;
+            const mode = gestureMode;
+            touchActive = false;
+            touchId = null;
+            gestureMode = 'undecided';
+
+            if (mode === 'undecided') {
+                // Clean tap inside chart -> pin exact point under tap!
+                const ts = mapClientXToTs(finalX);
+                if (ts !== null) {
+                    setScrubTs(ts);
+                    setScrubPinned(true);
+                    try { navigator.vibrate?.(10); } catch { }
+                }
+            } else if (mode === 'scrub') {
+                // Keep final scrubbed position pinned so user can lift finger and read comfortably!
+                setScrubPinned(true);
+            }
+        };
+
+        const onTouchCancel = () => {
+            touchActive = false;
+            touchId = null;
+            gestureMode = 'undecided';
+        };
+
+        // Desktop Mouse hover & click-to-pin
+        const onMouseMove = (ev: MouseEvent) => {
+            if (scrubPinnedRef.current) return;
+            const target = ev.target as HTMLElement | null;
+            if (target && target.closest('button, .apexcharts-toolbar, .apexcharts-legend')) return;
+            const measured = measurePlotBox();
+            if (!measured) return;
+            cachedLeft = measured.screenLeft;
+            cachedWidth = measured.screenWidth;
+            const ts = mapClientXToTs(ev.clientX);
+            if (ts !== null) setScrubTs(ts);
+        };
+
+        const onMouseLeave = () => {
+            if (!scrubPinnedRef.current) {
+                setScrubTs(null);
+            }
+        };
+
+        const onClick = (ev: MouseEvent) => {
+            const target = ev.target as HTMLElement | null;
+            if (target && target.closest('button, .apexcharts-toolbar, .apexcharts-legend')) return;
+            const measured = measurePlotBox();
+            if (!measured) return;
+            cachedLeft = measured.screenLeft;
+            cachedWidth = measured.screenWidth;
+            const ts = mapClientXToTs(ev.clientX);
+            if (ts !== null) {
+                setScrubTs(ts);
+                setScrubPinned(prev => !prev);
+            }
+        };
+
+        wrap.addEventListener('touchstart', onTouchStart, { passive: true });
+        wrap.addEventListener('touchmove', onTouchMove, { passive: false });
+        wrap.addEventListener('touchend', onTouchEnd);
+        wrap.addEventListener('touchcancel', onTouchCancel);
+        wrap.addEventListener('mousemove', onMouseMove);
+        wrap.addEventListener('mouseleave', onMouseLeave);
+        wrap.addEventListener('click', onClick);
+
+        return () => {
+            wrap.removeEventListener('touchstart', onTouchStart);
+            wrap.removeEventListener('touchmove', onTouchMove);
+            wrap.removeEventListener('touchend', onTouchEnd);
+            wrap.removeEventListener('touchcancel', onTouchCancel);
+            wrap.removeEventListener('mousemove', onMouseMove);
+            wrap.removeEventListener('mouseleave', onMouseLeave);
+            wrap.removeEventListener('click', onClick);
+        };
+    }, [Boolean(scrubMeta), measurePlotBox]);
+
+    // Auto-dismiss pinned readout when user taps outside this graph card
+    useEffect(() => {
+        if (!scrubPinned) return;
+        const onOutsidePress = (ev: Event) => {
+            const cardEl = document.getElementById(`graph-card-${graph.id}`);
+            const target = ev.target as Node | null;
+            if (cardEl && target && !cardEl.contains(target)) {
+                setScrubTs(null);
+                setScrubPinned(false);
+            }
+        };
+        window.addEventListener('pointerdown', onOutsidePress, true);
+        return () => window.removeEventListener('pointerdown', onOutsidePress, true);
+    }, [scrubPinned, graph.id]);
+
+    // Compute live readout items (either for scrubbed/pinned timestamp OR latest values when idle!)
+    const readoutSummary = useMemo(() => {
+        if (!scrubMeta || scrubMeta.series.length === 0) return null;
+        const spanMs = Math.max(1, scrubMeta.maxTime - scrubMeta.minTime);
+
+        if (scrubTs === null) {
+            const latestItems = scrubMeta.series.map(s => {
+                const lastPt = s.points[s.points.length - 1];
+                return {
+                    name: s.name,
+                    color: s.color,
+                    valueText: lastPt ? formatVal(lastPt.y, s.unit, s.decimals) : '-',
+                    subTime: undefined as string | undefined
+                };
+            });
+            return {
+                active: false,
+                headerLabel: 'Laatst',
+                items: latestItems,
+                crosshairRatio: null as number | null
+            };
+        }
+
+        const clampedTs = Math.max(scrubMeta.minTime, Math.min(scrubMeta.maxTime, scrubTs));
+        const items = scrubMeta.series.map(s => {
+            const hit = findPointAtTimestamp(s.points, clampedTs, scrubMeta.isStepline);
+            if (!hit) {
+                return { name: s.name, color: s.color, valueText: '-', subTime: undefined as string | undefined };
+            }
+            const diffMs = Math.abs(hit.point.x - clampedTs);
+            // Show subtle point timestamp if a secondary series (e.g. hourly weather) differs > 3 min from cursor
+            const subTime = diffMs > 3 * 60 * 1000
+                ? new Date(hit.point.x).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' })
+                : undefined;
+            return {
+                name: s.name,
+                color: s.color,
+                valueText: formatVal(hit.point.y, s.unit, s.decimals),
+                subTime
+            };
+        });
+
+        // Snap displayed timestamp to primary series point when close, else exact cursor time
+        const primaryHit = findPointAtTimestamp(scrubMeta.series[0].points, clampedTs, scrubMeta.isStepline);
+        const displayTs = primaryHit && Math.abs(primaryHit.point.x - clampedTs) <= spanMs * 0.04
+            ? primaryHit.point.x
+            : clampedTs;
+        const ratio = Math.max(0, Math.min(1, (displayTs - scrubMeta.minTime) / spanMs));
+
+        return {
+            active: true,
+            headerLabel: formatScrubTimestamp(displayTs, isHighRes, spanMs),
+            items,
+            crosshairRatio: ratio
+        };
+    }, [scrubMeta, scrubTs, isHighRes, formatVal]);
 
     const typeMeta = getChartTypeDisplayLabel(chartType);
     const subtitleBadges = [
@@ -1484,13 +1861,128 @@ const GraphCard = React.memo(({
                 </div>
             ) : (
                 <ChartErrorBoundary resetKey={`${graph.id}-${computedChart.apexType}-${payload ? 'loaded' : 'static'}`}>
-                    <Chart
-                        key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
-                        options={safeApexOptions}
-                        series={computedChart.apexSeries}
-                        type={computedChart.apexType as ApexChartType}
-                        height={computedChart.chartHeight}
-                    />
+                    {readoutSummary && (
+                        <div
+                            data-scrub-readout={readoutSummary.active ? 'active' : 'idle'}
+                            style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '4px',
+                                padding: '7px 10px',
+                                marginBottom: '6px',
+                                borderRadius: '10px',
+                                minHeight: '38px',
+                                background: readoutSummary.active
+                                    ? 'rgba(99, 102, 241, 0.14)'
+                                    : 'rgba(15, 23, 42, 0.45)',
+                                border: readoutSummary.active
+                                    ? '1px solid rgba(129, 140, 248, 0.52)'
+                                    : '1px solid rgba(148, 163, 184, 0.14)',
+                                transition: 'background 150ms ease, border-color 150ms ease'
+                            }}
+                        >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.73rem', fontWeight: 700, color: readoutSummary.active ? '#e0e7ff' : '#94a3b8' }}>
+                                    <span>{readoutSummary.active ? `🕒 ${readoutSummary.headerLabel}` : 'Laatst gemeten'}</span>
+                                    {readoutSummary.active && (
+                                        <span style={{
+                                            fontSize: '0.64rem',
+                                            fontWeight: 700,
+                                            padding: '1px 6px',
+                                            borderRadius: '999px',
+                                            background: scrubPinned ? 'rgba(99, 102, 241, 0.32)' : 'rgba(16, 185, 129, 0.25)',
+                                            color: scrubPinned ? '#c7d2fe' : '#6ee7b7'
+                                        }}>
+                                            {scrubPinned ? '📌 Gepind' : '↔️ Veeg'}
+                                        </span>
+                                    )}
+                                </div>
+                                {readoutSummary.active ? (
+                                    <button
+                                        type="button"
+                                        aria-label="Sluit afleesbalk"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setScrubTs(null);
+                                            setScrubPinned(false);
+                                        }}
+                                        style={{
+                                            background: 'rgba(255,255,255,0.08)',
+                                            border: 'none',
+                                            borderRadius: '6px',
+                                            color: '#cbd5e1',
+                                            fontSize: '0.72rem',
+                                            padding: '2px 7px',
+                                            cursor: 'pointer',
+                                            lineHeight: 1.3
+                                        }}
+                                    >
+                                        ✕
+                                    </button>
+                                ) : (
+                                    <span style={{ fontSize: '0.67rem', color: 'var(--text-secondary)', opacity: 0.75 }}>
+                                        👆 Tik of veeg
+                                    </span>
+                                )}
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 12px', alignItems: 'center' }}>
+                                {readoutSummary.items.map((it, idx) => (
+                                    <div key={idx} style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '0.8rem' }}>
+                                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: it.color, flexShrink: 0 }} />
+                                        {readoutSummary.items.length > 1 && (
+                                            <span style={{ color: '#cbd5e1', fontSize: '0.74rem' }}>{it.name}:</span>
+                                        )}
+                                        <strong style={{ color: '#f8fafc', fontVariantNumeric: 'tabular-nums', fontWeight: 700 }}>
+                                            {it.valueText}
+                                        </strong>
+                                        {it.subTime && (
+                                            <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>({it.subTime})</span>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                    <div
+                        ref={chartWrapRef}
+                        style={{ position: 'relative', touchAction: 'pan-y' }}
+                    >
+                        <Chart
+                            key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
+                            options={safeApexOptions}
+                            series={computedChart.apexSeries}
+                            type={computedChart.apexType as ApexChartType}
+                            height={computedChart.chartHeight}
+                        />
+                        {readoutSummary?.active && readoutSummary.crosshairRatio !== null && plotBox && (
+                            <div
+                                data-scrub-crosshair="true"
+                                style={{
+                                    position: 'absolute',
+                                    left: `${plotBox.left + readoutSummary.crosshairRatio * plotBox.width}px`,
+                                    top: `${plotBox.top}px`,
+                                    height: `${plotBox.height}px`,
+                                    width: '1.5px',
+                                    background: 'linear-gradient(180deg, rgba(165, 180, 252, 0.95), rgba(99, 102, 241, 0.55))',
+                                    boxShadow: '0 0 8px rgba(129, 140, 248, 0.65)',
+                                    pointerEvents: 'none',
+                                    zIndex: 12,
+                                    transform: 'translateX(-0.75px)'
+                                }}
+                            >
+                                <div style={{
+                                    position: 'absolute',
+                                    top: '-3px',
+                                    left: '-3px',
+                                    width: '7px',
+                                    height: '7px',
+                                    borderRadius: '50%',
+                                    background: '#818cf8',
+                                    border: '1.5px solid #ffffff'
+                                }} />
+                            </div>
+                        )}
+                    </div>
                 </ChartErrorBoundary>
             )}
             </div>
