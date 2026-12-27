@@ -59,7 +59,7 @@ interface GraphsProps {
     onBack: () => void;
 }
 
-const GRAPHS_APP_VERSION = 'v3.20.0';
+const GRAPHS_APP_VERSION = 'v3.20.1';
 
 const DEFAULT_COLORS = [
     '#6366f1', '#10b981', '#f59e0b', '#06b6d4',
@@ -1434,7 +1434,9 @@ const GraphCard = React.memo(({
         return { box, screenLeft: wrapRect.left + fallbackLeft, screenWidth: w };
     }, []);
 
-    // Direction-aware Touch Scrubber + Desktop Mouse Hover (permanent non-passive listener on chartWrapRef!)
+    // Direction-aware Continuous Touch Scrubber + Desktop Mouse Hover
+    // Supports: native vertical scroll, instant horizontal bidirectional sweep (left <-> right),
+    // pause-and-resume without lifting finger, 140ms hold-to-scrub, and live-safe pin-on-tap!
     useEffect(() => {
         const wrap = chartWrapRef.current;
         if (!wrap || !scrubMeta) return;
@@ -1443,11 +1445,21 @@ const GraphCard = React.memo(({
         let touchId: number | null = null;
         let startX = 0;
         let startY = 0;
+        let lastX = 0;
         let gestureMode: 'undecided' | 'scrub' | 'scroll' = 'undecided';
+        let holdTimer: number | null = null;
         let cachedLeft = 0;
         let cachedWidth = 1;
         let lastVibeTs = 0;
         let lastSnappedIdx = -1;
+        let lastTouchEndTs = 0;
+
+        const clearHoldTimer = () => {
+            if (holdTimer !== null) {
+                window.clearTimeout(holdTimer);
+                holdTimer = null;
+            }
+        };
 
         const mapClientXToTs = (clientX: number): number | null => {
             const meta = scrubMetaRef.current;
@@ -1470,6 +1482,18 @@ const GraphCard = React.memo(({
             }
         };
 
+        const engageScrubAt = (clientX: number) => {
+            clearHoldTimer();
+            gestureMode = 'scrub';
+            wrap.classList.add('butler-scrub-active');
+            const ts = mapClientXToTs(clientX);
+            if (ts !== null) {
+                setScrubTs(ts);
+                setScrubPinned(false);
+                emitHapticIfPointChanged(ts);
+            }
+        };
+
         const onTouchStart = (ev: TouchEvent) => {
             if (ev.touches.length !== 1) return;
             const target = ev.target as HTMLElement | null;
@@ -1484,11 +1508,21 @@ const GraphCard = React.memo(({
             touchId = t.identifier;
             startX = t.clientX;
             startY = t.clientY;
-            gestureMode = 'undecided';
+            lastX = t.clientX;
             lastSnappedIdx = -1;
+            clearHoldTimer();
+
+            // Hold still for 140ms -> smoothly lock into scrub mode so user can pause, read, and sweep left/right!
+            gestureMode = 'undecided';
+            holdTimer = window.setTimeout(() => {
+                if (touchActive && gestureMode === 'undecided') {
+                    engageScrubAt(lastX);
+                    try { navigator.vibrate?.(10); } catch { }
+                }
+            }, 140);
         };
 
-        const onTouchMove = (ev: TouchEvent) => {
+        const onWindowTouchMove = (ev: TouchEvent) => {
             if (!touchActive) return;
             let matched: Touch | null = null;
             for (let i = 0; i < ev.touches.length; i++) {
@@ -1500,24 +1534,31 @@ const GraphCard = React.memo(({
             if (!matched) matched = ev.touches[0] || null;
             if (!matched) return;
 
-            const dx = Math.abs(matched.clientX - startX);
-            const dy = Math.abs(matched.clientY - startY);
+            lastX = matched.clientX;
 
             if (gestureMode === 'undecided') {
-                if (dy > 8 && dy > dx * 1.15) {
-                    // User is scrolling vertically -> release immediately for 100% native page scroll!
+                const dx = Math.abs(matched.clientX - startX);
+                const dy = Math.abs(matched.clientY - startY);
+
+                if (dy >= 10 && dy > dx * 1.4) {
+                    // Clearly vertical scroll -> release immediately for 100% native page scrolling!
+                    clearHoldTimer();
                     gestureMode = 'scroll';
                     touchActive = false;
+                    touchId = null;
                     return;
                 }
-                if (dx > 6 && dx >= dy) {
-                    gestureMode = 'scrub';
-                } else {
+                if (dx >= 4 && dx >= dy * 0.85) {
+                    // Horizontal (or slightly diagonal) swipe -> lock continuous scrub mode!
+                    if (ev.cancelable) ev.preventDefault();
+                    engageScrubAt(matched.clientX);
                     return;
                 }
+                return;
             }
 
             if (gestureMode === 'scrub') {
+                // Continuous bidirectional scrubbing (left <-> right, pause & resume) — NEVER cancels until finger lifts!
                 if (ev.cancelable) ev.preventDefault();
                 const ts = mapClientXToTs(matched.clientX);
                 if (ts !== null) {
@@ -1528,14 +1569,17 @@ const GraphCard = React.memo(({
             }
         };
 
-        const onTouchEnd = (ev: TouchEvent) => {
+        const onWindowTouchEnd = (ev: TouchEvent) => {
             if (!touchActive) return;
+            clearHoldTimer();
+            lastTouchEndTs = performance.now();
             const changed = ev.changedTouches?.[0];
-            const finalX = changed ? changed.clientX : startX;
+            const finalX = changed ? changed.clientX : lastX;
             const mode = gestureMode;
             touchActive = false;
             touchId = null;
             gestureMode = 'undecided';
+            wrap.classList.remove('butler-scrub-active');
 
             if (mode === 'undecided') {
                 // Clean tap inside chart -> pin exact point under tap!
@@ -1551,14 +1595,23 @@ const GraphCard = React.memo(({
             }
         };
 
-        const onTouchCancel = () => {
+        const onWindowTouchCancel = () => {
+            if (!touchActive) return;
+            clearHoldTimer();
+            lastTouchEndTs = performance.now();
+            const wasScrub = gestureMode === 'scrub';
             touchActive = false;
             touchId = null;
             gestureMode = 'undecided';
+            wrap.classList.remove('butler-scrub-active');
+            if (wasScrub) {
+                setScrubPinned(true);
+            }
         };
 
-        // Desktop Mouse hover & click-to-pin
+        // Desktop Mouse hover & click-to-pin (ignore synthetic mouse events fired right after touch)
         const onMouseMove = (ev: MouseEvent) => {
+            if (touchActive || performance.now() - lastTouchEndTs < 700) return;
             if (scrubPinnedRef.current) return;
             const target = ev.target as HTMLElement | null;
             if (target && target.closest('button, .apexcharts-toolbar, .apexcharts-legend')) return;
@@ -1571,12 +1624,14 @@ const GraphCard = React.memo(({
         };
 
         const onMouseLeave = () => {
+            if (touchActive || performance.now() - lastTouchEndTs < 700) return;
             if (!scrubPinnedRef.current) {
                 setScrubTs(null);
             }
         };
 
         const onClick = (ev: MouseEvent) => {
+            if (performance.now() - lastTouchEndTs < 700) return;
             const target = ev.target as HTMLElement | null;
             if (target && target.closest('button, .apexcharts-toolbar, .apexcharts-legend')) return;
             const measured = measurePlotBox();
@@ -1591,18 +1646,19 @@ const GraphCard = React.memo(({
         };
 
         wrap.addEventListener('touchstart', onTouchStart, { passive: true });
-        wrap.addEventListener('touchmove', onTouchMove, { passive: false });
-        wrap.addEventListener('touchend', onTouchEnd);
-        wrap.addEventListener('touchcancel', onTouchCancel);
+        window.addEventListener('touchmove', onWindowTouchMove, { passive: false, capture: true });
+        window.addEventListener('touchend', onWindowTouchEnd, { capture: true });
+        window.addEventListener('touchcancel', onWindowTouchCancel, { capture: true });
         wrap.addEventListener('mousemove', onMouseMove);
         wrap.addEventListener('mouseleave', onMouseLeave);
         wrap.addEventListener('click', onClick);
 
         return () => {
+            clearHoldTimer();
             wrap.removeEventListener('touchstart', onTouchStart);
-            wrap.removeEventListener('touchmove', onTouchMove);
-            wrap.removeEventListener('touchend', onTouchEnd);
-            wrap.removeEventListener('touchcancel', onTouchCancel);
+            window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });
+            window.removeEventListener('touchend', onWindowTouchEnd, { capture: true });
+            window.removeEventListener('touchcancel', onWindowTouchCancel, { capture: true });
             wrap.removeEventListener('mousemove', onMouseMove);
             wrap.removeEventListener('mouseleave', onMouseLeave);
             wrap.removeEventListener('click', onClick);
@@ -1945,7 +2001,15 @@ const GraphCard = React.memo(({
                     )}
                     <div
                         ref={chartWrapRef}
-                        style={{ position: 'relative', touchAction: 'pan-y' }}
+                        className={scrubMeta ? 'butler-scrub-chart-wrap' : undefined}
+                        onContextMenu={scrubMeta ? (e) => e.preventDefault() : undefined}
+                        style={{
+                            position: 'relative',
+                            userSelect: scrubMeta ? 'none' : undefined,
+                            WebkitUserSelect: scrubMeta ? 'none' : undefined,
+                            WebkitTouchCallout: scrubMeta ? 'none' : undefined,
+                            overscrollBehaviorX: scrubMeta ? 'contain' : undefined
+                        }}
                     >
                         <Chart
                             key={`${graph.id}-${computedChart.apexType}-${chartType}-${payload ? 'loaded' : 'static'}`}
@@ -2937,6 +3001,12 @@ export function Graphs({ onBack }: GraphsProps) {
         <div style={{ padding: '16px', minHeight: '100vh', background: 'var(--bg-primary)' }}>
             <style>{`
                 .butler-graph-card-pressing { transform: scale(0.985); }
+                .butler-scrub-chart-wrap { touch-action: pan-y; }
+                .butler-scrub-chart-wrap.butler-scrub-active { touch-action: none; }
+                .butler-scrub-chart-wrap .apexcharts-canvas,
+                .butler-scrub-chart-wrap .apexcharts-svg { pointer-events: none; }
+                .butler-scrub-chart-wrap .apexcharts-toolbar,
+                .butler-scrub-chart-wrap .apexcharts-legend { pointer-events: auto; }
             `}</style>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px', flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
